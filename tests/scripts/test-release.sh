@@ -364,6 +364,19 @@ relist
 expect 1 "(h) a wasm that is not in the commit's scripts/webzjs-vendor.sha256 (list signed)" "not in scripts/webzjs-vendor.sha256" release "$C"
 check "(h) ... no R2 or wrangler call" bash -c '! grep -q -E "^(r2|wrangler) " "$1"' _ "$FAKE/calls"
 
+# Reviewer item 11: a refusal always says why (grep | cut under pipefail used to end the script
+# before its message), and names in the artifact are printed as they are, never expanded.
+fresh
+rm "$FAKE/gh/artifact/dist/assets/"*.wasm
+relist
+expect 1 "a signed list without any wasm: refused with its reason" "lists no \.wasm" release "$C"
+
+fresh
+mkdir "$FAKE/gh/artifact/*" "$tmp/cwd"
+touch "$tmp/cwd/EXPANDED"
+expect 1 "(g) an extra top-level entry named *: printed as it is, not expanded in the working directory" \
+  'it holds: \./\* \./dist \./release release/celari-dist\.sha256' bash -c 'cd "$1" && bash "$2" "$3"' _ "$tmp/cwd" "$R/deploy/release.sh" "$C"
+
 fresh
 sed -i.bak 's/frame-ancestors/frame-ancestors-x/' "$FAKE/gh/artifact/dist/_headers"
 relist

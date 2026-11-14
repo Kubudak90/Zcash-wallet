@@ -129,13 +129,14 @@ check_release_tree() {
   top="$(cd "$a" && find . -mindepth 1 -maxdepth 1 -print | LC_ALL=C sort)"
   inner="$(cd "$a" && find release -mindepth 1 -print 2>/dev/null)"
   [ "$top" = $'./dist\n./release' ] && [ "$inner" = release/celari-dist.sha256 ] && [ -d "$a/dist" ] ||
-    die "the artifact must hold exactly dist/ and release/celari-dist.sha256; it holds: $(printf '%s ' $top $inner | cat -v)"
+    die "the artifact must hold exactly dist/ and release/celari-dist.sha256; it holds: $(printf '%s\n%s\n' "$top" "$inner" | tr '\n' ' ' | cat -v)"
   hash_list "$a/dist" | cmp -s - "$a/release/celari-dist.sha256" ||
     die "dist/ does not match release/celari-dist.sha256: $(hash_list "$a/dist" | diff "$a/release/celari-dist.sha256" - | cat -v | head -n 20)"
 
   local pinned wasm sum
   pinned="$(git -C "$ROOT" show "$commit:scripts/webzjs-vendor.sha256")" || die "no scripts/webzjs-vendor.sha256 at $commit"
-  wasm="$(grep -E '\.wasm$' "$a/release/celari-dist.sha256" | cut -c 1-64)"
+  # sed, not grep | cut: grep finding nothing would end the script (pipefail) before the message.
+  wasm="$(sed -n 's/^\([0-9a-f]\{64\}\)  .*\.wasm$/\1/p' "$a/release/celari-dist.sha256")"
   [ -n "$wasm" ] || die "release/celari-dist.sha256 lists no .wasm"
   for sum in $wasm; do
     grep -q "^$sum  \./" <<<"$pinned" || die "a wasm of dist/ ($sum) is not in scripts/webzjs-vendor.sha256 at $commit"
