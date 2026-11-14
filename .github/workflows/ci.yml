@@ -29,6 +29,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # A committed .env could set the build's settings (audit 2026-11-14, M6); .gitignore
+      # keeps them out, this catches one added with `git add -f`. vite.security.ts
+      # (buildEnvGuard) refuses such a build too; this fails the pull request first.
+      - name: No tracked .env or .vercel/ files
+        shell: bash
+        run: |
+          tracked="$(git ls-files -z -- ':(glob)**/.env' ':(glob)**/.env.*' ':(glob)**/.vercel/**' | tr '\0' '\n' | cat -v)"
+          if [ -n "$tracked" ]; then
+            printf 'Tracked build settings files:\n%s\n' "$tracked"
+            echo "::error title=Tracked .env or .vercel/ file::Remove them from the repository (git rm --cached); a production build takes no settings from the environment."
+            exit 1
+          fi
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -335,6 +347,18 @@ jobs:
         run: npm run typecheck:vendor
       - name: Production build
         run: npm run build
+      # The default lightwalletd server is the literal in src/, never a build setting (audit
+      # 2026-11-14, M6; vite.security.ts buildEnvGuard refuses VITE_ variables). The smoke test
+      # checks the Settings field too.
+      - name: The entry chunk carries the default server
+        run: |
+          entry="$(sed -n 's|.*<script type="module" crossorigin src="/\(assets/index-[A-Za-z0-9_-]*\.js\)".*|\1|p' dist/index.html)"
+          [ -n "$entry" ] && [ -f "dist/$entry" ] || { echo "::error::no entry chunk named in dist/index.html"; exit 1; }
+          grep -F -q "'https://zcash-mainnet.chainsafe.dev'" "dist/$entry" || grep -F -q '"https://zcash-mainnet.chainsafe.dev"' "dist/$entry" || {
+            echo "::error title=Default server::dist/$entry does not contain https://zcash-mainnet.chainsafe.dev"
+            exit 1
+          }
+          echo "dist/$entry carries https://zcash-mainnet.chainsafe.dev"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: celari-dist

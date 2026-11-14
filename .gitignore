@@ -7,3 +7,8 @@ playwright-report/
 *.log
 .DS_Store
 engine/**/target/
+# Build settings never come from the environment (audit 2026-11-14, M6: a committed
+# .env.production could change the default lightwalletd server). CI fails on a tracked one.
+.env
+.env.*
+.vercel/

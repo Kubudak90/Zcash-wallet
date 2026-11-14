@@ -89,7 +89,7 @@ npm run build          # dist/ (fails unless vendor/ matches scripts/webzjs-vend
 npm run test:e2e:real  # mainnet smoke test of the production build
 ```
 
-The fake engine (`src/engine/fake.ts`) is enabled only on the dev server with `VITE_FAKE_ENGINE=1` and never reaches the production bundle.
+The fake engine (`src/engine/fake.ts`) is enabled only on the dev server with `VITE_FAKE_ENGINE=1` and never reaches the production bundle. `npm run build` takes no settings from the environment: it fails in any mode other than `production`, with `NODE_ENV` set to anything else, with any `VITE_` variable in the environment or in an `.env` file, and when an output file carries the fake engine (`buildEnvGuard` in `vite.security.ts`). `.env*` files are ignored by git, and CI fails on a tracked one.
 
 `build:webzjs` applies the patches in `patches/webzjs/` to the pinned commit in order (scan progress counters, a lock fix, memo support, the librustzcash 2026-10 releases with Ironwood and NU7), copies `engine/webzjs.Cargo.lock` as the lockfile and builds with `--locked`. A patch that does not apply, or an uncommitted, untracked or index-hidden file under `patches/webzjs/` or `engine/`, stops the build. Details: [`patches/webzjs/README.md`](patches/webzjs/README.md).
 

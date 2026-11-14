@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { HEADER_CSP, cspPlugin, pinnedEngine } from './vite.security';
+import { HEADER_CSP, buildEnvGuard, cspPlugin, pinnedEngine } from './vite.security';
 import { webzjsNestedWorkers, webzjsNoEval } from './vite.webzjs';
 
 // WebZjs uses SharedArrayBuffer for its thread pool, which browsers only allow
@@ -13,6 +13,8 @@ const isolationHeaders = {
   'Cross-Origin-Embedder-Policy': 'require-corp',
 };
 
+const root = fileURLToPath(new URL('.', import.meta.url));
+
 const vendor = (name: string) =>
   fileURLToPath(new URL(`./vendor/${name}`, import.meta.url));
 
@@ -21,8 +23,10 @@ const { version } = JSON.parse(readFileSync(new URL('./package.json', import.met
 };
 
 export default defineConfig({
-  // pinnedEngine first: nothing is built from a vendor/ that is not the pinned engine.
-  plugins: [pinnedEngine(fileURLToPath(new URL('.', import.meta.url))), react(), cspPlugin(), webzjsNoEval()],
+  // buildEnvGuard first: nothing is built in another mode or with settings from the
+  // environment (audit 2026-11-14, M6). Then pinnedEngine: nothing is built from a vendor/
+  // that is not the pinned engine.
+  plugins: [buildEnvGuard(root), pinnedEngine(root), react(), cspPlugin(), webzjsNoEval()],
   define: { __APP_VERSION__: JSON.stringify(version) },
   resolve: {
     alias: {

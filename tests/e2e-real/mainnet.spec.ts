@@ -108,6 +108,9 @@ test('real engine: create a wallet, sync from the tip, lock and unlock', async (
   expect(second.transparent).toBe(first.transparent);
 
   await nav(page, 'Settings');
+  // A new wallet syncs from the default server, the literal in src/: no build setting can
+  // replace it (audit 2026-11-14, M6; vite.security.ts buildEnvGuard).
+  await expect(page.locator('input[name="server"]')).toHaveValue('https://zcash-mainnet.chainsafe.dev');
   await page.getByRole('button', { name: 'Show viewing key' }).click();
   await page.getByLabel('Password').fill(PASSWORD);
   await page.getByRole('button', { name: 'Reveal' }).click();
