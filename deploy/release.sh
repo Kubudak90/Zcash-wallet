@@ -106,15 +106,27 @@ refuse() {
     die "$*"
   fi
 }
+warnings=()
+# warn <what>: said now, and again at the end of the run, where it is still on the screen.
+warn() {
+  say "WARNING: $*"
+  warnings+=("$*")
+}
+warnings_again() {
+  [ "${#warnings[@]}" = 0 ] || printf 'WARNING: %s\n' "${warnings[@]}" >&2
+}
 # dry_run_ends <what a real run would have done>: the end of a --dry-run.
 dry_run_ends() {
+  local status=0
   if [ "${#problems[@]}" -gt 0 ]; then
     say "dry run: a real run would refuse (${#problems[@]}):"
     printf '  - %s\n' "${problems[@]}" >&2
-    exit 1
+    status=1
+  else
+    say "dry run: everything checks out; $*"
   fi
-  say "dry run: everything checks out; $*"
-  exit 0
+  warnings_again
+  exit "$status"
 }
 
 # pinned_wrangler <directory with package.json and package-lock.json>: installs the wrangler
@@ -300,6 +312,15 @@ signing_ready || refuse "release tags must be signed (audit H1.6): set up an SSH
 
 ## 2. CI's run, its artifact and the attestation.
 need_gh_attestation
+# Reports of vulnerabilities reach the maintainers only through GitHub private vulnerability
+# reporting (SECURITY.md, security.txt), a repository setting that the owner turns on (review
+# item 4). A release does not wait for it, but says when the contact it ships does not work.
+pvr="$("$GH" api "repos/$REPO/private-vulnerability-reporting" --jq .enabled 2>/dev/null)" || pvr=""
+case "$pvr" in
+  true) ;;
+  false) warn "private vulnerability reporting is DISABLED for $REPO, so the security contact this release publishes (SECURITY.md, /.well-known/security.txt) leads nowhere. The owner enables it: Settings > Security > Private vulnerability reporting (deploy/README.md, owner checklist)" ;;
+  *) warn "could not read whether private vulnerability reporting is enabled for $REPO (gh api repos/$REPO/private-vulnerability-reporting); the security contact depends on it (deploy/README.md, owner checklist)" ;;
+esac
 run="$(find_push_run "$commit")"
 say "CI run $run (https://github.com/$REPO/actions/runs/$run)"
 download_release "$run" "$work/a"
@@ -481,6 +502,7 @@ Deployed $commit (CI run $run) to $origin.
   Signed tag:       $tag; $published
   Then check:       the verify-live workflow (Run workflow), or scripts/verify-live.sh
 DONE
+warnings_again
 case "$published" in
   NOT*) die "the release is deployed and tagged, but its tag is not pushed or has no GitHub Release yet: deploy/release.sh --publish $tag" ;;
 esac

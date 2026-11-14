@@ -2,7 +2,7 @@
 # Checks that https://app.celariwallet.com serves exactly CI's signed build of the last release
 # (audit 2026-11-14, H1.5): every file of the signed hash list, byte for byte, and the headers.
 #
-#   scripts/verify-live.sh [--commit <sha>] [--origin <https://...>]
+#   scripts/verify-live.sh [--commit <sha>] [--origin <https://...>] [--no-release-ok]
 #
 # Without --commit it checks the newest app-* tag reachable from origin/main, which must be
 # signed, under its own name, by a key in origin/main's .github/allowed_signers
@@ -26,6 +26,10 @@
 #
 # After a rollback this reports a mismatch with the newest tag until --commit names the commit
 # that is live; that is intended. Exit status 0 only if everything matches.
+#
+# --no-release-ok (the weekly run gives it): while origin/main has no app-* tag at all there is
+# no release to compare the site with; that is said (a notice in GitHub Actions) and the status
+# is 0. Once a release exists, "no release yet" means its tags are gone: find out why.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,12 +38,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 need_bash44
 need_tools git jq node
 
-commit_arg="" origin="https://app.celariwallet.com"
+commit_arg="" origin="https://app.celariwallet.com" no_release_ok=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --commit) commit_arg="${2:?--commit needs a commit}"; shift ;;
     --origin) origin="${2:?--origin needs a URL}"; shift ;;
-    *) echo "usage: scripts/verify-live.sh [--commit <sha>] [--origin <https://...>]" >&2; exit 2 ;;
+    --no-release-ok) no_release_ok=1 ;;
+    *) echo "usage: scripts/verify-live.sh [--commit <sha>] [--origin <https://...>] [--no-release-ok]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -58,6 +63,10 @@ warn() {
 }
 
 git -C "$ROOT" fetch --quiet --tags origin main || die "git fetch origin main failed"
+# The scripts that run are this checkout's (review item 19). CI checks out main; elsewhere, say
+# when they are not the reviewed ones.
+same_as origin/main scripts/verify-live.sh deploy/lib.sh deploy/cloudflare/config.mjs ||
+  warn "scripts/verify-live.sh, deploy/lib.sh or deploy/cloudflare/config.mjs of this checkout is not origin/main's: this result is that of unreviewed scripts (git diff origin/main -- scripts/verify-live.sh deploy/)"
 main_signers "$work/signers"
 tag=""
 if [ -n "$commit_arg" ]; then
@@ -77,7 +86,15 @@ if [ -n "$commit_arg" ]; then
   fi
 else
   tag="$(newest_release_tag)"
-  [ -n "$tag" ] || die "no app-* release tag on origin/main yet; name the live commit with --commit"
+  if [ -z "$tag" ]; then
+    [ "$no_release_ok" = 1 ] || die "no app-* release tag on origin/main yet; name the live commit with --commit"
+    echo "no release yet: origin/main has no app-* tag, so there is no signed release to compare $origin with. Nothing was checked."
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+      echo "::notice title=verify-live::No release yet: origin/main has no app-* tag, nothing was checked. After the first release this means its tags are gone."
+      [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "No release yet: \`main\` has no \`app-*\` tag, so nothing was checked. After the first release this means its tags are gone." >>"$GITHUB_STEP_SUMMARY"
+    fi
+    exit 0
+  fi
   tag_signed "$tag" "$work/signers" ||
     die "release tag $tag is not signed, under this name, by a key in .github/allowed_signers of origin/main"
   commit="$(git -C "$ROOT" rev-parse "$tag^{commit}")"

@@ -249,6 +249,7 @@ fresh() {
   (cd "$FAKE/gh/artifact/dist" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$FAKE/gh/artifact/release/celari-dist.sha256"
   cp "$FAKE/gh/artifact/release/celari-dist.sha256" "$FAKE/gh/signed_list"
   runs "$C"
+  echo true >"$FAKE/gh/pvr"
   printf 'Typecheck, unit and UI tests\tsuccess\nEngine dependencies (advisories, sources, licences)\tsuccess\nBuild WebZjs from source, production build, mainnet smoke test\tsuccess\nAttest the release hash list\tsuccess\n' >"$FAKE/gh/jobs"
   cfput accounts/acct/workers/scripts/celari-app/settings "$LIVE_SETTINGS"
   cfput accounts/acct/workers/scripts/celari-app/subdomain '{"success": true, "result": {"enabled": true, "previews_enabled": true}}'
@@ -492,6 +493,21 @@ fresh
 echo other-version >"$FAKE/wrangler-mode"
 expect 1 "(3) wrangler reports one version and Cloudflare serves another: stopped" "wrangler reported version $V2, but Cloudflare says the live version is '33333333-" release "$C"
 check "(3) ... no tag" no_tag
+
+# Review item 4: the security contact is GitHub private vulnerability reporting, a repository
+# setting only the owner can turn on. A release says when it is off; it does not stop.
+check "(4) private vulnerability reporting is on: no warning about it" bash -c '! grep -q -i "private vulnerability reporting" "$1"' _ "$tmp/last-output"
+fresh
+echo false >"$FAKE/gh/pvr"
+expect 0 "(4) private vulnerability reporting is off: a warning, and the release goes on" "^WARNING: private vulnerability reporting is DISABLED for Kubudak90/Zcash-wallet" release "$C" --dry-run
+check "(4) ... repeated at the end of the run, where it is seen" bash -c 'sed -n "/^dry run: everything checks out/,\$p" "$1" | grep -q "private vulnerability reporting is DISABLED"' _ "$tmp/last-output"
+fresh
+rm "$FAKE/gh/pvr"
+expect 0 "(4) the setting cannot be read: said, and the release goes on" "^WARNING: could not read whether private vulnerability reporting is enabled" release "$C" --dry-run
+fresh
+echo false >"$FAKE/gh/pvr"
+expect 0 "(4) ... a real release ends with the warning too" "Worker version: +$V2" release "$C"
+check "(4) ... after the summary" bash -c 'sed -n "/^Deployed /,\$p" "$1" | grep -q "private vulnerability reporting is DISABLED"' _ "$tmp/last-output"
 
 # Review item 5: publishing fails after the deploy and the tag. The release stands; the step
 # is run again by itself, with every check of the build again.

@@ -4,6 +4,8 @@ name: Verify live
 # (audit 2026-11-14, H1.5): scripts/verify-live.sh fetches every file of the attested hash list
 # and compares the bytes and the headers. Weekly, and by hand after a release (Run workflow;
 # give the commit after a rollback, when the live build is not the newest app-* tag).
+# Before the first release the weekly run has nothing to compare the site with: it passes
+# with a "No release yet" notice (--no-release-ok). A run by hand fails then, as it should.
 on:
   schedule:
     - cron: '41 5 * * 2'
@@ -23,6 +25,8 @@ jobs:
   verify:
     name: The live site serves the signed release
     runs-on: ubuntu-24.04
+    # A stalled download ends the job (every request also has its own limit, deploy/lib.sh).
+    timeout-minutes: 20
     steps:
       # Pinned as in ci.yml. Tags and history: the newest app-* tag reachable from main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,7 +41,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ inputs.commit }}
+          EVENT: ${{ github.event_name }}
         run: |
           args=()
           if [ -n "${COMMIT:-}" ]; then args=(--commit "$COMMIT"); fi
+          if [ "$EVENT" = schedule ]; then args+=(--no-release-ok); fi
           bash scripts/verify-live.sh "${args[@]}"

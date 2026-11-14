@@ -18,7 +18,8 @@
 # $FAKE/gh holds: runs (the run list, as the --jq of find_push_run prints it), jobs and
 # jobs.<run id> (name, conclusion), jobs.all, artifact/ (the celari-release artifact; absent
 # once it expired), signed_list (the bytes CI attested), attest_commit, attest_fail,
-# releases/<tag>/ (the assets of a GitHub Release; <tag>.notes its text), release_fail.
+# releases/<tag>/ (the assets of a GitHub Release; <tag>.notes its text), release_fail,
+# pvr (true or false: whether private vulnerability reporting is enabled; absent = no answer).
 set -u
 REPO=Kubudak90/Zcash-wallet
 G="$FAKE/gh"
@@ -67,6 +68,10 @@ case "${1:-} ${2:-}" in
       echo "verification failed" >&2
       exit 1
     }
+    ;;
+  "api repos/$REPO/private-vulnerability-reporting")
+    [ "$#" = 4 ] && [ "$3 $4" = "--jq .enabled" ] || unexpected "$@"
+    cat "$G/pvr" 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     ;;
   "release create")
     tag="${3:-}"

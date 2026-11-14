@@ -378,6 +378,25 @@ fresh
 git -C "$R" tag -d "$T" >/dev/null
 git -C "$R" push -q origin ":refs/tags/$T"
 expect 1 "no release tag and no --commit" "no app-\* release tag" verify
+# Review item 10: before the first release the weekly run has nothing to check; that is not a
+# failure of the site. Only with --no-release-ok (the schedule), and only when there is no
+# app-* tag at all: one that is not signed is still a failure.
+expect 0 "(10) no release tag, --no-release-ok: no release yet, and nothing checked" "^no release yet: origin/main has no app-\* tag" verify --no-release-ok
+check "(10) ... nothing was downloaded or fetched" test ! -e "$FAKE/calls"
+expect 0 "(10) ... in GitHub Actions: a notice, and a line in the job summary" "^::notice title=verify-live::No release yet" env GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY="$tmp/summary" bash "$R/scripts/verify-live.sh" --no-release-ok
+check "(10) ... the job summary says it" grep -q "No release yet" "$tmp/summary"
+fresh
+expect 0 "(10) --no-release-ok with a release: checked as always" "^ok: https://app.celariwallet.com serves" verify --no-release-ok
+fresh
+retag -a "$(release_message "$(list_sha)")"
+expect 1 "(10) --no-release-ok with an unsigned release tag: still a failure" "not signed, under this name, by a key" verify --no-release-ok
+
+# Review item 19: the scripts that run are the checkout's.
+fresh
+printf '\n# a local change\n' >>"$R/deploy/lib.sh"
+expect 0 "(19) deploy/lib.sh of the checkout is not origin/main's: a warning" "^WARN +scripts/verify-live.sh, deploy/lib.sh or deploy/cloudflare/config.mjs of this checkout is not origin/main's" verify
+git -C "$R" checkout -q -- deploy/lib.sh
+check "(19) ... none when they are" bash -c 'bash "$1" 2>&1 | grep -q "^ok: " && ! bash "$1" 2>&1 | grep -q "is not origin/main"' _ "$R/scripts/verify-live.sh"
 
 fresh
 expect 1 "an origin that is not https://<host>" "must be https" verify --commit "$C" --origin http://app.celariwallet.com
