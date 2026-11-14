@@ -3,6 +3,7 @@
 # from CI's signed build of that commit and nothing else (audit 2026-11-14, H1.3, H1.6).
 #
 #   deploy/release.sh <commit> [--dry-run] [--accept-config-change]
+#   deploy/release.sh --rollback <version id> [--dry-run]    back to an earlier version of the Worker
 #   deploy/release.sh --show-live            the live Worker's settings (read-only), for wrangler.toml
 #
 # In order, stopping at the first refusal:
@@ -30,6 +31,11 @@
 #     prints the new version, the previous one and the rollback command; then the signed tag
 #     app-<date>-<short sha> (with -2, -3, ... for another release of the commit on the same
 #     day; pushing it is yours).
+#     If wrangler fails, it asks Cloudflare which version is live and says so: a deploy that
+#     fails after its upload has changed the live version, and such a release gets no tag.
+# --rollback runs `wrangler rollback <version id>` with the same pinned wrangler (the lockfile of
+# origin/main), after checking that the Worker has that version, and confirms what is live
+# afterwards. It makes no tag.
 # --dry-run does all the checks and the bundle, uploads and deploys nothing, and lists every
 # refusal a real run would make. Needs bash 4.4+, git, gh, jq, node, npm, curl, and the
 # Cloudflare credentials of deploy/README.md. tests/scripts/test-release.sh runs it with stand-ins
@@ -44,16 +50,21 @@ need_tools git jq node
 export WRANGLER_SEND_METRICS=false
 
 usage() {
-  sed -n '4,6p' "$0" >&2
+  sed -n 's/^#   \(deploy\/release\.sh .*\)$/  \1/p' "$0" >&2
   exit 2
 }
 
-commit_arg="" dry=0 accept=0 show=0
+commit_arg="" dry=0 accept=0 show=0 rollback=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1 ;;
     --accept-config-change) accept=1 ;;
     --show-live) show=1 ;;
+    --rollback)
+      [ "$#" -ge 2 ] || usage
+      rollback="$2"
+      shift
+      ;;
     -*) usage ;;
     *) [ -z "$commit_arg" ] || usage; commit_arg="$1" ;;
   esac
@@ -75,7 +86,6 @@ if [ "$show" = 1 ]; then
   exit 0
 fi
 
-[ -n "$commit_arg" ] || usage
 problems=()
 # refuse <why>: stops a real run; a dry run notes it and goes on.
 refuse() {
@@ -86,6 +96,97 @@ refuse() {
     die "$*"
   fi
 }
+# dry_run_ends <what a real run would have done>: the end of a --dry-run.
+dry_run_ends() {
+  if [ "${#problems[@]}" -gt 0 ]; then
+    say "dry run: a real run would refuse (${#problems[@]}):"
+    printf '  - %s\n' "${problems[@]}" >&2
+    exit 1
+  fi
+  say "dry run: everything checks out; $*"
+  exit 0
+}
+
+# pinned_wrangler <directory with package.json and package-lock.json>: installs the wrangler
+# the lockfile pins, without running any package's install script, and sets WRANGLER.
+pinned_wrangler() {
+  (cd "$1" && "$NPM" ci --ignore-scripts --no-audit --no-fund >&2) || die "npm ci of the pinned wrangler failed"
+  WRANGLER="${CELARI_TEST_WRANGLER:-$1/node_modules/.bin/wrangler}"
+}
+
+# release_of <version id>: the signed release tag whose message names it as its Worker version.
+release_of() {
+  local t
+  main_signers "$work/main_signers"
+  while IFS= read -r t; do
+    [ -n "$t" ] && tag_signed "$t" "$work/main_signers" || continue
+    if [ -n "$(git -C "$ROOT" cat-file tag "refs/tags/$t" | sed -n "s/^Worker version: $1\$/x/p")" ]; then
+      printf '%s\n' "$t"
+      return 0
+    fi
+  done < <(release_tags)
+}
+
+## --rollback: an earlier version of the Worker, with the pinned wrangler (review item 12; the
+## documented way was an unpinned `npx wrangler`).
+if [ -n "$rollback" ]; then
+  [ -z "$commit_arg" ] && [ "$accept" = 0 ] || usage
+  [[ "$rollback" =~ $VERSION_ID ]] || die "$rollback is not a Worker version id (a release prints it as 'Previous version', and its tag names it)"
+  need_tools npm
+  git -C "$ROOT" fetch --quiet --tags origin main || die "git fetch --tags origin main failed"
+  same_as origin/main deploy/release.sh deploy/lib.sh ||
+    refuse "deploy/release.sh or deploy/lib.sh of this checkout is not origin/main's, so the rollback would run code nobody reviewed: run it from a clean checkout of origin/main (git diff origin/main -- deploy/)"
+  # Only what wrangler rollback needs, from origin/main: the Worker's name and the lockfile.
+  mkdir -p "$work/main" "$work/wrangler"
+  for f in wrangler.toml config.mjs; do
+    git -C "$ROOT" show "origin/main:deploy/cloudflare/$f" >"$work/main/$f" || die "no deploy/cloudflare/$f on origin/main"
+  done
+  for f in package.json package-lock.json; do
+    git -C "$ROOT" show "origin/main:deploy/cloudflare/$f" >"$work/wrangler/$f" || die "no deploy/cloudflare/$f on origin/main"
+  done
+  name="$(node "$work/main/config.mjs" expected "$work/main/wrangler.toml" | jq -r .name)" && [ -n "$name" ] ||
+    die "deploy/cloudflare/wrangler.toml on origin/main is not usable"
+
+  now="$(live_version "$name")" || die "could not read the deployments of $name"
+  say "live Worker $name: version $now"
+  if [ "$now" = "$rollback" ]; then
+    say "version $rollback is already the live one; nothing to do"
+    exit 0
+  fi
+  cf_api "accounts/${CLOUDFLARE_ACCOUNT_ID:?set CLOUDFLARE_ACCOUNT_ID}/workers/scripts/$name/versions/$rollback" >/dev/null ||
+    die "$name has no version $rollback (deploy/release.sh --show-live prints the live one; a release tag names its own and the one before it)"
+  rel="$(release_of "$rollback")"
+  if [ -n "$rel" ]; then
+    rel_commit="$(git -C "$ROOT" rev-parse "$rel^{commit}")"
+    say "version $rollback is release $rel (commit $rel_commit)"
+    check="scripts/verify-live.sh --commit $rel_commit"
+  else
+    say "no signed release tag names version $rollback (a version from before the tags, or one this script did not deploy)"
+    check="scripts/verify-live.sh --commit <the commit that version was built from>"
+  fi
+  [ "$dry" = 0 ] || dry_run_ends "a real run would roll $name back from $now to $rollback"
+
+  pinned_wrangler "$work/wrangler"
+  status=0
+  (cd "$work/wrangler" && "$WRANGLER" rollback "$rollback" --name "$name" --message "rollback from $now" >&2) || status=$?
+  after="$(live_version "$name")" || after=unknown
+  [ "$after" = "$rollback" ] ||
+    die "the rollback did not take: Cloudflare says the live version of $name is $after (wanted $rollback; it was $now). Look at deploy/release.sh --show-live"
+  [ "$status" = 0 ] || say "wrangler rollback reported an error (above), but Cloudflare says version $rollback is live"
+  cat <<DONE
+Rolled $name back to version $rollback (it was $now).
+  Restored:     the Worker's code, static assets and versioned settings.
+  Not restored: routes, custom domains, workers_dev, preview_urls, logpush, observability.
+                R2 objects stay, so this version still finds its engine.
+  No tag:       the newest release tag still names the release you left, so the weekly
+                verify-live run reports a mismatch until that commit is released again.
+  Check now:    $check
+  Forward again: deploy/release.sh --rollback $now, or a new release of a commit of main.
+DONE
+  exit 0
+fi
+
+[ -n "$commit_arg" ] || usage
 
 ## 1. The commit, the scripts, the tag's name and the signing key (local only).
 commit="$(git -C "$ROOT" rev-parse --verify --quiet "$commit_arg^{commit}")" || die "$commit_arg is not a commit"
@@ -244,24 +345,43 @@ while IFS=$'\t' read -r path size sum; do
 done <<<"$engines_tsv"
 
 ## 7. Bundle, deploy, tag.
-(cd "$d" && "$NPM" ci --ignore-scripts --no-audit --no-fund >&2) || die "npm ci of the pinned wrangler failed"
-WRANGLER="${CELARI_TEST_WRANGLER:-$d/node_modules/.bin/wrangler}"
+pinned_wrangler "$d"
 (cd "$d" && "$WRANGLER" deploy --dry-run --outdir "$work/bundle" >&2) || die "wrangler could not bundle the Worker"
 
-if [ "$dry" = 1 ]; then
-  if [ "${#problems[@]}" -gt 0 ]; then
-    say "dry run: a real run would refuse (${#problems[@]}):"
-    printf '  - %s\n' "${problems[@]}" >&2
-    exit 1
-  fi
-  say "dry run: everything checks out; nothing was uploaded or deployed"
-  exit 0
-fi
+[ "$dry" = 0 ] || dry_run_ends "nothing was uploaded or deployed"
 
-out="$(cd "$d" && "$WRANGLER" deploy --message "release $commit run $run" 2>&1)" || { printf '%s\n' "$out" >&2; die "wrangler deploy failed (the live version is still $previous)"; }
+name="$(jq -r .name "$work/expected.json")"
+status=0
+out="$(cd "$d" && "$WRANGLER" deploy --message "release $commit run $run" 2>&1)" || status=$?
 printf '%s\n' "$out" >&2
 version="$(sed -n 's/.*Current Version ID: *\([0-9a-f-]\{36\}\).*/\1/p' <<<"$out" | tail -n 1)"
-[ -n "$version" ] || die "wrangler deployed but printed no version id; check with wrangler deployments list (previous: $previous)"
+# wrangler deploy uploads the new version, which is live from then on, and only afterwards
+# applies routes, custom domains and triggers. So when it fails, the live version may or may
+# not have changed (review item 3; this used to say "still the previous one" either way):
+# Cloudflare says which, and the operator is told what to do about it.
+now="$(live_version "$name")" || now=unknown
+not_tagged="This release is NOT tagged, and must not be tagged by hand: only a release that ran to its end gets a tag."
+if [ "$status" != 0 ]; then
+  if [ "$now" = "$previous" ]; then
+    die "wrangler deploy failed before anything changed: the live version is still $previous. $not_tagged Fix the cause (above) and run the release again."
+  elif [[ "$now" =~ $VERSION_ID ]]; then
+    die "wrangler deploy FAILED AFTER IT UPLOADED: version $now IS LIVE now (it was $previous), and wrangler did not finish, so routes, custom domains or triggers may not be applied. $not_tagged Decide now:
+  roll back:  deploy/release.sh --rollback $previous
+  or finish:  fix the cause (above) and run deploy/release.sh $commit again. Its 'Previous version' will then be $now, the same code; the last good version is $previous, keep that id."
+  else
+    die "wrangler deploy failed, and what is live now could not be read (the answer was '$now'; it was $previous). $not_tagged Look at deploy/release.sh --show-live before anything else; to go back: deploy/release.sh --rollback $previous"
+  fi
+fi
+if [ -z "$version" ]; then
+  [[ "$now" =~ $VERSION_ID ]] && [ "$now" != "$previous" ] ||
+    die "wrangler printed no version id and Cloudflare says the live version is '$now' (it was $previous): nothing seems to be deployed. $not_tagged"
+  say "wrangler printed no version id; Cloudflare says the live version is $now"
+  version="$now"
+elif [ "$now" = unknown ]; then
+  say "WARNING: the Cloudflare API did not confirm that $version is live (wrangler said it deployed it)"
+elif [ "$now" != "$version" ]; then
+  die "wrangler reported version $version, but Cloudflare says the live version is '$now' (it was $previous). $not_tagged Look at deploy/release.sh --show-live; to go back: deploy/release.sh --rollback $previous"
+fi
 
 git -C "$ROOT" tag -s "$tag" "$commit" -F - <<MSG || die "deployed $version, but the tag could not be made (make it by hand)"
 Release $short to app.celariwallet.com
@@ -277,7 +397,7 @@ cat <<DONE
 Deployed $commit (CI run $run) to $origin.
   Worker version:   $version
   Previous version: $previous
-  Roll back:        (cd deploy/cloudflare && npx wrangler rollback $previous)
+  Roll back:        deploy/release.sh --rollback $previous
                     This restores the code, static assets and versioned settings, not routes,
                     custom domains, workers_dev, preview_urls, logpush or observability (unchanged
                     here unless --accept-config-change was given). R2 objects stay, so the

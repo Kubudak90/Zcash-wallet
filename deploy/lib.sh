@@ -14,6 +14,8 @@ R2_BUCKET=celari-app-wasm
 # Cloudflare's limit for one static asset; larger files (the engine wasm) are served from R2.
 STATIC_LIMIT=$((25 * 1024 * 1024))
 EMPTY_SHA256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+# A Worker version id, as wrangler and the Cloudflare API print it.
+VERSION_ID='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
 die() {
   echo "error: $*" >&2
@@ -293,6 +295,14 @@ header_value() {
     END { if (out != "") print out }'
 }
 
+# live_version <worker name>: the id of the version that serves all of the Worker's traffic,
+# or "split" during a gradual deployment (read-only).
+live_version() {
+  local deps
+  deps="$(cf_api "accounts/${CLOUDFLARE_ACCOUNT_ID:?set CLOUDFLARE_ACCOUNT_ID}/workers/scripts/$1/deployments")" || return 1
+  jq -r '.result.deployments[0].versions // [] | if length == 1 and .[0].percentage == 100 then .[0].version_id else "split" end' <<<"$deps"
+}
+
 # live_config <expected.json> <origin> <scratch dir>: the live Worker's settings in the shape of
 # config.mjs expectedConfig (read-only). From the API: compatibility date and flags, bindings,
 # workers.dev and preview URLs, logpush, observability, custom domains and zone routes. From
@@ -300,7 +310,7 @@ header_value() {
 # whether html_handling redirects (/index.html). Also writes <scratch>/version (the deployed
 # version id) and <scratch>/builds (the Workers Builds triggers: Git integration).
 live_config() {
-  local want="$1" origin="$2" s="$3" acc name settings sub domains zones routes z tag deps nf html code ctype
+  local want="$1" origin="$2" s="$3" acc name settings sub domains zones routes z tag nf html code ctype
   acc="${CLOUDFLARE_ACCOUNT_ID:?set CLOUDFLARE_ACCOUNT_ID}"
   name="$(jq -r .name "$want")"
   settings="$(cf_api "accounts/$acc/workers/scripts/$name/settings")" || die "could not read the settings of $name"
@@ -314,9 +324,7 @@ live_config() {
     routes="$(jq -c --argjson have "$routes" --arg n "$name" '$have + [.result[]? | select(.script == $n) | "route \(.pattern)"]' <<<"$zr")"
   done
 
-  deps="$(cf_api "accounts/$acc/workers/scripts/$name/deployments")" || die "could not read the deployments of $name"
-  jq -r '.result.deployments[0].versions // [] | if length == 1 and .[0].percentage == 100 then .[0].version_id else "split" end' \
-    <<<"$deps" >"$s/version"
+  live_version "$name" >"$s/version" || die "could not read the deployments of $name"
   [ "$(cat "$s/version")" != split ] || die "$name is in a gradual deployment (several versions); finish or roll it back first"
 
   tag="$(cf_api "accounts/$acc/workers/scripts" | jq -r --arg n "$name" '.result[]? | select(.id == $n) | .tag')" ||

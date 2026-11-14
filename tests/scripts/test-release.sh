@@ -79,20 +79,47 @@ cp "$FAKE/site/$p.headers" "$hdrs" 2>/dev/null || printf 'content-type: text/pla
 cat "$FAKE/site/$p.code" 2>/dev/null || printf 404
 EOF
 
+# npm: keeps the lockfile it was asked to install.
 cat >"$tmp/bin/fake-npm" <<'EOF'
 #!/usr/bin/env bash
 printf 'npm %s\n' "$*" >>"$FAKE/calls"
+cp package-lock.json "$FAKE/npm-lock"
 EOF
 
-# wrangler: records what it would upload (files over 25 MiB in site/, the engines it bundles).
+# wrangler. deploy --dry-run records what it would upload (files over 25 MiB in site/, the
+# engines it bundles). deploy puts version 2222... live in the stand-in Cloudflare API, the way
+# wrangler does: the upload first, then the routes and triggers, then the version id. With
+# $FAKE/wrangler-mode it fails or misbehaves at one of those points. rollback <id> takes only
+# `--name celari-app --message <text>` and puts <id> live.
 cat >"$tmp/bin/fake-wrangler" <<'EOF'
 #!/usr/bin/env bash
 printf 'wrangler %s\n' "$*" >>"$FAKE/calls"
+NEW=22222222-2222-4222-8222-222222222222
+deployments="$FAKE/cf/$(san accounts/acct/workers/scripts/celari-app/deployments)"
+live() { printf '{"success": true, "result": {"deployments": [{"versions": [{"version_id": "%s", "percentage": 100}]}]}}\n' "$1" >"$deployments"; }
+mode="$(cat "$FAKE/wrangler-mode" 2>/dev/null)"
+case "$1" in
+  rollback)
+    [ "$#" = 6 ] && [ "$3 $4 $5" = "--name celari-app --message" ] || { echo "fake wrangler: unexpected arguments: $*" >&2; exit 64; }
+    [ "$mode" != rollback-fails ] || { echo "X [ERROR] the rollback failed" >&2; exit 1; }
+    live "$2"
+    echo "Worker Version $2 has been deployed to 100% of traffic."
+    exit 0
+    ;;
+  deploy) ;;
+  *) echo "fake wrangler: unexpected arguments: $*" >&2; exit 64 ;;
+esac
 find site -type f -size +26214400c >"$FAKE/wrangler-big"
 cp engines.json "$FAKE/wrangler-engines.json"
 if [ "$2" = --dry-run ]; then mkdir -p "$4"; exit 0; fi
-echo "Uploaded celari-app"
-echo "Current Version ID: 22222222-2222-4222-8222-222222222222"
+case "$mode" in
+  fail-before) echo "X [ERROR] the upload failed" >&2; exit 1 ;;
+  fail-after-upload) echo "Uploaded celari-app (3.21 sec)"; live "$NEW"; echo "X [ERROR] the custom domain could not be applied" >&2; exit 1 ;;
+  fail-unreadable) echo "Uploaded celari-app (3.21 sec)"; rm "$deployments"; echo "X [ERROR] the custom domain could not be applied" >&2; exit 1 ;;
+  no-version-id) echo "Uploaded celari-app (3.21 sec)"; live "$NEW"; echo "Deployed celari-app triggers (1.02 sec)" ;;
+  other-version) echo "Uploaded celari-app (3.21 sec)"; live 33333333-3333-4333-8333-333333333333; echo "Current Version ID: $NEW" ;;
+  *) echo "Uploaded celari-app (3.21 sec)"; live "$NEW"; echo "Deployed celari-app triggers (1.02 sec)"; echo "Current Version ID: $NEW" ;;
+esac
 EOF
 
 # On PATH under the real names, so that nothing real runs even if a stand-in is not used: gh
@@ -305,6 +332,9 @@ expect 0 "(j) a good release deploys" "Worker version: +22222222" release "$C"
 check "(j) ... after one bundle (--dry-run) and one deploy" test "$(grep -c '^wrangler deploy' "$FAKE/calls")" = 2
 check "(j) ... the bundle came first" test "$(grep '^wrangler' "$FAKE/calls" | head -n 1 | cut -d ' ' -f 3)" = --dry-run
 check "(j) ... npm ci --ignore-scripts installed the pinned wrangler" grep -q '^npm ci --ignore-scripts' "$FAKE/calls"
+check "(j) ... from the commit's lockfile" cmp -s "$FAKE/npm-lock" <(git -C "$R" show "$C:deploy/cloudflare/package-lock.json")
+check "(j) ... the summary gives the rollback command, with the pinned wrangler" grep -q -x -E " +Roll back: +deploy/release\.sh --rollback 11111111-1111-4111-8111-111111111111" "$tmp/last-output"
+check "(12) ... and no unpinned wrangler (npx)" bash -c '! grep -q npx "$1"' _ "$tmp/last-output"
 check "(j) ... site/ held no file over 25 MiB" test ! -s "$FAKE/wrangler-big"
 check "(j) ... with the commit's engines.json, both engines" cmp -s "$FAKE/wrangler-engines.json" <(git -C "$R" show "$C:deploy/cloudflare/engines.json")
 check "(i3) ... the absent engine was uploaded once, with its SHA-256" test "$(grep -c "^r2 put assets/webzjs_wallet_bg-N3wN3wN3.wasm .* $NEW_SHA\$" "$FAKE/calls")" = 1
@@ -408,6 +438,88 @@ check "(i3) --dry-run: ... no tag" test -z "$(git -C "$R" tag --list "$TAG")"
 fresh
 expect 1 "(a) a commit that is not on main" "not on origin/main" release "$SIDE"
 check "(a) ... no gh call" not_called gh
+
+# Review item 3: wrangler deploy uploads the version, which is live from then on, and applies
+# routes and custom domains afterwards. When it fails, the script asks which version is live.
+V0=00000000-0000-4000-8000-000000000000
+V1=11111111-1111-4111-8111-111111111111
+V2=22222222-2222-4222-8222-222222222222
+no_tag() { [ -z "$(git -C "$R" tag --list "$TAG*")" ] && ! grep -q '^refs/tags/' "$FAKE/ref-updates" 2>/dev/null; }
+fresh
+echo fail-before >"$FAKE/wrangler-mode"
+expect 1 "(3) wrangler deploy fails before its upload: the live version is unchanged, and it says so" "failed before anything changed: the live version is still $V1\." release "$C"
+check "(3) ... not tagged, and it says so" bash -c 'grep -q "NOT tagged" "$1"' _ "$tmp/last-output"
+check "(3) ... no tag" no_tag
+fresh
+echo fail-after-upload >"$FAKE/wrangler-mode"
+expect 1 "(3) wrangler deploy fails after its upload (the custom domain): the new version is live, and it says so" "FAILED AFTER IT UPLOADED: version $V2 IS LIVE now \(it was $V1\)" release "$C"
+check "(3) ... it does not say the live version is still the previous one" bash -c '! grep -q -E "still $2|still the" "$1"' _ "$tmp/last-output" "$V1"
+check "(3) ... it gives the rollback command" grep -q -x -E " +roll back: +deploy/release\.sh --rollback $V1" "$tmp/last-output"
+check "(3) ... and how to finish instead" grep -q -E "or finish: .*deploy/release\.sh $C again" "$tmp/last-output"
+check "(3) ... not tagged, and it says so" bash -c 'grep -q "NOT tagged, and must not be tagged by hand" "$1"' _ "$tmp/last-output"
+check "(3) ... no tag" no_tag
+fresh
+echo fail-unreadable >"$FAKE/wrangler-mode"
+expect 1 "(3) wrangler deploy fails and the live version cannot be read: it says that, not a guess" "what is live now could not be read" release "$C"
+check "(3) ... no tag" no_tag
+fresh
+echo no-version-id >"$FAKE/wrangler-mode"
+expect 0 "(3) wrangler deploys but prints no version id: the id is Cloudflare's answer" "Worker version: +$V2" release "$C"
+check "(3) ... and the tag names it" bash -c 'git -C "$1" tag -l --format="%(contents)" "$2" | grep -q -x "Worker version: $3"' _ "$R" "$TAG" "$V2"
+fresh
+echo other-version >"$FAKE/wrangler-mode"
+expect 1 "(3) wrangler reports one version and Cloudflare serves another: stopped" "wrangler reported version $V2, but Cloudflare says the live version is '33333333-" release "$C"
+check "(3) ... no tag" no_tag
+
+# Review item 12: rolling back with the pinned wrangler (the documented way was npx wrangler).
+version_known() { cfput "accounts/acct/workers/scripts/celari-app/versions/$1" "{\"success\": true, \"result\": {\"id\": \"$1\"}}"; }
+live_now() { jq -r '.result.deployments[0].versions[0].version_id' "$FAKE/cf/$(san accounts/acct/workers/scripts/celari-app/deployments)"; }
+fresh
+version_known "$V0"
+expect 0 "(12) --rollback <version id>" "^Rolled celari-app back to version $V0 \(it was $V1\)" release --rollback "$V0"
+check "(12) ... npm ci --ignore-scripts, then wrangler rollback <id> --name celari-app --message" bash -c '
+  [ "$(grep -E "^(npm|wrangler) " "$1" | cut -d " " -f 1-3 | tr "\n" ";")" = "npm ci --ignore-scripts;wrangler rollback $2;" ]' _ "$FAKE/calls" "$V0"
+check "(12) ... with the lockfile of origin/main" cmp -s "$FAKE/npm-lock" <(git -C "$R" show "origin/main:deploy/cloudflare/package-lock.json")
+check "(12) ... the version is live" test "$(live_now)" = "$V0"
+check "(12) ... nothing downloaded, uploaded, deployed or tagged" bash -c '! grep -q -E "^(gh|r2|wrangler deploy) " "$1" && ! grep -q "^refs/tags/" "$2" 2>/dev/null' _ "$FAKE/calls" "$FAKE/ref-updates"
+fresh
+expect 1 "(12) --rollback main: not a version id" "main is not a Worker version id" release --rollback main
+check "(12) ... nothing was called" test ! -e "$FAKE/calls"
+fresh
+expect 2 "(12) --rollback without an id: usage, with the three forms" "deploy/release.sh --rollback <version id>" release --rollback
+fresh
+version_known "$V0"
+expect 2 "(12) --rollback together with a commit: usage" "deploy/release.sh <commit>" release "$C" --rollback "$V0"
+check "(12) ... nothing was called" test ! -e "$FAKE/calls"
+fresh
+expect 1 "(12) --rollback to a version the Worker does not have" "celari-app has no version $V0" release --rollback "$V0"
+check "(12) ... npm and wrangler were not called" bash -c '! grep -q -E "^(npm|wrangler) " "$1"' _ "$FAKE/calls"
+fresh
+version_known "$V1"
+expect 0 "(12) --rollback to the version that is live: nothing to do" "already the live one" release --rollback "$V1"
+check "(12) ... npm and wrangler were not called" bash -c '! grep -q -E "^(npm|wrangler) " "$1"' _ "$FAKE/calls"
+fresh
+version_known "$V0"
+expect 0 "(12) --rollback --dry-run" "a real run would roll celari-app back from $V1 to $V0" release --rollback "$V0" --dry-run
+check "(12) ... npm and wrangler were not called, the live version is as it was" bash -c '! grep -q -E "^(npm|wrangler) " "$1" && [ "$2" = "$3" ]' _ "$FAKE/calls" "$(live_now)" "$V1"
+fresh
+version_known "$V0"
+echo rollback-fails >"$FAKE/wrangler-mode"
+expect 1 "(12) wrangler rollback fails: it says which version is live" "did not take: Cloudflare says the live version of celari-app is $V1 \(wanted $V0" release --rollback "$V0"
+fresh
+version_known "$V0"
+printf '\n# a local change\n' >>"$R/deploy/lib.sh"
+expect 1 "(19) --rollback from a checkout whose scripts are not origin/main's" "not origin/main's, so the rollback would run code nobody reviewed" release --rollback "$V0"
+check "(19) ... npm and wrangler were not called" bash -c '! grep -q -E "^(npm|wrangler) " "$1" 2>/dev/null' _ "$FAKE/calls"
+git -C "$R" checkout -q -- deploy/lib.sh
+# A release, then a rollback to the version before it, then forward again to the release's.
+fresh
+version_known "$V1"
+version_known "$V2"
+expect 0 "(12) a release ..." "" release "$C"
+expect 0 "(12) ... rolled back to the version before it: no release tag names that one" "no signed release tag names version $V1" release --rollback "$V1"
+expect 0 "(12) ... and forward again: the release is named, with the command that checks it" "version $V2 is release $TAG \(commit $C\)" release --rollback "$V2"
+check "(12) ... verify-live for that commit" grep -q -x -E " +Check now: +scripts/verify-live\.sh --commit $C" "$tmp/last-output"
 
 # Review item 19: the scripts that run are the checkout's files.
 fresh
