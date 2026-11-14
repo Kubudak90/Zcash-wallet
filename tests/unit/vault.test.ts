@@ -10,10 +10,12 @@ import {
   decryptDb,
   encryptDb,
   passwordStrength,
+  sealedBirthday,
   unlockVault,
   type EncryptedBlob,
   type VaultRecord,
 } from '../../src/lib/vault';
+import * as live from '../fixtures/live-8de9946/vault';
 
 // Low iteration count keeps the tests fast; production uses KDF_ITERATIONS.
 const FAST = 1_000;
@@ -209,5 +211,49 @@ describe('passwordStrength', () => {
     expect(passwordStrength('abcdefgh')).toBe('weak');
     expect(passwordStrength('abcdefgh12')).toBe('fair');
     expect(passwordStrength('Kırmızı-Elma-2026')).toBe('strong');
+  });
+});
+
+// Audit 2026-11-14, L4.4: the wallet's birthday is plaintext metadata that a rebuild trusted;
+// new vaults seal it with the secret, inside the same version 2 blob.
+describe('the birthday sealed with the secret', () => {
+  const seed = { kind: 'seed', phrase } as const;
+
+  it('comes back from a vault created with one', async () => {
+    const { record } = await createVault('correct horse', { ...seed, birthday: 3_500_000 }, FAST);
+    const { secret } = await unlockVault(record, 'correct horse');
+    expect(secret).toEqual({ ...seed, birthday: 3_500_000 });
+    expect(sealedBirthday(secret)).toBe(3_500_000);
+  });
+
+  it('is absent from a vault created without one', async () => {
+    const { record } = await createVault('correct horse', seed, FAST);
+    const { secret } = await unlockVault(record, 'correct horse');
+    expect(secret.birthday).toBeUndefined();
+    expect(sealedBirthday(secret)).toBeNull();
+  });
+
+  it('is ignored when it is not a block height', () => {
+    for (const birthday of [-1, 1.5, Number.NaN, '3500000', null, 2 ** 40]) {
+      expect(sealedBirthday({ ...seed, birthday } as never), String(birthday)).toBeNull();
+    }
+  });
+
+  it('survives the version 1 to 2 upgrade', async () => {
+    const { record } = await createVault('correct horse', { ...seed, birthday: 3_500_000 }, FAST, 1);
+    const { upgraded } = await unlockVault(record, 'correct horse');
+    const { secret } = await unlockVault(upgraded!, 'correct horse');
+    expect(sealedBirthday(secret)).toBe(3_500_000);
+  });
+
+  it('does not stop the live build (8de9946) from opening the vault and its database', async () => {
+    const db = new Uint8Array([9, 8, 7]);
+    const { record, key } = await createVault('correct horse', { ...seed, birthday: 3_500_000 }, FAST);
+    const opened = await live.unlockVault(record as live.VaultRecord, 'correct horse');
+    expect(opened.upgraded).toBeNull();
+    // It reads kind and phrase only (the extra field rides along in the parsed object).
+    expect(opened.secret.kind).toBe('seed');
+    expect(opened.secret.kind === 'seed' && opened.secret.phrase).toBe(phrase);
+    expect(await live.decryptDb(opened.key, await encryptDb(key, db))).toEqual(db);
   });
 });

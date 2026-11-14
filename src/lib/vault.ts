@@ -39,9 +39,23 @@ export type VaultVersion = 1 | 2;
 /** The version new vaults are written in and older ones are upgraded to on unlock (see above). */
 export const VAULT_WRITE_VERSION: VaultVersion = 2;
 
+/**
+ * What a vault seals. `birthday`: the wallet's birthday height, sealed with the secret by vaults
+ * created from 2026-11 on (audit 2026-11-14, L4.4), because the plaintext meta.birthday can be
+ * raised by anyone who can write the origin's storage, and a rebuild from a raised birthday
+ * never finds the payments below it. Older vaults have none (read it with sealedBirthday). The
+ * live build (8de9946) parses the sealed JSON and reads only kind and phrase or ufvk, so the
+ * extra field does not change what it opens (tests/unit/vault.test.ts).
+ */
 export type Secret =
-  | { kind: 'seed'; phrase: string }
-  | { kind: 'ufvk'; ufvk: string };
+  | { kind: 'seed'; phrase: string; birthday?: number }
+  | { kind: 'ufvk'; ufvk: string; birthday?: number };
+
+/** The birthday sealed in `secret`, or null when there is none or it is not a block height. */
+export function sealedBirthday(secret: Secret): number | null {
+  const b: unknown = secret.birthday;
+  return typeof b === 'number' && Number.isSafeInteger(b) && b >= 0 && b <= 0xffff_ffff ? b : null;
+}
 
 export interface EncryptedBlob {
   iv: string;

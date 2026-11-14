@@ -35,7 +35,7 @@ import { storage, type Settings, type WalletMeta } from '../lib/storage';
 import { resendable } from '../lib/resend';
 import { holdTabLock, type ReleaseTabLock } from '../lib/tabLock';
 import { CATCH_UP_BLOCKS, STALL_MS, catchUpFor, type QueueReading, type SyncInfo } from '../lib/syncView';
-import { createVault, decryptDb, encryptDb, unlockVault, type Secret, type VaultRecord } from '../lib/vault';
+import { createVault, decryptDb, encryptDb, sealedBirthday, unlockVault, type Secret, type VaultRecord } from '../lib/vault';
 
 export type Phase = 'booting' | 'bootError' | 'welcome' | 'locked' | 'ready';
 
@@ -359,7 +359,9 @@ export class WalletController {
     let key: CryptoKey;
     let meta: WalletMeta;
     try {
-      ({ record, key } = await createVault(password, secret));
+      // The birthday is sealed with the secret too: meta.birthday is plaintext, and a rebuild
+      // trusts the sealed one (audit 2026-11-14, L4.4). The live build reads only kind and the key.
+      ({ record, key } = await createVault(password, { ...secret, birthday }));
 
       await this.eng.open(null);
       const accountId = await this.addAccount(secret, birthday);
@@ -461,7 +463,11 @@ export class WalletController {
       // Missing, or in an older engine's format: rebuild it from the secret.
       console.warn('rebuilding the wallet database from the secret');
       await this.eng.open(null);
-      accountId = await this.addAccount(secret, meta.birthday);
+      // The birthday sealed with the secret when the vault has one: meta.birthday is plaintext,
+      // and a raised one would skip every payment below it (audit 2026-11-14, L4.4).
+      const birthday = sealedBirthday(secret) ?? meta.birthday;
+      if (birthday !== meta.birthday) console.warn(`rebuilding from the sealed birthday ${birthday}, not ${meta.birthday}`);
+      accountId = await this.addAccount(secret, birthday);
       const db = await encryptDb(key, await this.eng.exportDb());
       // The old blob becomes db-legacy, unless a copy of this wallet's old database is
       // there already (an earlier attempt of the same upgrade): that one is the original.

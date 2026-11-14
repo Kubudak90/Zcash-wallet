@@ -4,6 +4,7 @@ import {
   ENGINE_FRESH_UA,
   ENGINE_FULL_UA,
   PASSWORD,
+  PHRASE,
   STUB_TIP,
   memory,
   settleController,
@@ -22,7 +23,7 @@ vi.mock('../../src/engine', async (importOriginal) =>
 
 import { ServerNotAnsweringError, WalletController } from '../../src/state/controller';
 import { chainCeiling, newWalletBirthday } from '../../src/lib/birthday';
-import { WrongPasswordError } from '../../src/lib/vault';
+import { WrongPasswordError, unlockVault, type VaultRecord } from '../../src/lib/vault';
 
 let h: Harness;
 let controller: WalletController;
@@ -180,5 +181,33 @@ describe('the lock screen server line (audit 2026-11-14, L4.2)', () => {
     expect(h.reload).toHaveBeenCalledTimes(1);
     // Nothing of the wallet was written.
     expect(writes).toEqual(['updateSettings']);
+  });
+});
+
+describe('the birthday sealed with the secret (audit 2026-11-14, L4.4)', () => {
+  it('a new wallet seals its birthday in the vault', async () => {
+    await controller.boot();
+    await controller.createWallet({ kind: 'seed', phrase: PHRASE }, 3_500_000, PASSWORD);
+    const { secret } = await unlockVault(memory.get('vault') as VaultRecord, PASSWORD);
+    expect(secret).toEqual({ kind: 'seed', phrase: PHRASE, birthday: 3_500_000 });
+    expect(h.engine.addSeedAccount).toHaveBeenCalledWith(PHRASE, 3_500_000);
+  });
+
+  it('a rebuild uses the sealed birthday, not a raised one in the metadata', async () => {
+    await storeWallet({
+      secret: { kind: 'seed', phrase: PHRASE, birthday: 3_500_000 },
+      meta: { kind: 'seed', birthday: 9_000_000, createdAt: 1_800_000_000_000, accountId: 0 },
+      db: null,
+    });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(h.engine.addSeedAccount).toHaveBeenCalledWith(PHRASE, 3_500_000);
+  });
+
+  it('a vault without one rebuilds from the metadata, as before', async () => {
+    await storeWallet({ meta: { kind: 'seed', birthday: 3_400_000, createdAt: 1_800_000_000_000, accountId: 0 }, db: null });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(h.engine.addSeedAccount).toHaveBeenCalledWith(PHRASE, 3_400_000);
   });
 });
