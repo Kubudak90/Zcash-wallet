@@ -9,7 +9,7 @@
 //! leave zcash_client_sqlite's database. A half-applied `put_blocks` must never be persisted.
 
 use std::cmp::{max, min};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use incrementalmerkletree::{Marking, Retention};
@@ -41,6 +41,7 @@ use zcash_protocol::{
     ShieldedPool,
     consensus::{self, BlockHeight, NetworkUpgrade},
     memo::MemoBytes,
+    value::Zatoshis,
 };
 use zip32::{DiversifierIndex, fingerprint::SeedFingerprint};
 
@@ -73,6 +74,21 @@ use crate::{
         memory_wallet::{PoolTree, SubtreeInfo},
     },
 };
+
+/// The sum of `values`, which come from the server (one transaction's transparent outputs),
+/// or `ValueOutOfRange` if it exceeds MAX_MONEY: consensus refuses a transaction whose
+/// outputs sum above it (zcashd `CheckTransaction`: "txout total out of range"), so no
+/// honest server sends one (audit 2026-11-14, M3, reviewer R8).
+fn outputs_within_max_money(
+    values: impl IntoIterator<Item = Zatoshis>,
+    what: impl FnOnce() -> String,
+) -> Result<(), Error> {
+    values
+        .into_iter()
+        .try_fold(Zatoshis::ZERO, |sum, v| sum + v)
+        .map(|_| ())
+        .ok_or_else(|| Error::ValueOutOfRange(format!("{} sum above MAX_MONEY", what())))
+}
 
 /// The offset added to the current Unix time to pick the first diversifier index tried for a
 /// new shielded-only address (zcash_client_sqlite `MIN_SHIELDED_DIVERSIFIER_OFFSET`).
@@ -139,7 +155,63 @@ enum TreeTruncation {
     DivergedCheckpoints,
 }
 
+/// What [`MemoryWalletDb::reset_for_rescan`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RescanReset {
+    /// The height the rescan starts at: the wallet birthday (the earliest account birthday).
+    pub rescan_from: BlockHeight,
+    /// Received notes removed: those above MAX_MONEY, which no chain holds.
+    pub dropped_notes: usize,
+    /// Transparent outputs removed: those with no recorded spend that the wallet did not
+    /// create. The really unspent ones come back with the next UTXO query.
+    pub dropped_transparent_outputs: usize,
+    /// Transactions removed: those the wallet did not create that nothing refers to any
+    /// more.
+    pub dropped_transactions: usize,
+}
+
 impl<P: consensus::Parameters> MemoryWalletDb<P> {
+    /// The repair rescan the app offers when the wallet holds what no valid chain can give
+    /// it (audit 2026-11-14, REPAIR; codes `TreeConflict` and `ValueOutOfRange`). Only ever
+    /// run because the user accepted it: it is a full rescan from the wallet birthday. It
+    /// does not sync; the next sync pass does the scanning.
+    ///
+    /// Discarded: the note commitment trees (checkpoints and subtree roots included), the
+    /// scanned blocks, the spend maps, the mined state of every transaction, the nullifiers
+    /// and tree positions of received notes, the expiry height and first observation height
+    /// of transactions the wallet did not create (reviewer R3), notes above MAX_MONEY (M8),
+    /// transparent outputs with no recorded spend that the wallet did not create (reviewer
+    /// R2), and transactions the wallet did not create that nothing refers to any more.
+    ///
+    /// Kept: accounts and birthdays, addresses and their exposure, received notes with their
+    /// memos, change flags and recorded spends, sent outputs with their memos, transactions
+    /// with their raw data and fees, transparent outputs the wallet created or has a spend
+    /// recorded for, the transaction retrieval queue, the remaining output locks and the
+    /// anchor retention interval. The blocks from the birthday to the chain tip are queued
+    /// for scanning, overriding `Scanned`.
+    ///
+    /// During the rescan the balance drops and rebuilds: every transaction is unmined, one
+    /// the wallet did not create does not count until its block is scanned again, and one
+    /// it created counts only while its expiry height has not passed. A note can look unspent
+    /// until the block of the transaction spending it is scanned again, and nothing is
+    /// spendable until the notes have their positions back: spend only once the rescan has
+    /// completed. A sync pass puts the subtree roots again (honest roots insert into the
+    /// empty trees), re-adds the unspent transparent outputs from the birthday, and asks
+    /// again for the status of the wallet's unmined transactions. Until that pass has put
+    /// subtree roots or scanned a block, `get_wallet_summary` returns `None`, as for a wallet
+    /// that has not synced yet: there is nothing to estimate the tree sizes from.
+    ///
+    /// What it cannot undo: a note the server attached to a transaction that the chain
+    /// really holds and the rescan finds again (a crafted output under a real txid) stays
+    /// and counts again with that transaction.
+    ///
+    /// All or nothing: on an error the wallet is as it was. The result is ordinary wallet
+    /// data: [`Self::encode`] writes it in serialization format version 1, which an older
+    /// build decodes and goes on rescanning.
+    pub fn reset_for_rescan(&mut self) -> Result<RescanReset, Error> {
+        self.transactionally(|db| db.reset_for_rescan_internal())
+    }
+
     /// A full copy of the wallet.
     pub(crate) fn snapshot(&self) -> Self {
         Self {
@@ -167,6 +239,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             gap_limits: self.gap_limits,
             anchor_retention_interval: self.anchor_retention_interval,
             scan_queue_observer: self.scan_queue_observer.clone(),
+            utxo_response_totals: self.utxo_response_totals.clone(),
         }
     }
 
@@ -635,6 +708,128 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             self.spend_maps.truncate_above(truncation_height);
         }
         Ok(truncation_height)
+    }
+
+    /// The repair rescan (audit 2026-11-14, REPAIR): see [`MemoryWalletDb::reset_for_rescan`].
+    /// Runs inside `transactionally`, so an error leaves the wallet as it was.
+    fn reset_for_rescan_internal(&mut self) -> Result<RescanReset, Error> {
+        let birthday = self.wallet_birthday().ok_or_else(|| {
+            Error::Missing("an account: a wallet without one has nothing to rescan".to_string())
+        })?;
+        let tip = self.chain_tip_height();
+
+        // Everything derived from the chain goes: the note commitment trees with their
+        // checkpoints and subtree roots (a poisoned root, M9, can only be cleared this way:
+        // truncation keeps the cap), the scanned blocks and the spend maps. A sync pass puts
+        // the roots again, and `put_blocks` inserts the frontier of the chain state it is
+        // given, as for a new wallet.
+        let max_checkpoints = self.max_checkpoints;
+        self.sapling = PoolTree::new(ShardTree::new(MemoryShardStore::empty(), max_checkpoints));
+        #[cfg(feature = "orchard")]
+        {
+            self.orchard = PoolTree::new(ShardTree::new(MemoryShardStore::empty(), max_checkpoints));
+            self.ironwood = PoolTree::new(ShardTree::new(MemoryShardStore::empty(), max_checkpoints));
+        }
+        self.blocks.clear();
+        self.spend_maps = crate::types::nullifier::SpendMaps::new();
+
+        // Nothing counts as mined or as observed unspent any more: every such fact came from
+        // a block that is no longer stored, or from the server's word (a status answer, a
+        // UTXO response, the height sent with a raw transaction). That includes heights
+        // below the birthday, which only the server's word can have set and which
+        // truncation to the birthday would keep.
+        self.tx_table.reset_for_rescan();
+        for o in self.transparent.outputs.values_mut() {
+            o.max_observed_unspent_height = None;
+        }
+        self.utxo_response_totals.clear();
+
+        // Notes forget their nullifiers and positions, which the rescan derives again;
+        // impossible ones go (M8), with their locks.
+        let dropped_notes = self.received_notes.reset_for_rescan();
+        for id in &dropped_notes {
+            self.output_locks.0.remove(&Self::note_lock_key(id));
+        }
+
+        // Reviewer R2: every transparent output with no recorded spend that the wallet did
+        // not create goes, whatever raw data, block or height it came with: a server can
+        // supply each of them, and an honest output another device has spent since would
+        // otherwise count for good. The mined state is not consulted (it was just cleared;
+        // testing it here was the ordering fault of the first design). The really unspent
+        // outputs come back with the next sync pass's UTXO query, which starts from the
+        // birthday again: no address has a mined use any more (`utxo_query_height_for`).
+        let foreign = |db: &Self, txid: &TxId| db.tx_table.get(txid).is_none_or(|t| t.created().is_none());
+        let dropped_outputs: Vec<_> = self
+            .transparent
+            .iter()
+            .filter(|o| self.transparent.spends_of(&o.outpoint).next().is_none())
+            .filter(|o| foreign(self, o.outpoint.txid()))
+            .map(|o| o.outpoint.clone())
+            .collect();
+        for op in &dropped_outputs {
+            self.transparent.outputs.remove(op);
+            self.output_locks
+                .0
+                .remove(&(*op.txid(), zcash_protocol::PoolType::Transparent, op.n()));
+            #[cfg(feature = "transparent-inputs")]
+            self.transparent_spend_search_queue.remove(op.txid(), op.n());
+        }
+
+        // Transactions the wallet did not create that nothing refers to any more (typically
+        // those of the dropped outputs and notes) go; one a later pass reports again comes
+        // back. A queued request for the transaction's own data or status counts as a
+        // reference: its answer may restore the transaction's outputs. Such a transaction has
+        // no note, output, sent output or spend, so what goes with its row is what
+        // `remove_transaction` would still find: the requests it caused for other
+        // transactions' data, the prevouts it was recorded as spending
+        // (`transparent_spend_map`), and locks under its txid. In one pass over each table:
+        // a wallet can hold many such transactions.
+        let mut referenced: BTreeSet<TxId> = BTreeSet::new();
+        referenced.extend(self.received_notes.iter().map(|rn| rn.txid()));
+        referenced.extend(self.received_notes.all_spends().flat_map(|(_, txs)| txs.iter().copied()));
+        referenced.extend(self.transparent.iter().map(|o| *o.outpoint.txid()));
+        referenced.extend(self.transparent.spends.values().flatten().copied());
+        referenced.extend(self.sent_notes.iter().map(|(id, _)| *id.txid()));
+        referenced.extend(self.tx_retrieval_queue.iter().map(|(txid, _, _)| *txid));
+        #[cfg(feature = "transparent-inputs")]
+        referenced.extend(self.transparent_spend_search_queue.0.keys().map(|(txid, _)| *txid));
+        let dropped_txs: BTreeSet<TxId> = self
+            .tx_table
+            .iter()
+            .filter(|(txid, tx)| tx.created().is_none() && !referenced.contains(*txid))
+            .map(|(txid, _)| *txid)
+            .collect();
+        self.tx_table.0.retain(|txid, _| !dropped_txs.contains(txid));
+        self.tx_retrieval_queue
+            .0
+            .retain(|_, dependent| dependent.is_none_or(|d| !dropped_txs.contains(&d)));
+        self.transparent.spend_map.retain(|(spender, _)| !dropped_txs.contains(spender));
+        self.output_locks.0.retain(|(txid, _, _), _| !dropped_txs.contains(txid));
+
+        // The scan queue. Below the birthday it stays, except that ranges an explicit rescan
+        // had queued or scanned there are to be scanned again (their blocks are gone too).
+        // From the birthday to the tip everything is to be scanned again.
+        self.scan_queue.trim_to(birthday - 1);
+        for (_, _, priority) in self.scan_queue.0.iter_mut() {
+            if *priority != ScanPriority::Ignored {
+                *priority = ScanPriority::Historic;
+            }
+        }
+        if let Some(tip) = tip.filter(|t| *t >= birthday) {
+            let range = birthday..(tip + 1);
+            self.scan_queue.replace_queue_entries(
+                &range,
+                std::iter::once(ScanRange::from_parts(range.clone(), ScanPriority::Historic)),
+                true,
+            )?;
+        }
+
+        Ok(RescanReset {
+            rescan_from: birthday,
+            dropped_notes: dropped_notes.len(),
+            dropped_transparent_outputs: dropped_outputs.len(),
+            dropped_transactions: dropped_txs.len(),
+        })
     }
 
     /// The least checkpoint of `pool`'s tree at or above `height` (`min_checkpoint_id_at_or_above`).
@@ -1324,6 +1519,10 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
     }
 
     fn update_chain_tip(&mut self, tip_height: BlockHeight) -> Result<(), Error> {
+        // `sync::run` calls this right before each UTXO query (`refresh_utxos`): a new
+        // response starts (audit 2026-11-14, M3; see `utxo_response_totals`). Cleared before
+        // anything that can return early.
+        self.utxo_response_totals.clear();
         self.transactionally(|db| db.update_chain_tip_internal(tip_height))
     }
 
@@ -1355,6 +1554,13 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<AccountId>>,
     ) -> Result<(), Error> {
+        // A compact transaction whose transparent outputs to the wallet sum above MAX_MONEY
+        // exists on no valid chain (audit 2026-11-14, M3, reviewer R8).
+        for tx in blocks.iter().flat_map(|b| b.transactions()) {
+            outputs_within_max_money(tx.transparent_outputs().iter().map(|o| o.txout().value()), || {
+                format!("the transparent outputs of compact transaction {} to the wallet", tx.txid())
+            })?;
+        }
         let anchor_retention = self.anchor_retention();
         #[cfg(feature = "transparent-inputs")]
         let gap_limits = self.gap_limits;
@@ -1375,7 +1581,22 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                     "blocks are non-sequential: {block_height} follows {prev_height}"
                 )),
                 ll_wallet::PutBlocksError::Storage(e) => e,
+                // Error::code() classifies an insert conflict here as TreeConflict; its text
+                // is kept.
                 ll_wallet::PutBlocksError::ShardTree(e) => Error::ShardTree(e),
+                // The scanned blocks' note commitments conflict with what the tree holds,
+                // e.g. a wrong subtree root a malicious server had the wallet store. Every
+                // later pass fails the same way until a repair rescan clears the tree, so it
+                // gets code TreeConflict, which the app turns into a repair offer (audit
+                // 2026-11-14, M9).
+                ll_wallet::PutBlocksError::ShardTreeForBlockRange {
+                    pool,
+                    block_range,
+                    error,
+                } if crate::is_tree_conflict(&error) => Error::TreeConflict {
+                    pool: Some(pool),
+                    what: format!("the note commitments of blocks {block_range:?} ({error})"),
+                },
                 ll_wallet::PutBlocksError::ShardTreeForBlockRange {
                     pool,
                     block_range,
@@ -1398,8 +1619,28 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         #[cfg(feature = "transparent-inputs")]
         return self.transactionally(|db| {
             let observed_height = db.mempool_height().ok_or(Error::ChainHeightUnknown)?;
+            let is_new = db.transparent.get(_output.outpoint()).is_none();
             let (account_id, key_scope) =
                 db.put_transparent_output(_output, observed_height.into(), true)?;
+            // One UTXO query response is the account's unspent outputs at one height, so the
+            // new ones in it cannot sum above MAX_MONEY (audit 2026-11-14, M3). Only outputs
+            // not stored yet count: an outpoint reported again is not counted twice, and
+            // outputs stored before (by an older build, or in an earlier pass) never make an
+            // honest output fail (reviewer R1). A refusal rolls this output back and fails the
+            // pass's `refresh_utxos`.
+            if is_new {
+                let total = db
+                    .utxo_response_totals
+                    .get(&account_id)
+                    .copied()
+                    .unwrap_or(Zatoshis::ZERO);
+                let total = (total + _output.txout().value()).ok_or_else(|| {
+                    Error::ValueOutOfRange(format!(
+                        "the UTXO response pays account {account_id:?} more than MAX_MONEY"
+                    ))
+                })?;
+                db.utxo_response_totals.insert(account_id, total);
+            }
             if let Some(t_key_scope) = key_scope {
                 let account = db
                     .accounts
@@ -1432,6 +1673,14 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         d_tx: DecryptedTransaction<zcash_primitives::transaction::Transaction, AccountId>,
     ) -> Result<(), Error> {
         let chain_tip = self.chain_tip_height().ok_or(Error::ChainHeightUnknown)?;
+        // A transaction whose transparent outputs sum above MAX_MONEY exists on no valid
+        // chain, and could otherwise pay the wallet's addresses impossible amounts (audit
+        // 2026-11-14, M3, reviewer R8). All outputs are summed, as consensus does.
+        if let Some(bundle) = d_tx.tx().transparent_bundle() {
+            outputs_within_max_money(bundle.vout.iter().map(|o| o.value()), || {
+                format!("the transparent outputs of transaction {}", d_tx.tx().txid())
+            })?;
+        }
         let params = self.params.clone();
         #[cfg(feature = "transparent-inputs")]
         let gap_limits = self.gap_limits;

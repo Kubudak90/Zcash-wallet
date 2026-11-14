@@ -23,11 +23,14 @@
 //! seed or viewing key and rescans from the birthday.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::sync::Arc;
 
-use incrementalmerkletree::{Address as TreeAddress, Level, Position};
+use byteorder::ReadBytesExt;
+
+use incrementalmerkletree::{Address as TreeAddress, Position};
 use shardtree::{
-    LocatedTree, ShardTree,
+    LocatedTree, PrunableTree, RetentionFlags, ShardTree, Tree,
     store::{Checkpoint, ShardStore, TreeState, memory::MemoryShardStore},
 };
 use time::OffsetDateTime;
@@ -40,9 +43,10 @@ use zcash_client_backend::{
         scanning::{ScanPriority, ScanRange},
         wallet::TargetHeight,
     },
-    serialization::shardtree::{read_shard, write_shard},
+    serialization::shardtree::write_shard,
     wallet::{Note, NoteId},
 };
+use zcash_encoding::Optional;
 use zcash_keys::{address::Address, keys::UnifiedFullViewingKey};
 use zcash_primitives::{
     block::BlockHash,
@@ -618,31 +622,107 @@ fn tree_w<W: Write, H: HashSer + incrementalmerkletree::Hashable + Clone + Parti
     vec_w(e, retained.iter(), |e, h| e.height(*h))
 }
 
+// The shard serialization of zcash_client_backend 0.25.0 (`serialization::shardtree`), which
+// `write_shard` writes.
+const SHARD_SER_V1: u8 = 1;
+const SHARD_NIL_TAG: u8 = 0;
+const SHARD_LEAF_TAG: u8 = 1;
+const SHARD_PARENT_TAG: u8 = 2;
+
+/// Reads a tree written by `write_shard`, refusing nodes nested more than `max_depth` levels
+/// below the root (audit 2026-11-14, L18).
+///
+/// A copy of `read_shard` (zcash_client_backend 0.25.0, `serialization/shardtree.rs`) plus that
+/// bound: the same version byte, tags, optional annotations, retention-flag check and error
+/// texts, so it accepts exactly the trees `read_shard` accepts that are no deeper than
+/// `max_depth` (`tests::bounded_reader_matches_upstream` checks this on real trees).
+/// `read_shard` recurses once per level of nesting, so a tampered blob nesting a few hundred
+/// thousand Parent tags exhausts the stack, which is a trap the application cannot catch in
+/// wasm. A tree of depth `DEPTH` has its leaves `DEPTH` levels below the cap's root, and a
+/// shard's `SH` levels below its own, so no tree this crate writes is refused.
+fn read_shard_bounded<H: HashSer, R: Read>(mut reader: R, max_depth: u8) -> io::Result<PrunableTree<H>> {
+    fn read_v1<H: HashSer, R: Read>(mut reader: &mut R, depth: u16, max_depth: u8) -> io::Result<PrunableTree<H>> {
+        if depth > u16::from(max_depth) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "tree too deep"));
+        }
+        match reader.read_u8()? {
+            SHARD_PARENT_TAG => {
+                let ann = Optional::read(&mut reader, <H as HashSer>::read)?.map(Arc::new);
+                let left = read_v1(reader, depth + 1, max_depth)?;
+                let right = read_v1(reader, depth + 1, max_depth)?;
+                Ok(Tree::parent(ann, left, right))
+            }
+            SHARD_LEAF_TAG => {
+                let value = <H as HashSer>::read(&mut reader)?;
+                let flags = reader.read_u8().and_then(|bits| {
+                    RetentionFlags::from_bits(bits).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Byte value {bits} does not correspond to a valid set of retention flags"),
+                        )
+                    })
+                })?;
+                Ok(Tree::leaf((value, flags)))
+            }
+            SHARD_NIL_TAG => Ok(Tree::empty()),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Node tag not recognized: {other}"),
+            )),
+        }
+    }
+
+    match reader.read_u8()? {
+        SHARD_SER_V1 => read_v1(&mut reader, 0, max_depth),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Shard serialization version not recognized: {other}"),
+        )),
+    }
+}
+
 fn tree_r<H: HashSer + incrementalmerkletree::Hashable + Clone + PartialEq, const DEPTH: u8, const SH: u8>(
     d: &mut Dec<'_>,
     max_checkpoints: usize,
 ) -> Result<PoolTree<ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SH>, H>, Error> {
     let infallible = |e: std::convert::Infallible| -> Error { match e {} };
+    // Shards (and subtree roots, one per shard) are numbered below this. ShardTree::insert
+    // refuses a root outside the tree (NotContained), so no wallet stored such an index; a
+    // tampered one would make MemoryShardStore::put_shard allocate an empty shard for every
+    // index up to it (audit 2026-11-14, L18).
+    let shard_count = 1u64 << (DEPTH - SH);
     let subtrees = d.vec(|d| {
         let index = d.u64()?;
+        if index >= shard_count {
+            return Err(corrupt(format!("subtree index {index} outside the tree")));
+        }
         let root = d.with_reader(|r| H::read(r))?;
         let end_height = d.height()?;
         Ok((index, SubtreeInfo { root, end_height }))
     })?;
     let mut store = MemoryShardStore::<H, BlockHeight>::empty();
-    let cap = d.with_reader(|r| read_shard(r))?;
+    // The cap is rooted at the tree's root, (DEPTH, 0); the shards at (SH, index). Bounding the
+    // depth and checking each tree against its address with LocatedTree::from_parts (no Parent
+    // at level 0, which ShardTree's operations assume) keeps a tampered blob from trapping or
+    // planting a malformed tree (audit 2026-11-14, L18).
+    let cap = d.with_reader(|r| read_shard_bounded(r, DEPTH))?;
+    LocatedTree::from_parts(TreeAddress::from_parts(DEPTH.into(), 0), cap.clone())
+        .map_err(|_| corrupt("invalid cap"))?;
     store.put_cap(cap).map_err(infallible)?;
     let shards = d.vec(|d| {
-        let level = Level::from(d.u8()?);
+        let level = d.u8()?;
+        if level != SH {
+            return Err(corrupt("shard at the wrong level"));
+        }
         let index = d.u64()?;
-        let tree = d.with_reader(|r| read_shard(r))?;
-        LocatedTree::from_parts(TreeAddress::from_parts(level, index), tree)
+        if index >= shard_count {
+            return Err(corrupt(format!("shard index {index} outside the tree")));
+        }
+        let tree = d.with_reader(|r| read_shard_bounded(r, SH))?;
+        LocatedTree::from_parts(TreeAddress::from_parts(level.into(), index), tree)
             .map_err(|_| corrupt("invalid shard"))
     })?;
     for shard in shards {
-        if u8::from(shard.root_addr().level()) != SH {
-            return Err(corrupt("shard at the wrong level"));
-        }
         store.put_shard(shard).map_err(infallible)?;
     }
     let checkpoints = d.vec(|d| {
@@ -1307,5 +1387,310 @@ mod tests {
         assert!(MemoryWalletDb::decode_new(&bytes, zcash_protocol::consensus::Network::TestNetwork, 100).is_err());
         // Truncated data is refused.
         assert!(MemoryWalletDb::decode_new(&bytes[..bytes.len() - 1], network, 100).is_err());
+    }
+
+    // Bounded decoding of the note commitment trees (audit 2026-11-14, L18).
+
+    const NETWORK: zcash_protocol::consensus::Network = zcash_protocol::consensus::Network::MainNetwork;
+    const SAPLING_DEPTH: u8 = sapling::NOTE_COMMITMENT_TREE_DEPTH;
+    const SAPLING_SH: u8 = zcash_client_backend::data_api::SAPLING_SHARD_HEIGHT;
+    const SHARD_V1: u8 = 1;
+    const NIL: u8 = 0;
+    const LEAF: u8 = 1;
+    const PARENT: u8 = 2;
+
+    /// A serialized shard (as `write_shard` writes it) that is a chain of `parents` Parent
+    /// nodes without annotations, each with its left child the next one and a Nil right
+    /// child, ending in a Nil: its deepest nodes are `parents` levels below the root.
+    fn parent_chain(parents: usize) -> Vec<u8> {
+        let mut b = vec![SHARD_V1];
+        for _ in 0..parents {
+            b.extend_from_slice(&[PARENT, 0]);
+        }
+        b.push(NIL);
+        b.extend(vec![NIL; parents]);
+        b
+    }
+
+    /// One serialized pool tree: subtree roots `(index, root, end height)`, a cap, shards
+    /// `(level, index, shard)`, and no checkpoints.
+    fn tree_segment(subtrees: &[(u64, [u8; 32], u32)], cap: &[u8], shards: &[(u8, u64, Vec<u8>)]) -> Vec<u8> {
+        let mut b = vec![];
+        b.extend_from_slice(&(subtrees.len() as u64).to_le_bytes());
+        for (index, root, end) in subtrees {
+            b.extend_from_slice(&index.to_le_bytes());
+            b.extend_from_slice(root);
+            b.extend_from_slice(&end.to_le_bytes());
+        }
+        b.extend_from_slice(cap);
+        b.extend_from_slice(&(shards.len() as u64).to_le_bytes());
+        for (level, index, shard) in shards {
+            b.push(*level);
+            b.extend_from_slice(&index.to_le_bytes());
+            b.extend_from_slice(shard);
+        }
+        b.extend_from_slice(&0u64.to_le_bytes()); // checkpoints
+        b.extend_from_slice(&0u64.to_le_bytes()); // retained checkpoints
+        b
+    }
+
+    /// An empty wallet's blob with its Sapling tree replaced by `sapling` (the trees are the
+    /// last part of the body; the other pools keep their empty trees).
+    fn blob_with_sapling_tree(sapling: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![];
+        MemoryWalletDb::new(NETWORK, 100).encode(&mut bytes).unwrap();
+        let empty = tree_segment(&[], &parent_chain(0), &[]);
+        let trees = if cfg!(feature = "orchard") { 3 } else { 1 };
+        let prefix_len = bytes.len() - trees * empty.len();
+        for t in 0..trees {
+            let at = prefix_len + t * empty.len();
+            assert_eq!(&bytes[at..at + empty.len()], &empty[..], "the empty wallet ends in empty trees");
+        }
+        let mut blob = bytes[..prefix_len].to_vec();
+        blob.extend_from_slice(sapling);
+        for _ in 1..trees {
+            blob.extend_from_slice(&empty);
+        }
+        blob
+    }
+
+    fn decode(blob: &[u8]) -> Result<MemoryWalletDb<zcash_protocol::consensus::Network>, Error> {
+        MemoryWalletDb::decode_new(blob, NETWORK, 100)
+    }
+
+    fn assert_corrupt(r: Result<MemoryWalletDb<zcash_protocol::consensus::Network>, Error>, what: &str) {
+        match r {
+            Err(Error::CorruptedData(msg)) => {
+                assert!(msg.starts_with("wallet data: "), "{msg}");
+                assert!(msg.contains(what), "expected '{what}' in '{msg}'");
+            }
+            Err(e) => panic!("expected CorruptedData ({what}), got {e}"),
+            Ok(_) => panic!("expected CorruptedData ({what}), the blob was accepted"),
+        }
+    }
+
+    #[test]
+    fn splices_the_sapling_tree_into_an_empty_wallet() {
+        // The harness itself: the empty Sapling tree gives back the empty wallet.
+        let blob = blob_with_sapling_tree(&tree_segment(&[], &parent_chain(0), &[]));
+        let mut bytes = vec![];
+        MemoryWalletDb::new(NETWORK, 100).encode(&mut bytes).unwrap();
+        assert_eq!(blob, bytes);
+        decode(&blob).unwrap();
+    }
+
+    #[test]
+    fn rejects_cap_nested_beyond_depth() {
+        // A cap 40 levels deep reaches below the leaves of a depth-32 tree.
+        let blob = blob_with_sapling_tree(&tree_segment(&[], &parent_chain(40), &[]));
+        assert_corrupt(decode(&blob), "too deep");
+        // One level past the bound is the first refused.
+        let blob = blob_with_sapling_tree(&tree_segment(&[], &parent_chain(usize::from(SAPLING_DEPTH) + 1), &[]));
+        assert_corrupt(decode(&blob), "too deep");
+    }
+
+    #[test]
+    fn rejects_shard_nested_beyond_shard_height() {
+        // Just past the shard's height (LocatedTree::from_parts refused this before too).
+        let shard = parent_chain(usize::from(SAPLING_SH) + 1);
+        let blob = blob_with_sapling_tree(&tree_segment(&[], &parent_chain(0), &[(SAPLING_SH, 0, shard)]));
+        assert_corrupt(decode(&blob), "too deep");
+    }
+
+    /// A tampered blob nesting far deeper than any tree must be refused without recursing
+    /// once per level: unbounded, this exhausts the stack (a wasm trap in the browser).
+    #[test]
+    fn rejects_deep_trees_without_exhausting_the_stack() {
+        let deep = parent_chain(200_000);
+        let blob = blob_with_sapling_tree(&tree_segment(&[], &deep, &[]));
+        assert_corrupt(decode(&blob), "too deep");
+        let blob = blob_with_sapling_tree(&tree_segment(&[], &parent_chain(0), &[(SAPLING_SH, 0, deep)]));
+        assert_corrupt(decode(&blob), "too deep");
+    }
+
+    #[test]
+    fn rejects_out_of_range_shard_index() {
+        let blob = blob_with_sapling_tree(&tree_segment(
+            &[],
+            &parent_chain(0),
+            &[(SAPLING_SH, 1 << (SAPLING_DEPTH - SAPLING_SH), parent_chain(0))],
+        ));
+        assert_corrupt(decode(&blob), "shard index");
+        // An index that would make the store allocate a shard per index up to it.
+        let blob = blob_with_sapling_tree(&tree_segment(&[], &parent_chain(0), &[(SAPLING_SH, u64::MAX, parent_chain(0))]));
+        assert_corrupt(decode(&blob), "shard index");
+    }
+
+    #[test]
+    fn rejects_out_of_range_subtree_index() {
+        let blob = blob_with_sapling_tree(&tree_segment(
+            &[(1 << (SAPLING_DEPTH - SAPLING_SH), [0; 32], 1_000_000)],
+            &parent_chain(0),
+            &[],
+        ));
+        assert_corrupt(decode(&blob), "subtree index");
+    }
+
+    /// The bounds are exactly those of a real tree: nodes down to level 0, the last shard
+    /// and the last subtree root of the tree.
+    #[test]
+    fn accepts_trees_at_the_bounds() {
+        let last = (1u64 << (SAPLING_DEPTH - SAPLING_SH)) - 1;
+        let blob = blob_with_sapling_tree(&tree_segment(
+            &[(0, [0; 32], 1_000_000), (last, [0; 32], 2_000_000)],
+            &parent_chain(usize::from(SAPLING_DEPTH)),
+            &[(SAPLING_SH, 0, parent_chain(usize::from(SAPLING_SH))), (SAPLING_SH, last, parent_chain(0))],
+        ));
+        let db = decode(&blob).unwrap();
+        assert_eq!(db.sapling.subtrees.len(), 2);
+        // (The store fills the shards in between with empty ones, so this re-encodes longer.)
+        let mut again = vec![];
+        db.encode(&mut again).unwrap();
+        decode(&again).unwrap();
+    }
+
+    /// How many levels the deepest node of `t` lies below its root.
+    fn depth<A, V>(t: &Tree<A, V>) -> usize {
+        match &**t {
+            shardtree::Node::Parent { left, right, .. } => 1 + depth(left).max(depth(right)),
+            _ => 0,
+        }
+    }
+
+    /// `read_shard_bounded(bytes, max_depth)` gives what upstream's `read_shard(bytes)` gives
+    /// (the same tree after reading the same bytes, or an error of the same kind and text),
+    /// except that it refuses, with "tree too deep", a tree nested deeper than `max_depth`.
+    /// Returns whether upstream accepted the bytes.
+    fn same_as_upstream<H: HashSer + PartialEq + std::fmt::Debug>(bytes: &[u8], max_depth: u8) -> bool {
+        use zcash_client_backend::serialization::shardtree::read_shard;
+        let (mut up_rest, mut rest) = (bytes, bytes);
+        let upstream = read_shard::<H, _>(&mut up_rest);
+        let bounded = read_shard_bounded::<H, _>(&mut rest, max_depth);
+        match (upstream, bounded) {
+            (Ok(a), Ok(b)) => {
+                assert!(depth(&a) <= usize::from(max_depth));
+                assert_eq!(a, b);
+                assert_eq!(up_rest.len(), rest.len(), "both read the same bytes");
+                true
+            }
+            (Ok(a), Err(e)) => {
+                assert_eq!(e.to_string(), "tree too deep");
+                assert!(depth(&a) > usize::from(max_depth), "refused a tree within the bound: {e}");
+                true
+            }
+            (Err(e), Ok(_)) => panic!("upstream refuses ({e}) what the bounded reader accepts"),
+            (Err(a), Err(b)) => {
+                if b.to_string() != "tree too deep" {
+                    assert_eq!((a.kind(), a.to_string()), (b.kind(), b.to_string()));
+                }
+                false
+            }
+        }
+    }
+
+    /// Every malformed variant of one serialized tree: each byte (sampled for long trees)
+    /// replaced by values that make a bad version, a bad tag or bad retention flags, and the
+    /// tree cut short.
+    fn mutations_same_as_upstream<H: HashSer + PartialEq + std::fmt::Debug>(bytes: &[u8], max_depth: u8) {
+        let stride = (bytes.len() / 256).max(1);
+        for at in (0..bytes.len()).step_by(stride) {
+            for v in [0u8, 1, 2, 3, 0x07, 0x08, 0xff] {
+                let mut m = bytes.to_vec();
+                m[at] = v;
+                same_as_upstream::<H>(&m, max_depth);
+            }
+        }
+        for cut in (0..bytes.len()).step_by(stride) {
+            assert!(!same_as_upstream::<H>(&bytes[..cut], max_depth), "a cut tree is refused");
+        }
+    }
+
+    /// The cap and every shard of a pool tree, serialized, with the depth bound tree_r uses.
+    fn serialized_trees<H, const DEPTH: u8, const SH: u8>(
+        pool_tree: &PoolTree<ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SH>, H>,
+    ) -> Vec<(Vec<u8>, u8)>
+    where
+        H: HashSer + incrementalmerkletree::Hashable + Clone + PartialEq,
+    {
+        let store = pool_tree.tree.store();
+        let mut out = vec![];
+        let mut cap = vec![];
+        write_shard(&mut cap, &store.get_cap().unwrap()).unwrap();
+        out.push((cap, DEPTH));
+        for addr in store.get_shard_roots().unwrap() {
+            let shard = store.get_shard(addr).unwrap().unwrap();
+            let mut b = vec![];
+            write_shard(&mut b, shard.root()).unwrap();
+            out.push((b, SH));
+        }
+        out
+    }
+
+    /// The bounded reader accepts exactly what upstream's read_shard accepts, on every real
+    /// cap and shard of the golden blobs (the mainnet wallet's real trees and the funded
+    /// wallet's), on malformed variants of them, and on hand-made malformed trees (audit
+    /// 2026-11-14, L18; reviewer D2-R10).
+    #[cfg(all(feature = "orchard", feature = "transparent-inputs"))]
+    #[test]
+    fn bounded_reader_matches_upstream() {
+        use orchard::tree::MerkleHashOrchard;
+
+        use crate::testing::{GOLDEN_FUNDED, GOLDEN_MAINNET, funded_network, golden_path};
+
+        fn check_pool<H, const DEPTH: u8, const SH: u8>(
+            pool_tree: &PoolTree<ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SH>, H>,
+        ) -> usize
+        where
+            H: HashSer + incrementalmerkletree::Hashable + Clone + PartialEq + std::fmt::Debug,
+        {
+            let trees = serialized_trees(pool_tree);
+            for (i, (bytes, max_depth)) in trees.iter().enumerate() {
+                assert!(same_as_upstream::<H>(bytes, *max_depth), "a real tree is accepted");
+                // Tighter bounds split exactly at the tree's own depth.
+                for tighter in 0..*max_depth {
+                    same_as_upstream::<H>(bytes, tighter);
+                }
+                // The cap and a sample of the shards (there are thousands, most alike).
+                if i < 40 || i % 97 == 0 {
+                    mutations_same_as_upstream::<H>(bytes, *max_depth);
+                }
+            }
+            trees.len()
+        }
+
+        let mainnet = std::fs::read(golden_path(GOLDEN_MAINNET)).unwrap();
+        let db = MemoryWalletDb::decode_new(&mainnet, NETWORK, 100).unwrap();
+        let n = check_pool(&db.sapling) + check_pool::<MerkleHashOrchard, 32, 16>(&db.orchard)
+            + check_pool::<MerkleHashOrchard, 32, 16>(&db.ironwood);
+        assert!(n > 3, "the mainnet wallet has shards");
+
+        let funded = std::fs::read(golden_path(GOLDEN_FUNDED)).unwrap();
+        let db = MemoryWalletDb::decode_new(&funded, funded_network(), 100).unwrap();
+        let n = check_pool(&db.sapling) + check_pool::<MerkleHashOrchard, 32, 16>(&db.orchard)
+            + check_pool::<MerkleHashOrchard, 32, 16>(&db.ironwood);
+        assert!(n > 3, "the funded wallet has shards");
+
+        // Hand-made malformed trees: both refuse each, with the same error.
+        let leaf = |flags: u8| [&[SHARD_V1, LEAF][..], &[0u8; 32], &[flags]].concat();
+        assert!(same_as_upstream::<sapling::Node>(&leaf(0x01), SAPLING_SH), "a valid leaf");
+        for bad in [
+            vec![],                     // nothing
+            vec![2, NIL],               // unknown version
+            vec![0, NIL],               // unknown version
+            vec![SHARD_V1, 3],          // unknown tag
+            vec![SHARD_V1, 0xff],       // unknown tag
+            vec![SHARD_V1, PARENT, 2],  // bad annotation flag
+            vec![SHARD_V1, PARENT, 0],  // cut short
+            leaf(0x10),                 // unknown retention flag
+            leaf(0xff),                 // unknown retention flags
+            leaf(0x01)[..20].to_vec(),  // cut short
+        ] {
+            assert!(!same_as_upstream::<sapling::Node>(&bad, SAPLING_SH), "{bad:?} is refused");
+            assert!(!same_as_upstream::<MerkleHashOrchard>(&bad, 16), "{bad:?} is refused");
+        }
+        // A tree deeper than the bound is refused by the bounded reader only.
+        assert!(same_as_upstream::<sapling::Node>(&parent_chain(17), SAPLING_SH));
+        assert!(read_shard_bounded::<sapling::Node, _>(&parent_chain(17)[..], SAPLING_SH).is_err());
+        assert!(read_shard_bounded::<sapling::Node, _>(&parent_chain(16)[..], SAPLING_SH).is_ok());
     }
 }

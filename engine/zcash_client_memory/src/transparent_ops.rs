@@ -297,6 +297,17 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     }
 
     /// Whether the output's creating transaction is coinbase (`IFNULL(tx_index, 1) == 0`).
+    ///
+    /// Known limit (audit 2026-11-14, INFO-coinbase; deferred, documented only): the index
+    /// is what the server reported. `put_tx_meta` overwrites it with the compact block's
+    /// index, and `put_tx_data` keeps a stored index over the raw transaction's own coinbase
+    /// flag (`entry.tx_index.or(coinbase_index)`). A lying server can therefore make an
+    /// ordinary output look like an immature coinbase output (index 0), which only delays
+    /// spending it, or report a coinbase transaction at another index, so that an immature
+    /// coinbase output counts as spendable; the shielding transaction built from it is then
+    /// rejected by the network. Neither loses funds or stops syncing. A later fix needs no
+    /// format change: when the stored raw transaction is coinbase, `put_tx_data` sets the
+    /// index to 0 and `put_tx_meta` does not overwrite it.
     fn is_coinbase(tx: &TransactionEntry) -> bool {
         tx.tx_index() == Some(0)
     }

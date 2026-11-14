@@ -18,6 +18,7 @@ use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_protocol::{
     ShieldedPool,
     consensus::{self, BlockHeight},
+    value::Zatoshis,
 };
 
 #[cfg(feature = "orchard")]
@@ -162,6 +163,14 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     pub(crate) anchor_retention_interval: AnchorRetentionInterval,
     /// Told the scan queue's size after each write ([`Self::set_scan_queue_observer`]).
     pub(crate) scan_queue_observer: ObserverSlot,
+    /// The value of the new transparent outputs each account received in the current UTXO
+    /// query response (`put_received_transparent_utxo` since the last `update_chain_tip`,
+    /// which `sync::run` calls right before each `refresh_utxos`). One response is the
+    /// account's UTXO set at one height, so it cannot exceed MAX_MONEY; a response that
+    /// does is refused (audit 2026-11-14, M3). Per response, not over the stored outputs,
+    /// so that phantom outputs an older build stored never block an honest one (reviewer
+    /// R1). Not wallet data: neither encoded nor copied into a decoded wallet.
+    pub(crate) utxo_response_totals: BTreeMap<AccountId, Zatoshis>,
 }
 
 impl<P: consensus::Parameters> MemoryWalletDb<P> {
@@ -193,6 +202,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             gap_limits: GapLimits::default(),
             anchor_retention_interval: AnchorRetentionInterval::ZIP_318,
             scan_queue_observer: ObserverSlot::default(),
+            utxo_response_totals: BTreeMap::new(),
         }
     }
 

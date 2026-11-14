@@ -27,7 +27,8 @@ mod wallet_write;
 
 pub use block_source::*;
 pub use serialization::FORMAT_VERSION;
-pub use error::Error;
+pub use error::{Error, is_tree_conflict};
+pub use wallet_write::RescanReset;
 pub use types::{
     Account, AccountId, MemoryWalletDb, ReceivedNote, ReceivedNoteTable, ReceivedTransparentOutput,
     ScanQueueObserver, ScanQueueSize, SentNoteTable, SentOutput, SentOutputId, TransactionEntry,

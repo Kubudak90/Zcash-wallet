@@ -36,6 +36,7 @@ use zcash_protocol::{
     PoolType, ShieldedPool,
     consensus::{self, BlockHeight},
     memo::Memo,
+    value::BalanceError,
 };
 use zip32::fingerprint::SeedFingerprint;
 
@@ -195,7 +196,11 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             {
                 continue;
             }
-            let value = rn.note().value();
+            // A note above MAX_MONEY (stored by an older build) is left out (audit
+            // 2026-11-14, M8).
+            let Some(value) = rn.value() else {
+                continue;
+            };
             // An unpositioned note is not spendable; treat it as ChainTip (> Scanned).
             let max_priority = rn
                 .commitment_tree_position()
@@ -795,6 +800,17 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             .ids()
             .map(|id| (id, AccountBalance::ZERO))
             .collect();
+        // These sums add only stored note and output values, which came from the server: an
+        // overflow means the wallet holds amounts no valid chain can (phantom outputs or
+        // notes a malicious server had stored, possibly across several passes). It gets code
+        // ValueOutOfRange, so that the app offers a repair rescan instead of a generic error
+        // (audit 2026-11-14, M3); a capped total would show a made-up balance.
+        let impossible = |e: Error| match e {
+            Error::Balance(BalanceError::Overflow) => Error::ValueOutOfRange(
+                "the wallet's stored notes and outputs sum above MAX_MONEY".into(),
+            ),
+            e => e,
+        };
         for pool in Self::shielded_pools() {
             self.add_pool_balances(
                 *pool,
@@ -802,14 +818,16 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 anchor_height,
                 confirmations_policy,
                 &mut account_balances,
-            )?;
+            )
+            .map_err(impossible)?;
         }
         #[cfg(feature = "transparent-inputs")]
         self.add_transparent_account_balances(
             target_height,
             confirmations_policy,
             &mut account_balances,
-        )?;
+        )
+        .map_err(impossible)?;
 
         Ok(Some(WalletSummary::new(
             account_balances,
@@ -1082,12 +1100,16 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
         let tx_trusted = tx.is_some_and(|t| t.is_trusted());
         let mut out = vec![];
         for rn in self.received_notes.iter().filter(|rn| rn.txid() == txid) {
+            // A note above MAX_MONEY is not reported (audit 2026-11-14, M8).
+            let Some(value) = rn.value() else {
+                continue;
+            };
             let (max_sh, sh_trusted) = self.shielding_inputs(rn.account_id(), &txid);
             let pool = PoolType::Shielded(rn.pool());
             out.push(ReceivedTransactionOutput::from_parts(
                 pool,
                 usize::from(rn.output_index()),
-                rn.note().value(),
+                value,
                 confirmations_policy.confirmations_until_spendable(
                     target_height,
                     pool,

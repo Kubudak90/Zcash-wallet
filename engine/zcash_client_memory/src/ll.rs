@@ -65,7 +65,7 @@ use crate::{
     error::Error,
     types::{
         data_requests::TxQueryType,
-        notes::{NewReceivedNote, SentOutput, SentOutputId},
+        notes::{NewReceivedNote, SentOutput, SentOutputId, note_raw_value},
     },
 };
 
@@ -95,10 +95,22 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         if !self.tx_table.contains(&tx_ref) {
             return Err(Error::TransactionNotFound(tx_ref));
         }
+        let note = output.to_wallet_note();
+        // A note above MAX_MONEY exists on no valid chain: only a malicious server can hand
+        // one over (a compact block's or a raw transaction's note decrypts to any value).
+        // zcash_client_backend's `Note::value()` panics on it, which traps the wasm, so it is
+        // refused before anything is written; both callers (put_blocks, store_decrypted_tx)
+        // run inside `transactionally` and call this before upstream reads the note's value,
+        // so the sync pass stores nothing and fails with code ValueOutOfRange (audit
+        // 2026-11-14, M8).
+        if Zatoshis::from_u64(note_raw_value(&note)).is_err() {
+            return Err(Error::ValueOutOfRange(format!(
+                "received {pool:?} note value above MAX_MONEY in transaction {tx_ref}"
+            )));
+        }
         if let Some(spending_tx) = spent_in {
             self.ensure_tx_from_locator(spending_tx)?;
         }
-        let note = output.to_wallet_note();
         let output_index = u16::try_from(output.index())?;
         let address_id = self.ensure_note_address(
             account_id,
@@ -123,7 +135,35 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     }
 
     /// `mark_*_note_spent`.
+    ///
+    /// A spend seen in a scanned block overrides a mined status the server merely claimed for
+    /// another spender of the same note (audit 2026-11-14, INFO-mark_spent). Consensus allows
+    /// one mined spend of a nullifier, so when `tx_ref` was seen in a scanned block, every other
+    /// recorded spender that counts as mined without having been seen in one (a
+    /// `set_transaction_status(Mined)` answer: no block, or no index in it) is un-mined first,
+    /// as truncation would; its status request becomes active again, so the server can
+    /// re-assert it. Without this, the claim made every sync pass fail at the spend. Two
+    /// spenders both seen in scanned blocks remain an error.
     fn mark_shielded_spent(&mut self, nf: Nullifier, tx_ref: TxId) -> Result<bool, Error> {
+        let seen_in_block = |tx: &crate::TransactionEntry| tx.block().is_some() && tx.tx_index().is_some();
+        if self.tx_table.get(&tx_ref).is_some_and(seen_in_block) {
+            if let Some(note_id) = self.received_notes.by_nullifier(&nf).map(|rn| rn.note_id()) {
+                let claimed: Vec<TxId> = self
+                    .received_notes
+                    .spends_of(&note_id)
+                    .filter(|other| **other != tx_ref)
+                    .filter(|other| {
+                        self.tx_table
+                            .get(other)
+                            .is_some_and(|tx| tx.mined_height().is_some() && !seen_in_block(tx))
+                    })
+                    .copied()
+                    .collect();
+                for txid in claimed {
+                    self.tx_table.unmine(&txid);
+                }
+            }
+        }
         self.received_notes.mark_spent(&nf, tx_ref, &self.tx_table)
     }
 
@@ -169,7 +209,16 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             fallback_start_height
         };
         let range_min = range_min.map(|h| birthday_height.map_or(h, |b| std::cmp::max(b, h)));
-        let range_max = shard_end(*max_idx).map(|end| end + 1);
+        // The completing height is what the server reported for the subtree root. An honest
+        // root cannot complete above the server's chain tip, so the range ends at the wallet's
+        // tip + 1 at most: an inflated height would otherwise become a FoundNote range above
+        // the tip, which chain_tip_height() then reports as the tip (audit 2026-11-14, L19).
+        // Blocks the server mined since the last tip update are queued by the next one.
+        let chain_tip = self.chain_tip_height();
+        let range_max = shard_end(*max_idx).map(|end| match chain_tip {
+            Some(tip) => (end + 1).min(tip + 1),
+            None => end + 1,
+        });
         Some(Range {
             start: range.start.min(range_min.unwrap_or(range.start)),
             end: range.end.max(range_max.unwrap_or(range.end)),
@@ -1185,5 +1234,71 @@ impl<P: consensus::Parameters> AddressStore for MemoryWalletDb<P> {
         self.require_account(account_id)?;
         self.addresses
             .store_range(account_id, KeyScope::from_transparent(key_scope)?, list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use incrementalmerkletree::Hashable;
+    use secrecy::SecretVec;
+    use zcash_client_backend::data_api::{AccountBirthday, WalletWrite, chain::ChainState};
+    use zcash_protocol::consensus::Network;
+
+    use super::*;
+    use crate::{PRUNING_DEPTH, types::memory_wallet::SubtreeInfo};
+
+    const BIRTHDAY: u32 = 3_000_000;
+    const TIP: u32 = 3_000_100;
+    const SCANNED: u32 = 3_000_050;
+
+    /// A wallet whose chain tip is TIP, and whose Sapling subtree 0 a server reported as
+    /// completed far above it.
+    fn wallet_with_inflated_subtree_end() -> MemoryWalletDb<Network> {
+        let mut db = MemoryWalletDb::new(Network::MainNetwork, PRUNING_DEPTH as usize);
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from_u32(BIRTHDAY - 1), BlockHash([0; 32])),
+            None,
+        );
+        db.create_account("test", &SecretVec::new(vec![7u8; 32]), &birthday, None)
+            .unwrap();
+        db.update_chain_tip(BlockHeight::from_u32(TIP)).unwrap();
+        db.sapling.subtrees.insert(
+            0,
+            SubtreeInfo {
+                root: sapling::Node::empty_leaf(),
+                end_height: BlockHeight::from_u32(499_000_000),
+            },
+        );
+        db
+    }
+
+    /// Audit 2026-11-14, L19: a subtree's completing height comes from the server; the range
+    /// to scan for a note in it ends at the wallet's chain tip at most.
+    #[test]
+    fn extend_range_clips_to_chain_tip() {
+        let db = wallet_with_inflated_subtree_end();
+        let h = BlockHeight::from_u32(SCANNED);
+        let extended = db
+            .extend_range(
+                ShieldedPool::Sapling,
+                &(h..h + 1),
+                &BTreeSet::from([0]),
+                None,
+                db.wallet_birthday(),
+            )
+            .expect("an extended range");
+        assert!(extended.end <= BlockHeight::from_u32(TIP + 1), "{extended:?}");
+        assert!(extended.start <= h && extended.end >= h + 1, "the scanned range is never cut");
+    }
+
+    /// Audit 2026-11-14, L19: scanning a note in that subtree leaves the wallet's chain tip
+    /// where the last chain tip update put it.
+    #[test]
+    fn scan_complete_keeps_chain_tip() {
+        let mut db = wallet_with_inflated_subtree_end();
+        let h = BlockHeight::from_u32(SCANNED);
+        db.scan_complete(h..h + 1, &[(ShieldedPool::Sapling, Position::from(5))])
+            .unwrap();
+        assert_eq!(db.chain_tip_height(), Some(BlockHeight::from_u32(TIP)));
     }
 }
