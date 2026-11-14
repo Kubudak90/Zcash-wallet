@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveConfig, type Plugin } from 'vite';
 
 import { FAKE_ENGINE_MARKER } from '../../src/engine/fake-marker';
-import { CSP, HEADER_CSP, buildEnvGuard, cspPlugin, pinnedEngine, vendorList } from '../../vite.security';
+import { CSP, HEADER_CSP, PERMISSIONS_POLICY, buildEnvGuard, cspPlugin, pinnedEngine, vendorList } from '../../vite.security';
+import viteConfig from '../../vite.config';
 
 // Review round 7, PLAT-2, PLAT-3 and DRIFT-1.
 
@@ -43,6 +44,20 @@ describe('the CSP', () => {
       .find((l) => l.trim().startsWith('Content-Security-Policy:'));
     expect(line?.trim()).toBe(`Content-Security-Policy: ${HEADER_CSP}`);
     expect(HEADER_CSP).toBe(`${CSP}; frame-ancestors 'none'`);
+  });
+
+  it('comes with a Permissions-Policy in public/_headers and vite preview (audit 2026-11-14, L16a)', () => {
+    // The landing page's list. clipboard-write stays allowed: Receive copies addresses
+    // (src/lib/clipboard.ts).
+    expect(PERMISSIONS_POLICY).toBe('camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+    const lines = read('public/_headers')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('Permissions-Policy:'));
+    expect(lines).toEqual([`Permissions-Policy: ${PERMISSIONS_POLICY}`]);
+    const preview = viteConfig.preview?.headers as Record<string, string> | undefined;
+    expect(preview?.['Permissions-Policy']).toBe(PERMISSIONS_POLICY);
+    expect(preview?.['Content-Security-Policy']).toBe(HEADER_CSP);
   });
 
   it('is the same in deploy/vercel.json, which also makes the wallet cross-origin isolated', () => {

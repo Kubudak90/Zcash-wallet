@@ -1,6 +1,20 @@
 import { expect, test, type Page } from '@playwright/test';
 
 import { isShieldedOnlyUnified } from '../../src/lib/address';
+import { PERMISSIONS_POLICY } from '../../vite.security';
+
+/** A securitypolicyviolation event as the init script below records it. */
+interface CspEvent {
+  directive: string;
+  blocked: string;
+  disposition: string;
+  source: string;
+}
+declare global {
+  interface Window {
+    __csp?: CspEvent[];
+  }
+}
 
 const PASSWORD = 'Gizli-Parola-2026';
 
@@ -18,11 +32,35 @@ test('real engine: create a wallet, sync from the tip, lock and unlock', async (
     console.log(`[browser] ${text}`);
     failures.push(text);
   };
+  // A CSP violation fails the test too (audit 2026-11-14, L16a): the page's events are
+  // collected below; violations in the engine's workers do not reach the document, but
+  // Chrome logs them to the console. Report-only ones (none are sent today) do not count.
   page.on('console', (msg) => {
-    if (/panicked|rebuilding the wallet database/.test(msg.text())) fail(msg.text());
-    else if (msg.type() === 'error') console.log(`[browser] ${msg.text()}`);
+    const text = msg.text();
+    if (/panicked|rebuilding the wallet database/.test(text)) fail(text);
+    else if (/Content Security Policy|Refused to/.test(text) && !/\[Report Only\]/.test(text)) fail(text);
+    else if (msg.type() === 'error') console.log(`[browser] ${text}`);
   });
   page.on('pageerror', (err) => fail(String(err)));
+  await page.addInitScript(() => {
+    const seen: CspEvent[] = [];
+    window.__csp = seen;
+    document.addEventListener('securitypolicyviolation', (e) => {
+      seen.push({
+        directive: e.effectiveDirective,
+        blocked: e.blockedURI,
+        disposition: e.disposition,
+        source: `${e.sourceFile}:${e.lineNumber}:${e.columnNumber}`,
+      });
+    });
+  });
+  async function cspViolations(): Promise<CspEvent[]> {
+    const all = (await page.evaluate(() => window.__csp ?? [])) as CspEvent[];
+    for (const e of all.filter((v) => v.disposition !== 'enforce')) {
+      test.info().annotations.push({ type: 'csp-report-only', description: JSON.stringify(e) });
+    }
+    return all.filter((v) => v.disposition === 'enforce');
+  }
 
   const status = page.getByTestId('sync-status');
   // `idle` is only set once a sync pass has resolved and the database is saved.
@@ -45,6 +83,7 @@ test('real engine: create a wallet, sync from the tip, lock and unlock', async (
   const meta = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
   expect(meta).toContain("default-src 'self'");
   expect(response?.headers()['content-security-policy']).toBe(`${meta}; frame-ancestors 'none'`);
+  expect(response?.headers()['permissions-policy']).toBe(PERMISSIONS_POLICY);
   // Reaching the welcome screen means wasm, the thread pool and the
   // lightwalletd connection all initialised.
   await page.getByRole('button', { name: 'Create a new wallet' }).click({ timeout: 120_000 });
@@ -129,5 +168,6 @@ test('real engine: create a wallet, sync from the tip, lock and unlock', async (
   const third = await receive();
   expect([first.shielded, second.shielded]).not.toContain(third.shielded);
   expect(third.transparent).toBe(first.transparent);
+  expect(await cspViolations()).toEqual([]);
   expect(failures).toEqual([]);
 });

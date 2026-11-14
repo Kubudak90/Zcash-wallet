@@ -110,6 +110,14 @@ export const CSP = [
  */
 export const HEADER_CSP = `${CSP}; frame-ancestors 'none'`;
 
+/**
+ * Powerful features the wallet never uses, switched off for the page and anything it could
+ * embed (audit 2026-11-14, L16a): the landing page's list. clipboard-write is left alone,
+ * Receive copies addresses (src/lib/clipboard.ts). A header only (public/_headers,
+ * `vite preview`); tests/unit/vite-security.test.ts keeps them equal.
+ */
+export const PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=(), payment=(), usb=()';
+
 const CHARSET = '<meta charset="UTF-8" />';
 
 /**

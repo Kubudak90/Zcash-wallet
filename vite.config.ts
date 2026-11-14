@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { HEADER_CSP, buildEnvGuard, cspPlugin, pinnedEngine } from './vite.security';
+import { HEADER_CSP, PERMISSIONS_POLICY, buildEnvGuard, cspPlugin, pinnedEngine } from './vite.security';
 import { webzjsNestedWorkers, webzjsNoEval } from './vite.webzjs';
 
 // WebZjs uses SharedArrayBuffer for its thread pool, which browsers only allow
@@ -48,6 +48,9 @@ export default defineConfig({
   },
   server: { headers: isolationHeaders },
   // The header CSP too, so `npm run test:e2e:real` runs the engine's workers under it, as
-  // public/_headers serves them. Not on the dev server: React refresh needs inline scripts.
-  preview: { headers: { ...isolationHeaders, 'Content-Security-Policy': HEADER_CSP } },
+  // public/_headers serves them, and the Permissions-Policy. Not on the dev server: React
+  // refresh needs inline scripts.
+  preview: {
+    headers: { ...isolationHeaders, 'Content-Security-Policy': HEADER_CSP, 'Permissions-Policy': PERMISSIONS_POLICY },
+  },
 });
