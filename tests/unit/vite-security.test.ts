@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -91,6 +91,15 @@ describe('the pinned engine check', () => {
     checkout();
     writeFileSync(join(dir, 'vendor', 'extra.js'), '');
     expect(() => run(pinnedEngine(dir, {}), 'buildStart')).toThrow(/not the pinned engine/);
+  });
+
+  it('refuses a vendor/ with an entry that is neither a file nor a directory (audit 2026-11-14, L15)', () => {
+    checkout();
+    // A symlink added after the list was written was skipped, and the build passed.
+    symlinkSync(join(dir, 'vendor', 'B.txt'), join(dir, 'vendor', 'webzjs-wallet', 'link.js'));
+    expect(() => vendorList(join(dir, 'vendor'))).toThrow(/webzjs-wallet\/link.js is not a regular file or directory/);
+    expect(() => run(pinnedEngine(dir, {}), 'buildStart')).toThrow(/could not be read/);
+    expect(() => run(pinnedEngine(dir, { CELARI_UNPINNED_ENGINE: '1' }), 'buildStart')).toThrow(/could not be read/);
   });
 
   it('builds anyway with CELARI_UNPINNED_ENGINE=1, and says so', () => {

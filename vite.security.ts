@@ -132,7 +132,10 @@ export function cspPlugin(): Plugin {
 /**
  * The list scripts/webzjs-vendor.sha256 holds, computed for `dir` as CI computes it:
  *   (cd vendor && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum)
- * Regular files only, named './<path>', sorted by their bytes.
+ * Regular files only, named './<path>', sorted by their bytes. Any other entry (a symlink, a
+ * FIFO, ...) throws, as CI's check of vendor/ refuses it: the list covers files only, so a
+ * symlink added next to the listed files was skipped and the build passed, while Vite would
+ * follow it into the bundle (audit 2026-11-14, L15).
  */
 export function vendorList(dir: string): string {
   // Walked by hand: Dirent.parentPath of a recursive readdir needs Node 20.12 or later.
@@ -140,7 +143,8 @@ export function vendorList(dir: string): string {
     readdirSync(join(dir, sub), { withFileTypes: true }).flatMap((d) => {
       const path = sub ? `${sub}/${d.name}` : d.name;
       if (d.isDirectory()) return walk(path);
-      return d.isFile() ? [`./${path}`] : [];
+      if (d.isFile()) return [`./${path}`];
+      throw new Error(`${path} is not a regular file or directory`);
     });
   const files = walk('').sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
   return files
