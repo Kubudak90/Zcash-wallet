@@ -3,7 +3,7 @@ import { useId, useState, type FocusEvent, type FormEvent, type ReactNode } from
 import { ErrorDetails, Notice, PasswordField, Screen, Spinner, StrengthMeter } from '../components/ui';
 import { useI18n } from '../i18n';
 import { WalletExistsError } from '../lib/storage';
-import { MIN_PASSWORD_LENGTH } from '../lib/vault';
+import { MIN_NEW_PASSWORD_LENGTH } from '../lib/vault';
 import { OtherTabError, ServerNotAnsweringError } from '../state/controller';
 import { Flow } from './AccountLayout';
 
@@ -28,7 +28,7 @@ export function PasswordSetup({
   const tooShortId = useId();
   const mismatchId = useId();
 
-  const tooShort = password.length < MIN_PASSWORD_LENGTH;
+  const tooShort = password.length < MIN_NEW_PASSWORD_LENGTH;
   const showTooShort = password !== '' && tooShort;
   // While the repeat is being typed, a correct start is not an error yet; the
   // error is announced as it appears. Outside that field any difference is,
@@ -72,7 +72,7 @@ export function PasswordSetup({
           <StrengthMeter password={password} />
           {/* The error slots stay mounted (empty when valid) so the polite live region exists before its text. */}
           <p id={tooShortId} className="field-error" aria-live="polite">
-            {showTooShort && t('password.tooShort', { n: MIN_PASSWORD_LENGTH })}
+            {showTooShort && t('password.tooShort', { n: MIN_NEW_PASSWORD_LENGTH })}
           </p>
           <PasswordField
             label={t('password.repeat')}

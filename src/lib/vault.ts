@@ -20,7 +20,13 @@
 import { fromBase64, toBase64 } from './bytes';
 
 export const KDF_ITERATIONS = 600_000; // OWASP 2023 recommendation for PBKDF2-SHA256
+/** The length under which passwordStrength() calls a password weak (and new vaults needed before 2026-11). */
 export const MIN_PASSWORD_LENGTH = 8;
+/**
+ * The least length of a new vault's password (audit 2026-11-14, PW). Only createVault checks it:
+ * unlockVault never looks at the length, so every existing password keeps unlocking.
+ */
+export const MIN_NEW_PASSWORD_LENGTH = 12;
 
 const AAD_SECRET_V1 = 'celari/secret/v1';
 const AAD_SECRET_V2 = 'celari/secret/v2';
@@ -129,7 +135,7 @@ export async function createVault(
   iterations = KDF_ITERATIONS,
   version: VaultVersion = VAULT_WRITE_VERSION,
 ): Promise<{ record: VaultRecord; key: CryptoKey }> {
-  if (password.length < MIN_PASSWORD_LENGTH) throw new Error('password too short');
+  if (password.length < MIN_NEW_PASSWORD_LENGTH) throw new Error('password too short');
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const keys = await deriveKeys(password, salt, iterations);
   const sealed = await sealSecret(keys, encoder.encode(JSON.stringify(secret)), version);

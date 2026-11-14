@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { fromBase64, toBase64 } from '../../src/lib/bytes';
 import {
+  MIN_NEW_PASSWORD_LENGTH,
   UnsupportedVaultError,
   VAULT_WRITE_VERSION,
   WrongPasswordError,
@@ -179,6 +180,26 @@ describe('vault versions', () => {
     const { record } = await createVault('correct horse', seed, FAST);
     const newer = { ...record, v: 3 } as unknown as VaultRecord;
     await expect(unlockVault(newer, 'correct horse')).rejects.toBeInstanceOf(UnsupportedVaultError);
+  });
+});
+
+// Audit 2026-11-14, PW: new vaults need at least 12 characters; every existing password keeps
+// unlocking, whatever its length (unlockVault never checks it).
+describe('password length', () => {
+  const seed = { kind: 'seed', phrase } as const;
+
+  it('refuses a new vault with a password under 12 characters', async () => {
+    expect(MIN_NEW_PASSWORD_LENGTH).toBe(12);
+    await expect(createVault('elevenchars', seed, FAST)).rejects.toThrow(/too short/);
+    expect((await createVault('twelve chars', seed, FAST)).record.v).toBe(2);
+  });
+
+  it('still unlocks a vault an older Celari made with an 8-character password', async () => {
+    const db = new Uint8Array([1, 2, 3]);
+    const { record, dbBlob } = await vaultV1('abcdefgh', JSON.stringify(seed), db);
+    const { secret, key } = await unlockVault(record, 'abcdefgh');
+    expect(secret).toEqual(seed);
+    expect(await decryptDb(key, dbBlob)).toEqual(db);
   });
 });
 

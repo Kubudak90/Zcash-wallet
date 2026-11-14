@@ -377,8 +377,8 @@ test('focus follows steps and errors instead of falling to the page', async ({ p
   await expect(password).toBeFocused();
   await password.fill('short');
   await expect(password).toHaveAttribute('aria-invalid', 'true');
-  await expect(password).toHaveAccessibleDescription('Must be at least 8 characters.');
-  await expect(page.getByText('Must be at least 8 characters.')).toHaveAttribute('aria-live', 'polite');
+  await expect(password).toHaveAccessibleDescription('Must be at least 12 characters.');
+  await expect(page.getByText('Must be at least 12 characters.')).toHaveAttribute('aria-live', 'polite');
   await password.fill(PASSWORD);
   await expect(password).not.toHaveAttribute('aria-invalid');
   await expect(password).toHaveAccessibleDescription('');
