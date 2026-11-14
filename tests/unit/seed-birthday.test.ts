@@ -16,6 +16,7 @@ import {
   parseBirthdayMonth,
   restoreNow,
   secondsBetween,
+  shownBirthday,
   syncProgress,
 } from '../../src/lib/birthday';
 import {
@@ -210,6 +211,20 @@ describe('new wallet birthday cap (audit 2026-11-14, L6)', () => {
   it('uses the anchor plus the margin for a clock before the anchor', () => {
     expect(chainCeiling(CHAIN_ANCHOR.time - 30 * DAY)).toBe(CHAIN_ANCHOR.height + 400);
     expect(newWalletBirthdayAt(10_000_000, 0)).toBe(newWalletBirthday(CHAIN_ANCHOR.height + 400));
+  });
+});
+
+describe('a stored birthday shown before the first pass (audit 2026-11-14, L4.1)', () => {
+  const now = CHAIN_ANCHOR.time + 86_400_000;
+
+  it('is the stored one within the chain the clock allows', () => {
+    expect(shownBirthday(3_500_000, now)).toBe(3_500_000);
+  });
+
+  it('is clamped to Sapling activation and to the ceiling of the clock', () => {
+    expect(shownBirthday(9_000_000, now)).toBe(chainCeiling(now));
+    expect(shownBirthday(1, now)).toBe(SAPLING_ACTIVATION_HEIGHT);
+    expect(shownBirthday(Number.NaN, now)).toBe(SAPLING_ACTIVATION_HEIGHT);
   });
 });
 

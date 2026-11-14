@@ -14,7 +14,7 @@
 import { vi, type Mock } from 'vitest';
 
 import type { Addresses, NetworkStatus, Summary, ZcashEngine } from '../../../src/engine/types';
-import { defaultSettings, type Settings } from '../../../src/lib/settings';
+import { defaultSettings, sanitizeSettings, type Settings } from '../../../src/lib/settings';
 import type { WalletMeta, storage as realStorage } from '../../../src/lib/storage';
 import { createVault, encryptDb, type EncryptedBlob, type Secret, type VaultRecord, type VaultVersion } from '../../../src/lib/vault';
 
@@ -85,7 +85,8 @@ export const memoryStorage = {
     writes.push('dropLegacyDb');
     memory.delete('db-legacy');
   },
-  getSettings: async () => ({ ...testSettings(), ...(read<Partial<Settings>>('settings') ?? {}) }),
+  loadSettings: async () => sanitizeSettings(read<unknown>('settings')),
+  getSettings: async () => sanitizeSettings(read<unknown>('settings')).settings,
   setSettings: async (settings: Settings) => {
     writes.push('setSettings');
     memory.set('settings', clone(settings));

@@ -27,8 +27,9 @@ import {
   type ZcashEngine,
 } from '../engine';
 import { isShieldedOnlyUnified, shieldedFallback } from '../lib/address';
-import { chainCeiling, newWalletBirthdayAt } from '../lib/birthday';
+import { chainCeiling, newWalletBirthdayAt, shownBirthday } from '../lib/birthday';
 import { canSpend, nextCheck, type NetworkCheck } from '../lib/network';
+import { sanitizeSettings } from '../lib/settings';
 import { storage, type Settings, type WalletMeta } from '../lib/storage';
 import { resendable } from '../lib/resend';
 import { holdTabLock, type ReleaseTabLock } from '../lib/tabLock';
@@ -41,6 +42,11 @@ export interface WalletState {
   phase: Phase;
   bootError: string | null;
   settings: Settings;
+  /**
+   * Settings kept although they are not valid (sanitizeSettings): only a server address no
+   * current build saves, which the lock screen points out (audit 2026-11-14, L4.1, L4.2).
+   */
+  settingsInvalid: (keyof Settings)[];
   meta: WalletMeta | null;
   accountId: number | null;
   summary: Summary | null;
@@ -245,6 +251,7 @@ export class WalletController {
       phase: 'booting',
       bootError: null,
       settings,
+      settingsInvalid: sanitizeSettings(settings).invalid,
       meta: null,
       accountId: null,
       summary: null,
@@ -762,7 +769,7 @@ export class WalletController {
     if (settings.historyEnhancement !== this.state.settings.historyEnhancement) {
       this.engine?.setHistoryEnhancement?.(settings.historyEnhancement);
     }
-    this.set({ settings });
+    this.set({ settings, settingsInvalid: sanitizeSettings(settings).invalid });
   }
 
   // --- sync -------------------------------------------------------------------
@@ -897,7 +904,10 @@ export class WalletController {
     if (networkTip === null) return { catchUp: null };
     // Before a pass has set its chain tip, WebZjs's wallet (like zcash_client_sqlite)
     // has no summary; it starts scanning at the birthday, so it has scanned to birthday - 1.
-    const birthday = this.state.meta?.birthday;
+    // The stored birthday is plain metadata: clamped, so one raised past the tip cannot show the
+    // wallet as up to date before its first pass (audit 2026-11-14, L4.1).
+    const stored = this.state.meta?.birthday;
+    const birthday = stored === undefined ? undefined : shownBirthday(stored);
     const scanned = this.state.summary?.scannedHeight ?? (birthday === undefined ? undefined : birthday - 1);
     return { error: null, networkTip, catchUp: scanned === undefined ? null : catchUpFor(scanned, networkTip) };
   }

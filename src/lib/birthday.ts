@@ -173,3 +173,14 @@ export function syncProgress(birthday: number, scannedHeight: number, tipHeight:
   if (span <= 0) return 1;
   return Math.min(1, Math.max(0, (scannedHeight - birthday) / span));
 }
+
+/**
+ * A stored birthday as the app counts the blocks left before the first pass: clamped to
+ * [SAPLING_ACTIVATION_HEIGHT, chainCeiling(now)]. The wallet's metadata is plain IndexedDB, so a
+ * birthday raised past the tip would show the wallet as up to date (audit 2026-11-14, L4.1).
+ * Display only: the engine scans from the birthday the database holds.
+ */
+export function shownBirthday(birthday: number, now: number = Date.now()): number {
+  if (!Number.isFinite(birthday)) return SAPLING_ACTIVATION_HEIGHT;
+  return Math.min(Math.max(birthday, SAPLING_ACTIVATION_HEIGHT), chainCeiling(now));
+}

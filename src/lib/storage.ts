@@ -3,7 +3,7 @@
 
 import { createStore, del, get, set } from 'idb-keyval';
 
-import { defaultSettings, type Settings } from './settings';
+import { sanitizeSettings, type SanitizedSettings, type Settings } from './settings';
 import type { EncryptedBlob, VaultRecord } from './vault';
 
 const store = createStore('celari', 'kv');
@@ -32,7 +32,7 @@ export interface WalletMeta {
 
 // The settings and their defaults live in settings.ts, which opens no storage; re-exported for
 // the modules that import them from here.
-export { DEFAULT_SERVER, defaultSettings, type Settings } from './settings';
+export { DEFAULT_SERVER, defaultSettings, type SanitizedSettings, type Settings } from './settings';
 
 /**
  * A wallet is stored already: another Celari tab added one after this page looked
@@ -144,8 +144,16 @@ export const storage = {
   },
   dropLegacyDb: () => del(LEGACY_DB, store),
 
+  /**
+   * The stored settings, each checked (sanitizeSettings): a value no build saves is replaced,
+   * except a server address, which is kept and flagged (audit 2026-11-14, L4.1). Nothing is
+   * written back; a later change writes only its own keys.
+   */
+  async loadSettings(): Promise<SanitizedSettings> {
+    return sanitizeSettings(await get<unknown>('settings', store));
+  },
   async getSettings(): Promise<Settings> {
-    return { ...defaultSettings(), ...((await get<Partial<Settings>>('settings', store)) ?? {}) };
+    return (await storage.loadSettings()).settings;
   },
   setSettings: (settings: Settings) => set('settings', settings, store),
 

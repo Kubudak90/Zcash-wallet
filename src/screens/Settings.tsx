@@ -4,6 +4,7 @@ import { Icon, type IconName } from '../components/icons';
 import { ClipboardClearNote, CopyButton, ErrorDetails, Notice, PasswordField, Screen } from '../components/ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { normalizeServerUrl } from '../lib/serverUrl';
+import { AUTO_LOCK_CHOICES } from '../lib/settings';
 import { DEFAULT_SERVER } from '../lib/storage';
 import { WrongPasswordError, type Secret } from '../lib/vault';
 import { NotASeedWalletError, WalletChangedError } from '../state/controller';
@@ -11,7 +12,6 @@ import { useController, useWallet } from '../state/wallet';
 import { SeedGrid } from './CreateWallet';
 import { LanguageSwitch } from './LanguageSwitch';
 
-const AUTO_LOCK_CHOICES = [5, 15, 30, 60];
 const SOURCE_URL = 'https://github.com/Kubudak90/zcash-wallet';
 
 async function seedPhraseOf(secret: Secret): Promise<string> {
