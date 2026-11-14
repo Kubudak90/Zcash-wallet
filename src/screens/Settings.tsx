@@ -279,7 +279,7 @@ export function Settings() {
   /** A server other than the default was saved once: its trust note waits for a second "Save and restart". */
   const [serverConfirm, setServerConfirm] = useState(false);
   const saveServer = () => {
-    if (serverUrl !== null) void controller.saveSettings({ ...settings, serverUrl }, { restart: true });
+    if (serverUrl !== null) void controller.saveSettings({ serverUrl }, { restart: true });
   };
   const serverSaveRef = useRef<HTMLButtonElement>(null);
   const serverTrustRef = useRef<HTMLParagraphElement>(null);
@@ -344,7 +344,7 @@ export function Settings() {
                   aria-describedby={lockHelpId}
                   value={settings.autoLockMinutes}
                   onChange={(e) =>
-                    void controller.saveSettings({ ...settings, autoLockMinutes: Number(e.target.value) })
+                    void controller.saveSettings({ autoLockMinutes: Number(e.target.value) })
                   }
                 >
                   {AUTO_LOCK_CHOICES.map((n) => (
@@ -425,7 +425,7 @@ export function Settings() {
                   aria-describedby={historyHelpId}
                   onChange={(e) => {
                     setHistoryEnhancement(e.target.checked);
-                    void controller.saveSettings({ ...settings, historyEnhancement: e.target.checked });
+                    void controller.saveSettings({ historyEnhancement: e.target.checked });
                   }}
                 />
               </div>

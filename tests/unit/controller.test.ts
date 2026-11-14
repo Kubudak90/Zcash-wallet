@@ -6,6 +6,7 @@ import {
   PASSWORD,
   STUB_TIP,
   memory,
+  settleController,
   setupController,
   stopController,
   storeWallet,
@@ -31,10 +32,11 @@ beforeEach(() => {
   controller = new WalletController(testSettings());
 });
 
-afterEach(() => {
+afterEach(async () => {
   stopController(controller);
-  vi.unstubAllGlobals();
   vi.useRealTimers();
+  await settleController(controller);
+  vi.unstubAllGlobals();
 });
 
 describe('controller harness', () => {
@@ -118,5 +120,52 @@ describe('new wallet birthday (audit 2026-11-14, L6)', () => {
   it('takes an honest tip under the cap as it is', async () => {
     await controller.boot();
     expect(await controller.newWalletBirthday()).toBe(newWalletBirthday(STUB_TIP));
+  });
+});
+
+describe('settings (audit 2026-11-14, L5)', () => {
+  const B = 'https://lightd.example.com';
+
+  it('a change writes only its own keys, over what another tab stored since', async () => {
+    await controller.boot();
+    // Another tab chose server B after this page read its settings.
+    memory.set('settings', { ...testSettings(), serverUrl: B });
+    await controller.saveSettings({ lang: 'tr' });
+    expect(memory.get('settings')).toMatchObject({ serverUrl: B, lang: 'tr' });
+    expect(controller.getState().settings).toMatchObject({ serverUrl: B, lang: 'tr' });
+  });
+
+  it('unlocking reloads onto a server another tab stored, before deriving the password', async () => {
+    await storeWallet();
+    await controller.boot();
+    memory.set('settings', { ...testSettings(), serverUrl: B });
+    void controller.unlock(PASSWORD);
+    await vi.waitFor(() => expect(h.reload).toHaveBeenCalledTimes(1));
+    expect(h.locks.held).toBe(false);
+    expect(h.engine.open).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+  });
+
+  it('a stored server in another form of the boot one does not reload', async () => {
+    await storeWallet();
+    memory.set('settings', { ...testSettings(), serverUrl: 'https://zcash-mainnet.chainsafe.dev/' });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(h.reload).not.toHaveBeenCalled();
+  });
+
+  it('a stored server it cannot normalise, kept from an older build, does not reload either', async () => {
+    const old = 'https://u:p@lightd.example.com/';
+    await storeWallet();
+    memory.set('settings', { ...testSettings(), serverUrl: old });
+    // As main.tsx constructs it from what storage holds.
+    controller = new WalletController({ ...testSettings(), serverUrl: old });
+    await controller.boot();
+    expect(h.engine.init).toHaveBeenCalledWith(old);
+    expect(controller.getState().settingsInvalid).toEqual(['serverUrl']);
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(h.reload).not.toHaveBeenCalled();
   });
 });

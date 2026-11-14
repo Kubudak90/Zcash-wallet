@@ -29,6 +29,7 @@ import {
 import { isShieldedOnlyUnified, shieldedFallback } from '../lib/address';
 import { chainCeiling, newWalletBirthdayAt, shownBirthday } from '../lib/birthday';
 import { canSpend, nextCheck, type NetworkCheck } from '../lib/network';
+import { normalizeServerUrl } from '../lib/serverUrl';
 import { sanitizeSettings } from '../lib/settings';
 import { storage, type Settings, type WalletMeta } from '../lib/storage';
 import { resendable } from '../lib/resend';
@@ -194,6 +195,9 @@ async function requestPersistence(): Promise<void> {
   }
 }
 
+/** A server address in the form two of them are compared in: normalised when it can be, else as it is. */
+const sameServerForm = (url: string) => normalizeServerUrl(url) ?? url;
+
 /** Asks before the tab is closed or reloaded while a spend is running. */
 function confirmLeave(e: BeforeUnloadEvent) {
   e.preventDefault();
@@ -203,6 +207,8 @@ function confirmLeave(e: BeforeUnloadEvent) {
 
 export class WalletController {
   private engine: ZcashEngine | null = null;
+  /** The server the engine was started on (boot); a page uses one server until it reloads. */
+  private engineServer: string | null = null;
   private key: CryptoKey | null = null;
   /**
    * The salt of the vault `key` belongs to. A save is written only while the stored vault
@@ -294,6 +300,7 @@ export class WalletController {
       if (!globalThis.crossOriginIsolated) throw new Error('isolation');
       const engine = await loadEngine();
       await engine.init(this.state.settings.serverUrl);
+      this.engineServer = this.state.settings.serverUrl;
       // A setting of this browser, not of the wallet database: applied to every wallet the engine opens.
       engine.setHistoryEnhancement?.(this.state.settings.historyEnhancement);
       this.engine = engine;
@@ -389,6 +396,14 @@ export class WalletController {
     const meta = await storage.getMeta();
     if (!record || !meta) throw new Error('no wallet');
     if (this.lockAfterPass) return this.unlockSoft(record, password);
+    // Before the password is derived: a server chosen in another tab since this page booted is
+    // the one the wallet opens on, so the page reloads onto it first (audit 2026-11-14, L5).
+    // Never during a soft lock above: its pass is still running on this page's server.
+    if (await this.serverChangedElsewhere()) {
+      window.location.reload();
+      // The page is going away; the lock screen keeps showing "Unlocking" until it has.
+      return new Promise<void>(() => {});
+    }
 
     // Throws WrongPasswordError before anything else happens.
     const { secret, key } = await this.openVault(record, password);
@@ -759,17 +774,57 @@ export class WalletController {
     window.location.reload();
   }
 
-  async saveSettings(settings: Settings, { restart = false } = {}): Promise<void> {
-    await storage.setSettings(settings);
+  /**
+   * Stores the settings in `patch`, and only those: each change is one read-modify-write of
+   * what is stored now, so a page left open never writes back settings another tab changed
+   * since (audit 2026-11-14, L5). The page then shows what is stored.
+   */
+  async saveSettings(patch: Partial<Settings>, { restart = false } = {}): Promise<void> {
+    const settings = await storage.updateSettings(patch);
     if (restart) {
       window.location.reload();
       return;
     }
+    this.applySettings(settings);
+  }
+
+  /**
+   * Reads the stored settings again and shows them (the lock screen, when it becomes visible:
+   * another tab may have changed them). The server takes effect on the next unlock, which
+   * reloads onto it (see unlock).
+   */
+  async reloadSettings(): Promise<void> {
+    try {
+      this.applySettings(await storage.getSettings());
+    } catch (e) {
+      console.warn('could not read the settings', e);
+    }
+  }
+
+  private applySettings(settings: Settings): void {
     // From the next pass on; requests left meanwhile wait in the wallet for it to be on again.
     if (settings.historyEnhancement !== this.state.settings.historyEnhancement) {
       this.engine?.setHistoryEnhancement?.(settings.historyEnhancement);
     }
     this.set({ settings, settingsInvalid: sanitizeSettings(settings).invalid });
+  }
+
+  /**
+   * Re-reads the settings (unlock, before the password is derived) and tells whether the stored
+   * server is another one than the engine runs on. Both are compared normalised, so a server
+   * stored as 'https://x/' by an older build never reloads on every unlock (reviewer D4-R12).
+   * Settings that cannot be read change nothing.
+   */
+  private async serverChangedElsewhere(): Promise<boolean> {
+    let stored: Settings;
+    try {
+      stored = await storage.getSettings();
+    } catch (e) {
+      console.warn('could not read the settings', e);
+      return false;
+    }
+    this.applySettings(stored);
+    return this.engineServer !== null && sameServerForm(stored.serverUrl) !== sameServerForm(this.engineServer);
   }
 
   // --- sync -------------------------------------------------------------------

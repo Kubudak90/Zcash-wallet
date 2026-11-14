@@ -158,3 +158,53 @@ export function installContrast(): void {
     return (hi! + 0.05) / (lo! + 0.05);
   };
 }
+
+/** What Celari's IndexedDB store holds under `key` (undefined when nothing is stored). */
+export function storedEntry(page: Page, key: string): Promise<unknown> {
+  return page.evaluate(
+    (k) =>
+      new Promise<unknown>((resolve, reject) => {
+        const open = indexedDB.open('celari');
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const get = open.result.transaction('kv', 'readonly').objectStore('kv').get(k);
+          get.onsuccess = () => {
+            open.result.close();
+            resolve(get.result);
+          };
+          get.onerror = () => reject(get.error);
+        };
+      }),
+    key,
+  );
+}
+
+/** Writes `value` under `key` in Celari's IndexedDB store, as another tab or an older build would have. */
+export function putStoredEntry(page: Page, key: string, value: unknown): Promise<void> {
+  return page.evaluate(
+    ([k, v]) =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open('celari');
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const tx = open.result.transaction('kv', 'readwrite');
+          tx.objectStore('kv').put(v, k as string);
+          tx.oncomplete = () => {
+            open.result.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+      }),
+    [key, value] as const,
+  );
+}
+
+/** Saves another server in Settings (with its trust confirmation); the page then reloads to the lock screen. */
+export async function saveServer(page: Page, url: string): Promise<void> {
+  await nav(page, 'Settings');
+  await page.getByLabel('Server (lightwalletd gRPC-web proxy)').fill(url);
+  await page.getByRole('button', { name: 'Save and restart', exact: true }).click();
+  await page.getByRole('button', { name: 'I trust this server, save and restart' }).click();
+  await expect(page.getByRole('heading', { name: 'Your wallet is locked' })).toBeVisible();
+}

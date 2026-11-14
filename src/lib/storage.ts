@@ -1,9 +1,9 @@
 // Browser persistence. The vault and wallet database are only ever stored
 // encrypted (see vault.ts); settings and metadata hold nothing secret.
 
-import { createStore, del, get, set } from 'idb-keyval';
+import { createStore, del, get, update } from 'idb-keyval';
 
-import { sanitizeSettings, type SanitizedSettings, type Settings } from './settings';
+import { mergeSettings, sanitizeSettings, type SanitizedSettings, type Settings } from './settings';
 import type { EncryptedBlob, VaultRecord } from './vault';
 
 const store = createStore('celari', 'kv');
@@ -155,7 +155,26 @@ export const storage = {
   async getSettings(): Promise<Settings> {
     return (await storage.loadSettings()).settings;
   },
-  setSettings: (settings: Settings) => set('settings', settings, store),
+  /**
+   * Applies `patch` to the stored settings in one readwrite transaction (idb-keyval update):
+   * only its keys change, each checked, over what is stored now (mergeSettings). A page left
+   * open with older settings wrote its whole object before, so changing the language there
+   * undid a server chosen in another tab since (audit 2026-11-14, L5). Resolves with the
+   * settings as stored, read as getSettings reads them.
+   */
+  async updateSettings(patch: Partial<Settings>): Promise<Settings> {
+    // update() resolves to nothing: the merged value is kept from inside the transaction.
+    let merged: Settings | undefined;
+    await update<unknown>(
+      'settings',
+      (stored) => {
+        merged = mergeSettings(stored, patch);
+        return merged;
+      },
+      store,
+    );
+    return sanitizeSettings(merged).settings;
+  },
 
   /**
    * Removes the wallet whose vault has `salt`, in one transaction: true once removed (or when

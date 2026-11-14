@@ -27,6 +27,16 @@ export function Unlock() {
   const errorId = useId();
   const titleId = useId();
 
+  // Another tab may have changed the settings while this one was in the background: shown
+  // again when it comes back (audit 2026-11-14, L5). Unlocking reads them once more.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void controller.reloadSettings();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [controller]);
+
   // After a failed attempt, back to the field, selected so it can simply be
   // retyped. Done after render so the field already carries its error.
   useEffect(() => {

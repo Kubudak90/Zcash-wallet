@@ -271,7 +271,7 @@ export function RestoreWallet({ onCancel }: { onCancel: () => void }) {
         if (!secret || birthday === null) return;
         // The engine is told at once and applies it to the wallet it opens next.
         if (historyEnhancement !== settings.historyEnhancement) {
-          await controller.saveSettings({ ...settings, historyEnhancement });
+          await controller.saveSettings({ historyEnhancement });
         }
         await controller.createWallet(secret, birthday, password);
       }}

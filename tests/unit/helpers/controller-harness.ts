@@ -14,7 +14,7 @@
 import { vi, type Mock } from 'vitest';
 
 import type { Addresses, NetworkStatus, Summary, ZcashEngine } from '../../../src/engine/types';
-import { defaultSettings, sanitizeSettings, type Settings } from '../../../src/lib/settings';
+import { defaultSettings, mergeSettings, sanitizeSettings, type Settings } from '../../../src/lib/settings';
 import type { WalletMeta, storage as realStorage } from '../../../src/lib/storage';
 import { createVault, encryptDb, type EncryptedBlob, type Secret, type VaultRecord, type VaultVersion } from '../../../src/lib/vault';
 
@@ -87,9 +87,11 @@ export const memoryStorage = {
   },
   loadSettings: async () => sanitizeSettings(read<unknown>('settings')),
   getSettings: async () => sanitizeSettings(read<unknown>('settings')).settings,
-  setSettings: async (settings: Settings) => {
-    writes.push('setSettings');
-    memory.set('settings', clone(settings));
+  updateSettings: async (patch: Partial<Settings>) => {
+    writes.push('updateSettings');
+    const merged = mergeSettings(read<unknown>('settings'), patch);
+    memory.set('settings', clone(merged));
+    return sanitizeSettings(merged).settings;
   },
   wipeWallet: async (salt: string | null) => {
     const vault = read<VaultRecord>('vault');
@@ -261,4 +263,15 @@ export function stopController(controller: object): void {
   const c = controller as { stopped: boolean; syncTimer: ReturnType<typeof setTimeout> | null };
   c.stopped = true;
   if (c.syncTimer) clearTimeout(c.syncTimer);
+}
+
+/**
+ * Waits for a controller's saves under way (a fresh address is saved after unlock, without
+ * being awaited), so none lands in the next test's storage and browser stubs. Call it in
+ * afterEach, after stopController.
+ */
+export async function settleController(controller: object): Promise<void> {
+  // The save of a fresh address starts once the engine's answer is in: a few ticks after unlock.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  await (controller as { persisting: Promise<unknown> }).persisting;
 }
