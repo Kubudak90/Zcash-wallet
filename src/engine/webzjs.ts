@@ -39,7 +39,7 @@ import { balancesFrom, type RawBalance } from './webzjs-balances';
 import { buildError, openError, sendError, walletError } from './webzjs-errors';
 import { historyFrom, type RawHistoryEntry } from './webzjs-history';
 import { accountFromSummary } from './webzjs-open';
-import { webzjsLocalStatus, webzjsNetworkStatus } from './webzjs-upgrades';
+import { tipCeiling, webzjsLocalStatus, webzjsNetworkStatus } from './webzjs-upgrades';
 
 const NETWORK = 'main';
 const ACCOUNT_HD_INDEX = 0;
@@ -254,8 +254,22 @@ export class WebzjsEngine implements ZcashEngine {
     return new Uint8Array(await this.guarded(() => this.open_.db_to_bytes()));
   }
 
+  /**
+   * Tells the engine the highest block the device's clock allows the chain right now
+   * (./webzjs-upgrades.ts tipCeiling; audit 2026-11-14, M2), before every pass and every spend:
+   * the engine does not raise the wallet's tip above it, and builds and sends nothing while a
+   * tip is above it. Not saved by WebZjs, and it moves with the clock.
+   */
+  private setTipCeiling(wallet: WebWallet): void {
+    wallet.set_tip_ceiling(tipCeiling(new Date()));
+  }
+
   sync(): Promise<void> {
-    return this.data(() => this.open_.sync());
+    return this.data(() => {
+      const wallet = this.open_;
+      this.setTipCeiling(wallet);
+      return wallet.sync();
+    });
   }
 
   /**
@@ -279,6 +293,8 @@ export class WebzjsEngine implements ZcashEngine {
       // pass ended at its time budget with blocks left (docs/engine-port.md, Decision 21).
       queue: { unscanned: p.unscanned_blocks, walletTip: p.wallet_tip, visitedAtReport: p.unscanned_visited },
       endedEarly: p.ended_early,
+      // patches/webzjs/0006: blocks of the server's tip above what the device's clock allows.
+      tipDeferred: p.tip_deferred,
     };
     p.free();
     return progress;
@@ -330,6 +346,7 @@ export class WebzjsEngine implements ZcashEngine {
     // WebZjs encodes the memo and rejects one that is too long or goes to a
     // transparent or TEX address, before it touches the network.
     // A refusal (UpgradePending, a balance that does not cover the payment) means nothing was built.
+    this.setTipCeiling(this.open_);
     const pczt = await this.guarded(() => this.open_.pczt_create(account, to.trim(), zats, memo || undefined)).catch((e) => {
       throw buildError(e);
     });
@@ -347,6 +364,7 @@ export class WebzjsEngine implements ZcashEngine {
 
   async shield(account: number, auth: SpendAuthority): Promise<void> {
     auth.onStage?.('building');
+    this.setTipCeiling(this.open_);
     const pczt = await this.guarded(() => this.open_.pczt_shield(account)).catch((e) => {
       throw buildError(e);
     });
@@ -373,8 +391,10 @@ export class WebzjsEngine implements ZcashEngine {
       throw e;
     }
     auth.onStage?.('broadcasting');
-    // UpgradePending, PcztWrongBranch and PcztExpired are raised before the transaction is stored
-    // or broadcast (SpendRefusedError: nothing was sent); after any other error it may be out.
+    // The refusals (UpgradePending, PcztWrongBranch, PcztExpired, PcztExpiryTooFar, TipAboveClock)
+    // are raised before the transaction is stored or broadcast (SpendRefusedError: nothing was
+    // sent); after any other error it may be out.
+    this.setTipCeiling(this.open_);
     await this.guarded(() => this.open_.pczt_send(proved)).catch((e) => {
       throw sendError(e);
     });

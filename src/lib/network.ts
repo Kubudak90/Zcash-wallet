@@ -25,6 +25,11 @@ export type NetworkView =
    * `clock`: its tip is only behind what the device's clock implies, so the clock may be ahead.
    */
   | { kind: 'serverBehind'; clock?: true }
+  /**
+   * The server's tip is above what the device's clock allows the chain: this device's clock is
+   * behind, or the server reports blocks that do not exist yet (audit 2026-11-14, M2).
+   */
+  | { kind: 'serverAhead' }
   /** The last check failed, so support is not verified. */
   | { kind: 'unverified' };
 
@@ -42,6 +47,9 @@ const engineBehind = (status: NetworkStatus | null): boolean =>
  */
 export function nextCheck(prev: NetworkCheck, status: NetworkStatus, seenTip: number): NetworkCheck {
   if (engineBehind(prev.status) && !engineBehind(status)) return { status: prev.status, error: null };
+  // A tip seen above what the clock allows (NetworkStatus.ceiling) was never the chain's: it
+  // does not count, so it cannot make an honest answer look lagging (audit 2026-11-14, M2).
+  if (status.ceiling !== undefined && seenTip > status.ceiling) seenTip = 0;
   if (status.supported && status.height + LAG_BLOCKS < seenTip) {
     return { status: { ...status, supported: false, behind: 'server' }, error: null };
   }
@@ -91,6 +99,7 @@ export function networkView(check: NetworkCheck): NetworkView {
   if (error !== null) return { kind: 'unverified' };
   if (!status) return { kind: 'checking' };
   if (status.supported) return { kind: 'supported' };
+  if (status.tipAboveClock) return { kind: 'serverAhead' };
   return status.tipBelowClock ? { kind: 'serverBehind', clock: true } : { kind: 'serverBehind' };
 }
 
@@ -105,8 +114,8 @@ export function canSpend(check: NetworkCheck): boolean {
  */
 export function spendingDisabled(
   view: NetworkView,
-): view is Extract<NetworkView, { kind: 'outdated' | 'serverBehind' | 'unverified' }> {
-  return view.kind === 'outdated' || view.kind === 'serverBehind' || view.kind === 'unverified';
+): view is Extract<NetworkView, { kind: 'outdated' | 'serverBehind' | 'serverAhead' | 'unverified' }> {
+  return view.kind === 'outdated' || view.kind === 'serverBehind' || view.kind === 'serverAhead' || view.kind === 'unverified';
 }
 
 /** An announced upgrade the engine will not support, to warn about ahead of time. */

@@ -51,6 +51,8 @@ declare module '@chainsafe/webzjs-wallet' {
     data_requests_failed: number;
     data_requests_skipped: number;
     batch_blocks: number;
+    /** patches/webzjs/0006 (audit 2026-11-14, M2): blocks of the server's tip left out above the tip ceiling. */
+    tip_deferred: number;
   }
 
   export class TransactionHistoryResponse {
@@ -87,6 +89,12 @@ declare module '@chainsafe/webzjs-wallet' {
     set_history_enhancement(enabled: boolean): void;
     /** patches/webzjs/0004 (round 6): seconds between status checks of one pending transaction (default 300). Not saved. */
     set_status_check_seconds(seconds: number): void;
+    /**
+     * patches/webzjs/0006 (audit 2026-11-14, M2): the height the wallet's chain tip is not raised
+     * above (what the device's clock allows); nothing is built or sent while a tip is above it
+     * (`code` "TipAboveClock"). undefined, null or 0 removes it. Not saved.
+     */
+    set_tip_ceiling(height?: number | null): void;
     get_wallet_summary(): Promise<WalletSummary | undefined>;
     /**
      * patches/webzjs/0005 (audit 2026-11-14, M1.2): every account id with its UFVK, encoded for

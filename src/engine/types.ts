@@ -96,6 +96,15 @@ export interface NetworkStatus {
    * spending stays off either way.
    */
   tipBelowClock?: boolean;
+  /**
+   * For 'server': its tip is above the highest block the chain can have reached by the device's
+   * clock (`ceiling`). Either the server reports blocks that do not exist yet, or this device's
+   * clock is far behind (audit 2026-11-14, M2); spending stays off either way, and the engine
+   * does not sync past the ceiling.
+   */
+  tipAboveClock?: boolean;
+  /** The highest height the device's clock allowed the chain when this answer was judged, if the engine has one. */
+  ceiling?: number;
   upcoming?: UpcomingUpgrade;
 }
 
@@ -124,6 +133,12 @@ export interface SyncProgress {
    * the next one can start at once.
    */
   endedEarly?: boolean;
+  /**
+   * Blocks of the server's chain tip the engine did not take because they lie above the height
+   * the device's clock allows (WebZjs `tip_deferred`, patches/webzjs/0006; audit 2026-11-14,
+   * M2). 0 with an honest server and a right clock.
+   */
+  tipDeferred?: number;
 }
 
 /**
@@ -234,7 +249,20 @@ export type SpendRefusal =
   /** Built under the rules of the network before an upgrade that has activated since; build it again. */
   | { reason: 'wrongBranch' }
   /** It would expire before it could be mined; build it again. */
-  | { reason: 'expired' };
+  | { reason: 'expired' }
+  // The refusals of audit 2026-11-14, M2 (patches/webzjs/0006). A wallet's chain tip is what a
+  // server says, and a transaction built on a tip far above the real chain's looks expired to
+  // the wallet while the network can still mine it.
+  /** The wallet holds blocks the server does not have: its tip stays above the server's. Another server, or a repair. */
+  | { reason: 'walletTipAhead' }
+  /** A chain tip above what the device's clock allows: the clock is behind, or the server reports blocks that do not exist yet. */
+  | { reason: 'tipAboveClock' }
+  /** The newest blocks' times cannot be a real chain's by the device's clock: the clock is wrong, or the server made them up. */
+  | { reason: 'tipTimeImplausible' }
+  /** It was built on a chain tip far above the network's (its expiry height says so); build it again. */
+  | { reason: 'expiryTooFar' }
+  /** The server did not answer the last question before the send (audit 2026-11-14, INFO-1); try again or another server. */
+  | { reason: 'serverNotAnswering' };
 
 /**
  * The engine refused a spend before storing or broadcasting anything: nothing left the

@@ -307,6 +307,19 @@ export const en = {
     'Nothing was sent: a network upgrade activated while the transaction was being prepared, so it could never be mined. Try again; a new one is built under the new rules.',
   'send.refused.expired':
     'Nothing was sent: the transaction would have expired before it could be mined. Try again; a new one is built.',
+  // Audit 2026-11-14, M2: one block, also the banner for a server ahead of the clock.
+  'send.refused.walletTipAhead':
+    'Nothing was sent: this wallet has synced blocks that the server does not have, so a payment built now could not be trusted to expire when it should. Choose another server you trust in Settings; if this stays, repair the wallet.',
+  'send.refused.tipAboveClock':
+    'Nothing was sent: the chain the server reports is ahead of what this device’s date and time allow. Check your device clock (date, time and time zone). If it is right, the server is reporting blocks that do not exist yet: choose another server you trust in Settings.',
+  'send.refused.tipTimeImplausible':
+    'Nothing was sent: the newest blocks this wallet synced do not fit this device’s date and time. Check your device clock (date, time and time zone), or choose another server you trust in Settings, then try again.',
+  'send.refused.expiryTooFar':
+    'Nothing was sent: the transaction was prepared on a chain that is ahead of the network’s, so it would have stayed valid far longer than it should. Try again; a new one is built.',
+  'send.refused.serverNotAnswering':
+    'Nothing was sent: the server stopped answering just before the transaction was to go out. Try again; if it happens again, choose another server you trust in Settings.',
+  'network.serverAhead':
+    'The server Celari uses reports blocks that cannot exist yet by this device’s date and time. Either this device’s clock is behind (check your device clock: date, time and time zone), or the server is not reporting the real chain (choose another server you trust in Settings). Celari does not sync past what the clock allows, and sending and shielding stay disabled until then. Nothing is lost.',
   'send.unsaved':
     'This browser could not save the wallet after this transaction. It may be out all the same: do not pay again. Keep this page open; Celari tries again on its next sync. Until it succeeds, after a reload History shows the transaction only once it is mined.',
   'send.maybeSent':

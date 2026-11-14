@@ -3,14 +3,17 @@ import { describe, expect, it } from 'vitest';
 
 import { decodeLightdInfo, grpcWebUnary, type LightdInfo } from '../../src/engine/lightd';
 import {
+  ANCHOR_MAX_AGE_DAYS,
   WEBZJS_MISSING_UPGRADES,
   WEBZJS_UPGRADES,
+  anchorAgeWarning,
   chainFloor,
+  tipCeiling,
   webzjsLocalStatus,
   webzjsNetworkStatus,
 } from '../../src/engine/webzjs-upgrades';
 import { NU7_ACTIVATION_HEIGHT } from '../../src/lib/birthday';
-import { networkView } from '../../src/lib/network';
+import { canSpend, networkView, nextCheck, spendingDisabled } from '../../src/lib/network';
 
 const CAPTURED = new Uint8Array(readFileSync(new URL('../fixtures/lightdinfo.bin', import.meta.url)));
 // The anchor chainFloor counts from: 3,533,575 at 2026-10-28 12:50:36 UTC.
@@ -110,6 +113,111 @@ describe('WebZjs and the network it runs on', () => {
     const old = webzjsNetworkStatus(stuck, new Date(ANCHOR));
     expect(old.tipBelowClock).toBeUndefined();
     expect(networkView({ status: old, error: null })).toEqual({ kind: 'serverBehind' });
+  });
+
+  // Audit 2026-11-14, M2: the wallet's chain tip is what a server says. The ceiling is the
+  // highest block the device's clock allows the chain; the engine does not sync past it.
+  describe('tip ceiling', () => {
+    /** The height of a chain that has kept exactly its target spacing since the anchor (75 s, then 25 s). */
+    const targetHeight = (ms: number, speedup = 1): number => {
+      const preNu7 = NU7_ACTIVATION_HEIGHT - 1 - 3_533_575;
+      const seconds = (ms / 1000) * speedup;
+      return seconds <= preNu7 * 75
+        ? 3_533_575 + Math.floor(seconds / 75)
+        : NU7_ACTIVATION_HEIGHT - 1 + Math.floor((seconds - preNu7 * 75) / 25);
+    };
+
+    it('is never under an honest chain while the device clock is right, or up to a day behind', () => {
+      // At the anchor: a day of 75 s blocks, 5% more.
+      expect(tipCeiling(new Date(ANCHOR))).toBe(3_533_575 + Math.ceil((86_400 * 1.05) / 75));
+      for (const days of [0, 0.01, 1, 2, 8, 8.5, 9, 10, 30, 119, 120, 121, 365, 730]) {
+        const ms = days * DAY;
+        const ceiling = tipCeiling(new Date(ANCHOR + ms));
+        // The chain as it has run (a little slow), at its target, and 4% fast all the way.
+        expect(ceiling, `${days} days on`).toBeGreaterThan(honestHeight(ms));
+        expect(ceiling, `${days} days on, at the target`).toBeGreaterThan(targetHeight(ms));
+        expect(ceiling, `${days} days on, 4% fast`).toBeGreaterThan(targetHeight(ms, 1.04));
+        // A device clock 23 hours behind still does not put the ceiling under the chain.
+        expect(tipCeiling(new Date(ANCHOR + ms - 23 * 3_600_000)), `${days} days on, clock behind`).toBeGreaterThan(
+          targetHeight(ms),
+        );
+        // And it stays near the chain: a day of blocks and 5% of those since the anchor, no more.
+        const slack = Math.ceil(((86_400 * 1.05) / 25) * 3) + Math.ceil(0.05 * (targetHeight(ms) - 3_533_575)) + 2;
+        expect(ceiling - targetHeight(ms), `${days} days on, lead`).toBeLessThanOrEqual(slack);
+      }
+      // It never jumps at NU7's activation, and never goes down.
+      let last = 0;
+      for (let s = 0; s < 12 * 86_400; s += 3_571) {
+        const ceiling = tipCeiling(new Date(ANCHOR + s * 1000));
+        expect(ceiling).toBeGreaterThanOrEqual(last);
+        expect(ceiling - last).toBeLessThanOrEqual(last === 0 ? Infinity : Math.ceil((3_571 * 1.05) / 25) + 1);
+        last = ceiling;
+      }
+      // A clock before the anchor counts as the anchor's time.
+      expect(tipCeiling(new Date(Date.UTC(2020, 0, 1)))).toBe(tipCeiling(new Date(ANCHOR - DAY)));
+      expect(tipCeiling(new Date(ANCHOR - DAY))).toBe(3_533_575);
+    });
+
+    it('is above the floor at every time', () => {
+      for (const days of [-400, 0, 1, 2, 3, 9, 30, 365, 730]) {
+        const now = new Date(ANCHOR + days * DAY);
+        expect(tipCeiling(now), `${days} days`).toBeGreaterThanOrEqual(chainFloor(now));
+      }
+    });
+
+    it('does not believe a server whose tip is above it: serverAhead, spending off', () => {
+      const live = decodeLightdInfo(grpcWebUnary(CAPTURED));
+      const nu7 = { ...live, consensusBranchId: '77190ad9', upgradeName: '', upgradeHeight: 0 };
+      const now = new Date(ANCHOR + 30 * DAY);
+      const ceiling = tipCeiling(now);
+      // An honest server: supported, and the answer carries the ceiling it was judged by.
+      const honest = webzjsNetworkStatus({ ...nu7, blockHeight: honestHeight(30 * DAY) }, now);
+      expect(honest).toMatchObject({ supported: true, ceiling });
+      expect(honest.tipAboveClock).toBeUndefined();
+      // At the ceiling still fine; one block above it, not.
+      expect(webzjsNetworkStatus({ ...nu7, blockHeight: ceiling }, now)).toMatchObject({ supported: true });
+      const ahead = webzjsNetworkStatus({ ...nu7, blockHeight: ceiling + 1 }, now);
+      expect(ahead).toMatchObject({ supported: false, behind: 'server', tipAboveClock: true, height: ceiling + 1, ceiling });
+      const check = { status: ahead, error: null };
+      expect(networkView(check)).toEqual({ kind: 'serverAhead' });
+      expect(canSpend(check)).toBe(false);
+      expect(spendingDisabled(networkView(check))).toBe(true);
+      // A tip in the far future, whatever branch and upgrade it claims with it: the same answer,
+      // never "this version is outdated" (which would stand for the page's lifetime).
+      for (const info of [
+        { ...nu7, blockHeight: 499_000_000 },
+        { ...nu7, blockHeight: 499_000_000, consensusBranchId: 'deadbeef' },
+        { ...live, blockHeight: ceiling + 5_000, upgradeName: 'NU8', upgradeHeight: ceiling + 5_010 },
+      ]) {
+        expect(networkView({ status: webzjsNetworkStatus(info, now), error: null })).toEqual({ kind: 'serverAhead' });
+      }
+
+      // The same honest server on a device whose clock is a month behind: the clock is what
+      // puts it "ahead". The banner says to check the clock; spending waits.
+      const behindClock = webzjsNetworkStatus({ ...nu7, blockHeight: honestHeight(30 * DAY) }, new Date(ANCHOR));
+      expect(networkView({ status: behindClock, error: null })).toEqual({ kind: 'serverAhead' });
+
+      // A tip above the ceiling, once seen, does not make the honest answer after it look
+      // lagging: what the clock rules out was never the chain's tip.
+      const after = nextCheck(check, honest, Math.max(ahead.height, 499_000_000));
+      expect(after.status).toBe(honest);
+      expect(canSpend(after)).toBe(true);
+      // A tip seen under the ceiling still counts, as before.
+      const lagging = nextCheck(check, { ...honest, height: honest.height - 100 }, honest.height);
+      expect(networkView(lagging)).toEqual({ kind: 'serverBehind' });
+    });
+
+    // Reviewer R9: the anchor's age is a warning for the release checklist and this log. It
+    // never fails: a check that turns red with time would hold an urgent fix behind a refresh.
+    it('warns about an old CHAIN_ANCHOR, and never fails for it', () => {
+      expect(anchorAgeWarning(new Date(ANCHOR))).toBeNull();
+      expect(anchorAgeWarning(new Date(ANCHOR + ANCHOR_MAX_AGE_DAYS * DAY))).toBeNull();
+      const old = anchorAgeWarning(new Date(ANCHOR + (ANCHOR_MAX_AGE_DAYS + 1) * DAY));
+      expect(old).toMatch(/CHAIN_ANCHOR .* is 121 days old/);
+      expect(anchorAgeWarning(new Date(Date.UTC(2020, 0, 1)))).toBeNull();
+      const today = anchorAgeWarning(new Date());
+      if (today !== null) console.warn(`warning: ${today}`);
+    });
   });
 
   it('knows NU6.2, NU6.3 and NU7, and lacks nothing', () => {
