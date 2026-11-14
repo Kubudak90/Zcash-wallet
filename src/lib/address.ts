@@ -110,8 +110,8 @@ function f4G(i: number, u: Uint8Array, length: number): Uint8Array {
   return out;
 }
 
-/** Undoes the F4Jumble that hides a unified address's receivers (ZIP 316). */
-function f4Unjumble(m: Uint8Array): Uint8Array {
+/** Undoes the F4Jumble that hides a unified address's receivers, or a unified viewing key's items (ZIP 316). */
+export function f4Unjumble(m: Uint8Array): Uint8Array {
   const left = Math.min(64, Math.floor(m.length / 2));
   const right = m.length - left;
   const c = m.subarray(0, left);
@@ -128,7 +128,15 @@ function f4Unjumble(m: Uint8Array): Uint8Array {
 
 /** The receiver typecodes of a mainnet unified address, or null if it does not decode. */
 export function unifiedReceivers(address: string): number[] | null {
-  const decoded = bech32m.decodeUnsafe(address, false);
+  return unifiedItems(address)?.items.map(([typecode]) => typecode) ?? null;
+}
+
+/**
+ * The items of a ZIP 316 unified encoding (an address's receivers, a viewing key's keys), each
+ * [typecode, bytes] in their order, with the bech32m prefix; null if it does not decode.
+ */
+export function unifiedItems(encoded: string): { prefix: string; items: [number, Uint8Array][] } | null {
+  const decoded = bech32m.decodeUnsafe(encoded, false);
   const bytes = decoded && bech32m.fromWordsUnsafe(decoded.words);
   if (!decoded || !bytes || bytes.length < 48) return null;
   const raw = f4Unjumble(Uint8Array.from(bytes));
@@ -150,15 +158,15 @@ export function unifiedReceivers(address: string): number[] | null {
     at += n;
     return value;
   };
-  const typecodes: number[] = [];
+  const items: [number, Uint8Array][] = [];
   while (at < body.length) {
     const typecode = size();
     const length = size();
     if (typecode === null || length === null || at + length > body.length) return null;
-    typecodes.push(typecode);
+    items.push([typecode, body.slice(at, at + length)]);
     at += length;
   }
-  return typecodes;
+  return { prefix: decoded.prefix, items };
 }
 
 /**
