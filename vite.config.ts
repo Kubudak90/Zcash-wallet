@@ -3,7 +3,15 @@ import react from '@vitejs/plugin-react';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { HEADER_CSP, PERMISSIONS_POLICY, buildEnvGuard, cspPlugin, pinnedEngine } from './vite.security';
+import {
+  HEADER_CSP,
+  PERMISSIONS_POLICY,
+  STYLE_PROBE_CSP,
+  buildEnvGuard,
+  cspPlugin,
+  cspStyleProbe,
+  pinnedEngine,
+} from './vite.security';
 import { webzjsNestedWorkers, webzjsNoEval } from './vite.webzjs';
 
 // WebZjs uses SharedArrayBuffer for its thread pool, which browsers only allow
@@ -25,8 +33,9 @@ const { version } = JSON.parse(readFileSync(new URL('./package.json', import.met
 export default defineConfig({
   // buildEnvGuard first: nothing is built in another mode or with settings from the
   // environment (audit 2026-11-14, M6). Then pinnedEngine: nothing is built from a vendor/
-  // that is not the pinned engine.
-  plugins: [buildEnvGuard(root), pinnedEngine(root), react(), cspPlugin(), webzjsNoEval()],
+  // that is not the pinned engine. cspStyleProbe acts on the dev server only, and only with
+  // CELARI_CSP_PROBE=1 (audit 2026-11-14, L16b).
+  plugins: [buildEnvGuard(root), pinnedEngine(root), react(), cspPlugin(), cspStyleProbe(), webzjsNoEval()],
   define: { __APP_VERSION__: JSON.stringify(version) },
   resolve: {
     alias: {
@@ -49,8 +58,14 @@ export default defineConfig({
   server: { headers: isolationHeaders },
   // The header CSP too, so `npm run test:e2e:real` runs the engine's workers under it, as
   // public/_headers serves them, and the Permissions-Policy. Not on the dev server: React
-  // refresh needs inline scripts.
+  // refresh needs inline scripts. The Report-Only policy measures what style-src 'self' would
+  // refuse (audit 2026-11-14, L16b); it is not in public/_headers, so production is unchanged.
   preview: {
-    headers: { ...isolationHeaders, 'Content-Security-Policy': HEADER_CSP, 'Permissions-Policy': PERMISSIONS_POLICY },
+    headers: {
+      ...isolationHeaders,
+      'Content-Security-Policy': HEADER_CSP,
+      'Content-Security-Policy-Report-Only': STYLE_PROBE_CSP,
+      'Permissions-Policy': PERMISSIONS_POLICY,
+    },
   },
 });

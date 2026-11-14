@@ -1,6 +1,6 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { base58check, base64urlnopad, bech32m } from '@scure/base';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './helpers';
 
 import { PASSWORD, UA, createWallet, nav, navBar, navTab } from './helpers';
 

@@ -1,6 +1,6 @@
 import { generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './helpers';
 
 import { currentMonth } from '../../src/lib/birthday';
 import { CLEAR_AFTER_MS } from '../../src/lib/clipboard';

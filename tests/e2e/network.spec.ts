@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './helpers';
 
 import { OLD_ENGINE, PASSWORD, TIP, UA, createWallet, en, fakeEngine, nav, setKnobs } from './helpers';
 

@@ -93,6 +93,8 @@ npm run test:e2e:real  # mainnet smoke test of the production build
 
 The fake engine (`src/engine/fake.ts`) is enabled only on the dev server with `VITE_FAKE_ENGINE=1` and never reaches the production bundle. `npm run build` takes no settings from the environment: it fails in any mode other than `production`, with `NODE_ENV` set to anything else, with any `VITE_` variable in the environment or in an `.env` file, and when an output file carries the fake engine (`buildEnvGuard` in `vite.security.ts`). `.env*` files are ignored by git, and CI fails on a tracked one.
 
+Both Playwright suites measure what a stricter style policy, `style-src 'self'` without `'unsafe-inline'`, would refuse, before production enforces it: the test servers send it as `Content-Security-Policy-Report-Only` (`STYLE_PROBE_CSP` in `vite.security.ts`; the dev server only with `CELARI_CSP_PROBE=1`, which `npm run test:e2e` sets). A UI test fails when it sets a style attribute (import `test` from `tests/e2e/helpers.ts`), and the smoke test lists what the policy reports as CI warnings; production headers do not change until both stay empty.
+
 `build:webzjs` applies the patches in `patches/webzjs/` to the pinned commit in order (scan progress counters, a lock fix, memo support, the librustzcash 2026-10 releases with Ironwood and NU7), copies `engine/webzjs.Cargo.lock` as the lockfile and builds with `--locked`. A patch that does not apply, or an uncommitted, untracked or index-hidden file under `patches/webzjs/` or `engine/`, stops the build. Details: [`patches/webzjs/README.md`](patches/webzjs/README.md).
 
 The engine's native (non-wasm) tests, with the versions pinned in the repository (`--locked`):

@@ -6,7 +6,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveConfig, type Plugin } from 'vite';
 
 import { FAKE_ENGINE_MARKER } from '../../src/engine/fake-marker';
-import { CSP, HEADER_CSP, PERMISSIONS_POLICY, buildEnvGuard, cspPlugin, pinnedEngine, vendorList } from '../../vite.security';
+import {
+  CSP,
+  HEADER_CSP,
+  PERMISSIONS_POLICY,
+  STYLE_PROBE_CSP,
+  buildEnvGuard,
+  cspPlugin,
+  cspStyleProbe,
+  pinnedEngine,
+  vendorList,
+} from '../../vite.security';
 import viteConfig from '../../vite.config';
 import { CSP as WORKER_CSP, SECURITY_HEADERS } from '../../deploy/cloudflare/handler.js';
 
@@ -118,6 +128,51 @@ describe('the CSP', () => {
     expect(all['Content-Security-Policy']).toBe(HEADER_CSP);
     expect(all['Cross-Origin-Opener-Policy']).toBe('same-origin');
     expect(all['Cross-Origin-Embedder-Policy']).toBe('require-corp');
+  });
+});
+
+// Audit 2026-11-14, L16b, stage 1: measure what style-src 'self' (no 'unsafe-inline') would
+// refuse, with a Report-Only policy in the test servers only; production headers stay as they
+// are until both suites have reported nothing for a release.
+describe("the style-src 'self' measurement (report-only, test servers only)", () => {
+  /** The headers the probe plugin's dev-server middleware sets, for `env`. */
+  function probeHeaders(env: NodeJS.ProcessEnv): Record<string, string> {
+    const plugin = cspStyleProbe(env);
+    const set: Record<string, string> = {};
+    const uses: ((req: unknown, res: unknown, next: () => void) => void)[] = [];
+    const server = { middlewares: { use: (fn: (typeof uses)[number]) => uses.push(fn) } };
+    const hook = plugin.configureServer as unknown as ((s: typeof server) => void) | undefined;
+    hook?.(server);
+    let nexts = 0;
+    for (const fn of uses) fn({}, { setHeader: (k: string, v: string) => (set[k] = v) }, () => nexts++);
+    expect(nexts).toBe(uses.length);
+    return set;
+  }
+
+  it('is the policy the enforcing release would send', () => {
+    expect(STYLE_PROBE_CSP).toBe("style-src 'self'");
+    expect(CSP).toContain("style-src 'self' 'unsafe-inline'");
+  });
+
+  it('vite preview (the real-engine smoke test) sends it next to the enforced CSP', () => {
+    const preview = viteConfig.preview?.headers as Record<string, string> | undefined;
+    expect(preview?.['Content-Security-Policy-Report-Only']).toBe(STYLE_PROBE_CSP);
+    expect(preview?.['Content-Security-Policy']).toBe(HEADER_CSP);
+  });
+
+  it('the dev server sends it only with CELARI_CSP_PROBE=1, which the fake-engine suite sets', () => {
+    expect(probeHeaders({})).toEqual({});
+    expect(probeHeaders({ CELARI_CSP_PROBE: '0' })).toEqual({});
+    expect(probeHeaders({ CELARI_CSP_PROBE: '1' })).toEqual({ 'Content-Security-Policy-Report-Only': STYLE_PROBE_CSP });
+    const plugin = cspStyleProbe({ CELARI_CSP_PROBE: '1' });
+    expect(plugin.apply).toBe('serve');
+    expect(viteConfig.plugins?.flat().some((p) => p && typeof p === 'object' && 'name' in p && p.name === plugin.name)).toBe(true);
+    expect(read('playwright.config.ts')).toMatch(/env: \{[^}]*CELARI_CSP_PROBE: '1'/);
+  });
+
+  it('production headers are unchanged: no report-only policy in _headers or the Worker', () => {
+    expect(read('public/_headers')).not.toMatch(/Report-Only/i);
+    expect(Object.keys(SECURITY_HEADERS).some((k) => /report-only/i.test(k))).toBe(false);
   });
 });
 

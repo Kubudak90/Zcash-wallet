@@ -118,6 +118,42 @@ export const HEADER_CSP = `${CSP}; frame-ancestors 'none'`;
  */
 export const PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=(), payment=(), usb=()';
 
+/**
+ * The style policy the wallet should end up with: no 'unsafe-inline' (audit 2026-11-14,
+ * L16b). React's style props go through the CSSOM and the QR code uses SVG presentation
+ * attributes, neither of which this refuses, but a regression would hit every user at once,
+ * so this release only measures: the test servers send it as
+ * Content-Security-Policy-Report-Only (`vite preview` always, the dev server with
+ * CELARI_CSP_PROBE=1, see cspStyleProbe), and the e2e suites look at what it reports.
+ * Production headers (public/_headers, deploy/cloudflare/handler.js) do not carry it. Once both
+ * suites have reported nothing for a release cycle, the enforcing release changes the
+ * style-src of CSP above to this, and the unit tests carry it to _headers and the Worker.
+ */
+export const STYLE_PROBE_CSP = "style-src 'self'";
+
+/**
+ * Sends STYLE_PROBE_CSP as a Report-Only policy from the dev server when CELARI_CSP_PROBE=1
+ * (playwright.config.ts sets it for the fake-engine suite), so every style attribute the UI
+ * sets fires a securitypolicyviolation event that tests/e2e/helpers.ts collects. The dev
+ * server injects CSS as <style> elements, which the production build never does, so the
+ * suite counts only style-src-attr reports; <style> and <link> are measured by the
+ * real-engine smoke test against `vite preview` (reviewer R10). Report-only: nothing is
+ * blocked, and without the variable the dev server is unchanged.
+ */
+export function cspStyleProbe(env: NodeJS.ProcessEnv = process.env): Plugin {
+  return {
+    name: 'celari-csp-style-probe',
+    apply: 'serve',
+    configureServer(server) {
+      if (env.CELARI_CSP_PROBE !== '1') return;
+      server.middlewares.use((_req, res, next) => {
+        res.setHeader('Content-Security-Policy-Report-Only', STYLE_PROBE_CSP);
+        next();
+      });
+    },
+  };
+}
+
 const CHARSET = '<meta charset="UTF-8" />';
 
 /**
