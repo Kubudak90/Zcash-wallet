@@ -34,10 +34,20 @@ to the wallet's keys).
   (`SECURITY.md`). After deploying, check that https://celariwallet.com/.well-known/security.txt
   answers with it: the site has no weekly check of its own.
 - Deploying: the Cloudflare Worker `celari-site` serves `public/` as static assets
-  (`wrangler.toml`; no script, no build, not connected to Git). It is deployed by hand from a
-  commit of `main`: in `landing/`, `npx wrangler@<the version pinned in
-  deploy/cloudflare/package.json> deploy`. `wrangler.toml` marks the settings not yet read from
-  the live Worker `# UNCONFIRMED`; compare them in the dashboard before the first deploy from it.
+  (`wrangler.toml`; no script, no build, not connected to Git). **It is not deployed from the
+  repository yet.** `wrangler.toml` marks the settings nobody has read from the live Worker
+  `# UNCONFIRMED`, and unlike the wallet (`deploy/release.sh`) nothing compares them with the
+  live Worker or refuses a deploy while they remain: a deploy from this file would overwrite
+  the live settings with guesses. So first read each marked value in the Cloudflare dashboard,
+  correct it in `wrangler.toml`, remove the marks and merge that through a reviewed pull
+  request. From then on, from a clean checkout of a commit of `main`, with the wrangler that
+  `deploy/cloudflare/package-lock.json` pins (never `npx`, which fetches whatever is current):
+
+  ```
+  (cd deploy/cloudflare && npm ci --ignore-scripts)
+  (cd landing && ../deploy/cloudflare/node_modules/.bin/wrangler deploy)
+  ```
+
   The permanent redirect from www.celariwallet.com is a separate Worker (`celari-www`) whose
   configuration is not in the repository yet.
 

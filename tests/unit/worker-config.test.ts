@@ -90,6 +90,62 @@ describe('deploy/cloudflare/engines.json (reviewer R15)', () => {
   });
 });
 
+// Review of the release pipeline, items 12 and 13: nothing is deployed with an unpinned
+// wrangler, and the landing page's Worker, which has no release script of its own, is not
+// deployed from the repository while its settings are guesses.
+describe('deploying without release.sh', () => {
+  const DOCS = ['deploy/README.md', 'landing/README.md', 'landing/wrangler.toml', 'deploy/cloudflare/wrangler.toml', 'README.md', 'SECURITY.md'];
+
+  it('no document tells anyone to run wrangler through npx', () => {
+    // `npx wrangler` fetches whatever version is current, `npx wrangler@x` whatever the registry
+    // serves under that version: neither is the lockfile's package.
+    for (const doc of DOCS) expect(read(doc), doc).not.toMatch(/npx\s+wrangler|wrangler@/);
+    // The scripts: no command line with npx (comments may name it).
+    const code = (path: string) => read(path).split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n');
+    for (const script of ['deploy/release.sh', 'deploy/lib.sh', 'scripts/verify-live.sh']) expect(code(script), script).not.toMatch(/npx/);
+  });
+
+  it('the rollback in the documents is release.sh --rollback, which installs the pinned wrangler', () => {
+    expect(read('deploy/README.md')).toContain('`deploy/release.sh --rollback <version id>`');
+    expect(read('deploy/README.md')).not.toMatch(/wrangler rollback <previous version>/);
+    expect(read('deploy/release.sh')).toContain('"$NPM" ci --ignore-scripts --no-audit --no-fund');
+  });
+
+  it('landing/wrangler.toml and its README say it is not deployed from the repository while a value is UNCONFIRMED', () => {
+    const toml = read('landing/wrangler.toml');
+    const marks = parseToml(toml).unconfirmed;
+    const readme = read('landing/README.md').replace(/\s+/g, ' ');
+    if (marks.length > 0) {
+      expect(toml).toContain('# NOT DEPLOYED FROM THE REPOSITORY YET.');
+      expect(toml.replace(/\n# /g, ' ')).toContain('do not run it until every mark is gone');
+      expect(readme).toContain('**It is not deployed from the repository yet.**');
+      expect(readme).toContain('nothing compares them with the live Worker or refuses a deploy while they remain');
+    } else {
+      // The marks are gone: say how it is deployed and checked now, and change this test.
+      expect(toml).not.toContain('NOT DEPLOYED FROM THE REPOSITORY YET');
+    }
+    // Either way the command is the lockfile-pinned wrangler.
+    expect(readme).toContain('(cd deploy/cloudflare && npm ci --ignore-scripts)');
+    expect(readme).toContain('../deploy/cloudflare/node_modules/.bin/wrangler deploy');
+  });
+
+  it('landing/wrangler.toml has no script and holds no account id or token', () => {
+    const toml = read('landing/wrangler.toml');
+    const { data } = parseToml(toml);
+    expect(data.main).toBeUndefined();
+    expect(data).toMatchObject({ name: 'celari-site', assets: { directory: './public' } });
+    expect(toml).not.toMatch(/account_id|api_token|[0-9a-f]{32}/i);
+  });
+
+  it('the owner checklist names what only the owner can do', () => {
+    const doc = read('deploy/README.md').replace(/\s+/g, ' ');
+    for (const item of ['Release signing key', 'Private vulnerability reporting', 'Protect `main`', 'Protect the `app-*` tags', 'No Workers Builds connection']) {
+      expect(doc, item).toContain(`- [ ] **${item}`);
+    }
+    expect(doc).toContain('## What the comparison with the live Worker cannot see');
+  });
+});
+
 describe('the wrangler.toml reader', () => {
   it('refuses TOML outside the subset it reads', () => {
     for (const bad of [

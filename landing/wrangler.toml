@@ -2,11 +2,17 @@
 # assets only, no script. The headers are in public/_headers (the same as landing/vercel.json,
 # which the earlier Vercel project used; tests/unit/vite-security.test.ts keeps them equal).
 #
-# Deployed by hand from a commit of main: `npx wrangler@<the version in
-# deploy/cloudflare/package.json> deploy` in landing/ (see landing/README.md). The redirect from
-# www.celariwallet.com is a separate Worker (celari-www) whose configuration is not in the
-# repository yet. Lines marked UNCONFIRMED hold values not yet read from the live Worker:
-# compare them in the dashboard before the first deploy from this file.
+# NOT DEPLOYED FROM THE REPOSITORY YET. Lines marked UNCONFIRMED hold values nobody has read
+# from the live Worker, and nothing here compares them with it or refuses a deploy while they
+# remain (deploy/release.sh does both, for the wallet only). `wrangler deploy` with this file
+# would overwrite the live Worker's settings with these guesses, so do not run it until every
+# mark is gone: read each value in the Cloudflare dashboard, correct it here, remove the mark,
+# and merge that through a reviewed pull request. landing/README.md has the command for
+# afterwards (the lockfile-pinned wrangler of deploy/cloudflare/, never npx).
+# tests/unit/worker-config.test.ts keeps this notice here for as long as a mark is left.
+#
+# The redirect from www.celariwallet.com is a separate Worker (celari-www) whose configuration
+# is not in the repository yet.
 
 name = "celari-site"
 compatibility_date = "2026-11-09" # UNCONFIRMED

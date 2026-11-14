@@ -76,7 +76,10 @@ fixes. Celari has not had an independent security audit yet (see the README).
 The same contact is published as `/.well-known/security.txt` (RFC 9116) on both sites:
 `public/.well-known/security.txt` for the wallet and `landing/public/.well-known/security.txt`
 for the landing page. They differ only in their `Canonical` line. Their `Expires` must stay
-less than a year ahead: renew both together before it passes (CI's build job fails with 30 days
-or less left, and the weekly `scripts/verify-live.sh` run warns), then release the wallet and
-deploy the landing page. Private vulnerability reporting must be enabled in the repository's
-settings (Security > Private vulnerability reporting) for the contact link to work.
+less than a year ahead: renew both together before it passes, then release the wallet and
+deploy the landing page. From 60 days before the date CI's build job and the unit tests warn
+(`scripts/security-txt.mjs`), and the weekly `scripts/verify-live.sh` run warns in the last 30;
+none of them fails before the date has passed, so a near date never holds up a release.
+Private vulnerability reporting must be enabled in the repository's settings (Security >
+Private vulnerability reporting) for the contact link to work; `deploy/release.sh` warns when
+it is not (`deploy/README.md`, owner checklist).

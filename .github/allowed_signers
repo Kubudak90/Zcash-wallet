@@ -1,8 +1,10 @@
 # SSH keys that sign Celari's release tags (app-<date>-<short sha>; audit 2026-11-14, H1.6).
 #
 # deploy/release.sh refuses to deploy until this file lists a key, and until git signs with one
-# of the keys listed here (it makes a test tag and verifies it against this file of the commit
-# it releases). scripts/verify-live.sh trusts only release tags signed by these keys.
+# of the keys listed here (it signs a scratch object and verifies it against this file of the
+# commit it releases; no tag is made for that). scripts/verify-live.sh, and release.sh when it
+# looks for the last release, trust only release tags signed by the keys this file lists on
+# main.
 #
 # One key per line, in ssh-keygen's allowed signers format (no e-mail address needed; the first
 # field is just a name):
