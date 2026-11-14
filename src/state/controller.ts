@@ -18,6 +18,7 @@
 // copy of the database over the stored one.
 
 import {
+  AddressMismatchError,
   EngineStoppedError,
   NewerDatabaseFormatError,
   OldDatabaseFormatError,
@@ -589,6 +590,8 @@ export class WalletController {
         try {
           this.set({ addresses: await this.eng.addresses(accountId) });
         } catch (e) {
+          // An address that is not the account's own: the database is someone else's work (M1.2).
+          if (e instanceof AddressMismatchError) throw new WalletMismatchError();
           throw new WalletDataError(e);
         }
       }
@@ -628,6 +631,12 @@ export class WalletController {
    * one's. Only with an engine that can list its accounts' viewing keys (accountViewingKeys);
    * without one nothing is compared, as before. A key that cannot be compared is logged, not
    * refused. Throws before anything is written.
+   *
+   * The accounts being the secret's is not all: a database with the right accounts whose address
+   * rows were replaced would show someone else's address on Receive. The engine checks every
+   * address it hands out against the account's key (AddressMismatchError), so each account's
+   * addresses are read here, before anything of the database is shown or used, and a mismatch
+   * refuses the unlock the same way.
    */
   private async bindDatabase(ufvk: string | null): Promise<void> {
     const engine = this.eng;
@@ -642,12 +651,22 @@ export class WalletController {
     if (accounts.length === 0) throw new WalletDataError(new Error('the wallet database holds no account'));
     if (ufvk === null) {
       console.warn("the secret's viewing key could not be derived; the database is not checked against it");
-      return;
+    } else {
+      for (const account of accounts) {
+        const match = viewingKeysMatch(ufvk, account.ufvk);
+        if (match === 'mismatch') throw new WalletMismatchError();
+        if (match === 'unknown') console.warn(`account ${account.id}'s viewing key could not be compared with the secret's`);
+      }
     }
     for (const account of accounts) {
-      const match = viewingKeysMatch(ufvk, account.ufvk);
-      if (match === 'mismatch') throw new WalletMismatchError();
-      if (match === 'unknown') console.warn(`account ${account.id}'s viewing key could not be compared with the secret's`);
+      try {
+        await engine.addresses(account.id);
+      } catch (e) {
+        if (e instanceof AddressMismatchError) throw new WalletMismatchError();
+        if (e instanceof EngineStoppedError) throw e;
+        // Not about whose address it is: the reads that need the addresses report it.
+        console.warn(`account ${account.id}'s addresses could not be read`, e);
+      }
     }
   }
 

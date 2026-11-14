@@ -33,7 +33,7 @@ import {
   WalletDataError,
   WalletMismatchError,
 } from '../../src/state/controller';
-import { OldDatabaseFormatError } from '../../src/engine';
+import { AddressMismatchError, OldDatabaseFormatError } from '../../src/engine';
 import { toBase64 } from '../../src/lib/bytes';
 import { storage } from '../../src/lib/storage';
 import type { Settings } from '../../src/lib/settings';
@@ -465,6 +465,53 @@ describe('unlock binds the database to the secret (audit 2026-11-14, M1.2 a)', (
     await controller.boot();
     await controller.unlock(PASSWORD);
     expect(controller.getState().phase).toBe('ready');
+  });
+
+  // The variant with the right accounts and someone else's address rows: the engine refuses to
+  // hand such an address out (patches/webzjs/0005, AddressMismatchError), and the unlock reads
+  // the addresses before anything of the database is shown or used.
+  it('refuses a database whose address is not the account\'s own, writing nothing', async () => {
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: syntheticUfvk(PHRASE) }]);
+    h.engine.addresses.mockRejectedValue(new AddressMismatchError());
+    await storeWallet();
+    await controller.boot();
+    await expect(controller.unlock(PASSWORD)).rejects.toBeInstanceOf(WalletMismatchError);
+    expect(h.engine.addresses).toHaveBeenCalledWith(0);
+    expect(writes).toEqual([]);
+    expect(h.locks.held).toBe(false);
+    expect(controller.getState().phase).toBe('locked');
+    expect(controller.getState().addresses).toBeNull();
+  });
+
+  it('refuses it on the metadata fallback of an engine that lists no accounts, too', async () => {
+    h.engine.open.mockResolvedValue(null);
+    h.engine.addresses.mockRejectedValue(new AddressMismatchError());
+    await storeWallet();
+    await controller.boot();
+    await expect(controller.unlock(PASSWORD)).rejects.toBeInstanceOf(WalletMismatchError);
+    expect(writes).toEqual([]);
+    expect(controller.getState().phase).toBe('locked');
+  });
+
+  it('reads the addresses of an honest database once more at unlock, and opens it', async () => {
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: syntheticUfvk(PHRASE) }]);
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(controller.getState().addresses).toEqual({ unified: ENGINE_FULL_UA, transparent: null });
+    expect(writes).toEqual([]);
+  });
+
+  it('another failure reading the addresses is not a mismatch: the wallet opens', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: syntheticUfvk(PHRASE) }]);
+    h.engine.addresses.mockRejectedValueOnce(new Error('the engine is busy'));
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(warn.mock.calls.some(([m]) => String(m).includes('addresses could not be read'))).toBe(true);
   });
 });
 
