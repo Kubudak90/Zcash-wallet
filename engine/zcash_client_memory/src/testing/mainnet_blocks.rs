@@ -508,6 +508,106 @@ fn audit_m9_conflicting_root_is_classified() {
     assert_eq!(crate::Error::from(e).code(), Some("TreeConflict"));
 }
 
+/// Audit 2026-11-14, REPAIR / M9: a wallet whose first server stored a wrong Sapling subtree
+/// root is stuck: the scan fails as soon as it inserts the chain's frontier next to the wrong
+/// root, and every later pass's honest roots conflict with it. `reset_for_rescan` clears the
+/// trees with their roots, which truncation cannot (it keeps the cap); the honest roots then
+/// go in, and the rescan of the 109 real blocks gives trees that match the server's
+/// frontiers: byte for byte the wallet that never met the malicious server.
+#[test]
+fn audit_repair_clears_poisoned_root() {
+    use crate::RescanReset;
+
+    let network = Network::MainNetwork;
+    let h = BlockHeight::from_u32;
+    let s_first = chain_state(TREESTATE_3533399);
+    let s_middle = chain_state(TREESTATE_3533450);
+    let s_last = chain_state(TREESTATE_3533508);
+    let sapling_roots = subtree_roots::<sapling::Node>(SUBTREES_SAPLING);
+    let orchard_roots = subtree_roots::<MerkleHashOrchard>(SUBTREES_ORCHARD);
+    let ironwood_roots = subtree_roots::<MerkleHashOrchard>(SUBTREES_IRONWOOD);
+    let cache = block_cache();
+    let new_wallet = || {
+        let mut db = MemoryWalletDb::new(network, PRUNING_DEPTH as usize);
+        let seed = SecretVec::new(vec![7u8; 32]);
+        db.create_account("test", &seed, &AccountBirthday::from_parts(s_first.clone(), None), None)
+            .unwrap();
+        db
+    };
+    // A sync pass against the honest server: every root, the chain tip, the chain tip range
+    // and then the rest.
+    let honest_pass = |db: &mut MemoryWalletDb<Network>| {
+        db.put_sapling_subtree_roots(0, &sapling_roots).expect("the honest Sapling roots");
+        db.put_orchard_subtree_roots(0, &orchard_roots).expect("the honest Orchard roots");
+        db.put_ironwood_subtree_roots(0, &ironwood_roots).expect("the honest Ironwood roots");
+        db.update_chain_tip(h(LAST)).unwrap();
+        for (from, state, count) in [(MIDDLE + 1, &s_middle, LAST - MIDDLE), (FIRST, &s_first, MIDDLE - FIRST + 1)] {
+            scan_cached_blocks(&network, &cache, db, h(from), state, count as usize).expect("the blocks scan");
+        }
+    };
+
+    // The malicious first pass: root 1's value stored at Sapling index 0, every other root
+    // as it is, and the chain tip.
+    let mut db = new_wallet();
+    let poisoned = [CommitmentTreeRoot::from_parts(sapling_roots[0].subtree_end_height(), *sapling_roots[1].root_hash())];
+    db.put_sapling_subtree_roots(0, &poisoned).expect("an empty tree takes any root");
+    db.put_sapling_subtree_roots(1, &sapling_roots[1..]).unwrap();
+    db.put_orchard_subtree_roots(0, &orchard_roots).unwrap();
+    db.put_ironwood_subtree_roots(0, &ironwood_roots).unwrap();
+    db.update_chain_tip(h(LAST)).unwrap();
+
+    // The wallet is stuck: neither the blocks nor the honest roots go in, and both say why.
+    let before = encoded(&db);
+    match scan_cached_blocks(&network, &cache, &mut db, h(MIDDLE + 1), &s_middle, (LAST - MIDDLE) as usize) {
+        Err(zcash_client_backend::data_api::chain::error::Error::Wallet(e)) => {
+            assert_eq!(e.code(), Some("TreeConflict"), "{e}")
+        }
+        other => panic!("expected the wallet's TreeConflict, got {other:?}"),
+    }
+    let e = db.put_sapling_subtree_roots(0, &sapling_roots).expect_err("the honest root 0 conflicts");
+    assert!(crate::is_tree_conflict(&e), "{e:?}");
+    assert_eq!(crate::Error::from(e).code(), Some("TreeConflict"));
+    assert!(encoded(&db) == before, "the refused calls changed nothing");
+
+    let reset = db.reset_for_rescan().expect("the repair");
+    assert_eq!(
+        reset,
+        RescanReset { rescan_from: h(FIRST), dropped_notes: 0, dropped_transparent_outputs: 0, dropped_transactions: 0 }
+    );
+    for pool in [ShieldedPool::Sapling, ShieldedPool::Orchard, ShieldedPool::Ironwood] {
+        assert!(db.pool_subtree_ends(pool).is_empty(), "{pool:?}: no subtree root is left");
+        assert!(db.pool_shard_indices(pool).is_empty(), "{pool:?}: no shard is left");
+        assert!(db.pool_checkpoint_ids(pool).is_empty(), "{pool:?}: no checkpoint is left");
+    }
+    let queue: Vec<_> = db.scan_queue.iter().copied().collect();
+    assert_eq!(
+        queue,
+        vec![(h(419_200), h(FIRST), ScanPriority::Ignored), (h(FIRST), h(LAST + 1), ScanPriority::Historic)],
+        "below the birthday stays ignored; from it to the tip is queued"
+    );
+    // An ordinary version 1 blob.
+    let bytes = encoded(&db);
+    assert_eq!(bytes[16..20], 1u32.to_le_bytes());
+    let mut db = MemoryWalletDb::decode_new(&bytes, network, PRUNING_DEPTH as usize).expect("the repaired blob decodes");
+    assert!(encoded(&db) == bytes);
+
+    // The honest pass now goes through, and the trees match the server's frontiers.
+    honest_pass(&mut db);
+    assert_eq!(roots_at(&db, MIDDLE), frontier_roots(&s_middle));
+    assert_eq!(roots_at(&db, LAST), frontier_roots(&s_last));
+    assert!(
+        db.suggest_scan_ranges().unwrap().iter().all(|r| r.priority() <= ScanPriority::Scanned),
+        "everything from the birthday to the tip is scanned"
+    );
+    let summary = db.get_wallet_summary(ConfirmationsPolicy::default()).unwrap().expect("a summary");
+    assert_eq!(u32::from(summary.fully_scanned_height()), LAST);
+
+    // The wallet that never met the malicious server is the same, byte for byte.
+    let mut clean = new_wallet();
+    honest_pass(&mut clean);
+    assert!(encoded(&db) == encoded(&clean), "the repaired wallet differs from a never-poisoned one");
+}
+
 /// `roots` with every completing height moved up by `delta`.
 fn roots_from(roots: &[CommitmentTreeRoot<MerkleHashOrchard>], delta: u32) -> Vec<CommitmentTreeRoot<MerkleHashOrchard>> {
     roots
