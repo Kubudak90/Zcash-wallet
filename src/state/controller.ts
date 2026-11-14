@@ -72,6 +72,11 @@ export interface WalletState {
    * F-03): after a reload History would not show it until it is mined. Cleared by the next save.
    */
   unsavedSpend: boolean;
+  /**
+   * Reload was asked for while a payment runs: the page reloads once it ends and is saved, within
+   * SPEND_LOCK_MAX_MS (restartEngine, audit 2026-11-14, L9).
+   */
+  reloadPending: boolean;
 }
 
 const SYNC_INTERVAL_MS = 30_000;
@@ -157,6 +162,17 @@ export class WalletChangedError extends Error {
   constructor() {
     super('the wallet stored in this browser changed in another tab; nothing was removed');
     this.name = 'WalletChangedError';
+  }
+}
+
+/**
+ * A spend stopped before its broadcast: the wallet was locked or removed meanwhile (the database
+ * key is gone), so nothing left the wallet (audit 2026-11-14, L9).
+ */
+export class WalletLockedError extends Error {
+  constructor() {
+    super('the wallet was locked or removed during the payment; nothing was sent');
+    this.name = 'WalletLockedError';
   }
 }
 
@@ -270,6 +286,7 @@ export class WalletController {
       softLocked: false,
       upgradeRescan: false,
       unsavedSpend: false,
+      reloadPending: false,
     };
   }
 
@@ -729,8 +746,13 @@ export class WalletController {
     this.reloadLocked();
   }
 
-  /** Drops the key and, with the page, the wasm memory. */
+  /**
+   * Drops the key and, with the page, the wasm memory. Never held up: a running payment's leave
+   * prompt goes first, or a reload meant to lock would wait behind a dialog with the key in
+   * memory (audit 2026-11-14, L9).
+   */
   private reloadLocked(): void {
+    window.removeEventListener('beforeunload', confirmLeave);
     this.key = null;
     this.vaultSalt = null;
     window.location.reload();
@@ -738,9 +760,17 @@ export class WalletController {
 
   /**
    * After the engine stopped (or while a pass stalls): reloads the page, which locks the wallet
-   * and starts a fresh engine from what was saved last.
+   * and starts a fresh engine from what was saved last. During a payment it waits for the
+   * payment like a lock does (lock(), at most SPEND_LOCK_MAX_MS), so the payment is saved and
+   * not cut off with the key gone (audit 2026-11-14, L9). A stopped engine cannot save (every
+   * call fails, exportDb included), so then it reloads at once (reviewer D4-R8).
    */
   restartEngine(): void {
+    if (this.state.spending && !this.stopped) {
+      this.set({ reloadPending: true });
+      this.lock();
+      return;
+    }
     this.reloadLocked();
   }
 
@@ -1194,7 +1224,12 @@ export class WalletController {
             if (s === 'broadcasting') broadcasting = true;
             onStage(s);
           },
-          () => this.requireSupportedNetwork(),
+          async () => {
+            // Locked or removed meanwhile (wipe() and a reload drop the key first): nothing may
+            // leave a wallet that is no longer open (audit 2026-11-14, L9).
+            if (!this.key) throw new WalletLockedError();
+            await this.requireSupportedNetwork();
+          },
         );
       } catch (cause) {
         failure = { cause };

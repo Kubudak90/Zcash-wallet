@@ -83,7 +83,7 @@ export function Main() {
   const { t } = useI18n();
   const controller = useController();
   // Leaving the screen mid-spend would hide its outcome, so navigation waits for it.
-  const { spending, upgradeRescan, sync, settings } = useWallet();
+  const { spending, upgradeRescan, sync, settings, reloadPending } = useWallet();
   const network = useNetworkView();
   const [tab, setTab] = useState<Tab>('home');
   // Shield opens from Balance or from Send: that tab stays marked, and Back and Close return to it.
@@ -182,6 +182,14 @@ export function Main() {
             <button type="button" className="secondary" onClick={() => controller.restartEngine()}>
               {t('engine.reload')}
             </button>
+          </Notice>
+        )}
+        {/* Reload asked for during a payment waits for it (audit 2026-11-14, L9). */}
+        {reloadPending && (
+          <Notice tone="info">
+            <p data-testid="reload-pending" role="status">
+              {t('engine.reloadPending')}
+            </p>
           </Notice>
         )}
         {upgradeRescan && (

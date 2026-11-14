@@ -21,6 +21,7 @@ vi.mock('../../src/engine', async (importOriginal) =>
   (await import('./helpers/controller-harness')).engineModule(await importOriginal()),
 );
 
+import * as controllerModule from '../../src/state/controller';
 import { ServerNotAnsweringError, WalletController } from '../../src/state/controller';
 import { chainCeiling, newWalletBirthday } from '../../src/lib/birthday';
 import { WrongPasswordError, unlockVault, type VaultRecord } from '../../src/lib/vault';
@@ -209,5 +210,80 @@ describe('the birthday sealed with the secret (audit 2026-11-14, L4.4)', () => {
     await controller.boot();
     await controller.unlock(PASSWORD);
     expect(h.engine.addSeedAccount).toHaveBeenCalledWith(PHRASE, 3_400_000);
+  });
+});
+
+describe('reload and broadcast during a spend (audit 2026-11-14, L9)', () => {
+  const UA_TO = ENGINE_FRESH_UA;
+  /** A send that stops at 'proving' until released, then asks beforeBroadcast and broadcasts. */
+  function parkedSend() {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const stages: string[] = [];
+    h.engine.send.mockImplementation(async (_id, _to, _zats, opts) => {
+      opts.onStage?.('proving');
+      await gate;
+      await opts.beforeBroadcast?.();
+      opts.onStage?.('broadcasting');
+    });
+    return { release, stages };
+  }
+  const key = () => (controller as unknown as { key: CryptoKey | null }).key;
+
+  beforeEach(async () => {
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await settleController(controller);
+    writes.length = 0;
+    h.reload.mockImplementation(() => void writes.push('reload'));
+  });
+
+  it('Reload during a payment waits for it, saves, then reloads', async () => {
+    const { release, stages } = parkedSend();
+    const sent = controller.send(UA_TO, 10_000n, PASSWORD, (s) => stages.push(s));
+    await vi.waitFor(() => expect(stages).toContain('proving'));
+    controller.restartEngine();
+    expect(h.reload).not.toHaveBeenCalled();
+    expect(key()).not.toBeNull();
+    expect(controller.getState().reloadPending).toBe(true);
+    release();
+    await sent;
+    expect(stages).toContain('broadcasting');
+    expect(writes).toEqual(['setDb', 'reload']);
+  });
+
+  it('Reload after the engine stopped reloads at once, spend or not', async () => {
+    parkedSend();
+    void controller.send(UA_TO, 10_000n, PASSWORD, () => {}).catch(() => {});
+    await vi.waitFor(() => expect(controller.getState().spending).toBe(true));
+    (controller as unknown as { stopped: boolean }).stopped = true;
+    controller.restartEngine();
+    expect(h.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('a wallet removed during a payment is never broadcast', async () => {
+    const { release, stages } = parkedSend();
+    const sent = controller.send(UA_TO, 10_000n, PASSWORD, (s) => stages.push(s));
+    await vi.waitFor(() => expect(stages).toContain('proving'));
+    await controller.wipe();
+    release();
+    await expect(sent).rejects.toBeInstanceOf(controllerModule.WalletLockedError);
+    expect(stages).not.toContain('broadcasting');
+  });
+
+  it('a reload drops the leave prompt of a running payment first', async () => {
+    const { release } = parkedSend();
+    void controller.send(UA_TO, 10_000n, PASSWORD, () => {}).catch(() => {});
+    await vi.waitFor(() => expect(h.listeners.get('beforeunload')?.size).toBe(1));
+    h.reload.mockImplementation(() => {
+      // The prompt would hold the reload up behind a dialog.
+      expect(h.listeners.get('beforeunload')?.size ?? 0).toBe(0);
+      writes.push('reload');
+    });
+    // The bound of a lock deferred for a spend, reached: it reloads.
+    (controller as unknown as { reloadLocked(): void }).reloadLocked();
+    expect(h.reload).toHaveBeenCalledTimes(1);
+    release();
   });
 });

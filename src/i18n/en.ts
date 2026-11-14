@@ -147,6 +147,7 @@ export const en = {
   'engine.stopped':
     'Celari’s wallet engine stopped (it ran out of memory or hit an internal error) and cannot go on in this tab. Your funds are safe, and everything saved so far is kept. Reload Celari to continue from there.',
   'engine.reload': 'Reload Celari',
+  'engine.reloadPending': 'Celari reloads when the payment ends (at most 5 minutes).',
   'sync.firstSyncNote': 'Sync in progress. Your balance may be incomplete until it finishes.',
 
   'network.outdatedTitle': 'Celari is behind the Zcash network',
