@@ -25,9 +25,9 @@ import initKeysWasm, {
 import { seedBytes } from '../lib/seed';
 import { fetchLightdInfo } from './lightd';
 import { CrashWatch } from './webzjs-crash';
+import { AddressMismatchError, EngineStoppedError } from './types';
 import type {
   Addresses,
-  EngineStoppedError,
   HistoryItem,
   NetworkStatus,
   SpendAuthority,
@@ -36,7 +36,7 @@ import type {
   ZcashEngine,
 } from './types';
 import { balancesFrom, type RawBalance } from './webzjs-balances';
-import { buildError, openError, sendError } from './webzjs-errors';
+import { buildError, openError, sendError, walletError } from './webzjs-errors';
 import { historyFrom, type RawHistoryEntry } from './webzjs-history';
 import { accountFromSummary } from './webzjs-open';
 import { webzjsLocalStatus, webzjsNetworkStatus } from './webzjs-upgrades';
@@ -159,6 +159,17 @@ export class WebzjsEngine implements ZcashEngine {
     }
   }
 
+  /**
+   * guarded(), for the calls that read or write the wallet's data: an error the engine marks
+   * with a code is thrown as what it means for Celari (./webzjs-errors.ts walletError: a wallet
+   * that needs a repair rescan, an address that is not the wallet's own).
+   */
+  private data<T>(call: () => Promise<T>): Promise<T> {
+    return this.guarded(call).catch((e) => {
+      throw walletError(e);
+    });
+  }
+
   onStopped(listener: (error: EngineStoppedError) => void): void {
     this.crash.onStopped(listener);
   }
@@ -200,7 +211,7 @@ export class WebzjsEngine implements ZcashEngine {
     try {
       this.wallet = this.newWallet(db);
     } catch (e) {
-      throw openError(e);
+      throw walletError(openError(e));
     }
     // No summary before a pass has set the chain tip (zcash_client_sqlite's rule), so
     // a database saved before its first pass ended names no account here; nor does one whose
@@ -212,17 +223,24 @@ export class WebzjsEngine implements ZcashEngine {
 
   /**
    * The open wallet's accounts with their viewing keys (ZcashEngine.accountViewingKeys), from the
-   * glue's get_account_ufvks. Present only when the vendored WebZjs has it, so the controller's
-   * feature detection sees a build without it as an engine without the method.
+   * glue's get_account_ufvks (patches/webzjs/0005), which reads the account table only: it
+   * answers before the first pass too. Not feature-detected: a vendor/ built without it must
+   * fail the unlock, not skip the comparison (audit 2026-11-14, M1.2).
    */
-  readonly accountViewingKeys =
-    typeof (WebWallet.prototype as { get_account_ufvks?: unknown }).get_account_ufvks === 'function'
-      ? async (): Promise<{ id: number; ufvk: string }[]> => {
-          const wallet = this.open_ as unknown as { get_account_ufvks(): Promise<Array<[number, string]>> };
-          const accounts = await this.guarded(() => wallet.get_account_ufvks());
-          return accounts.map(([id, ufvk]) => ({ id, ufvk }));
-        }
-      : undefined;
+  async accountViewingKeys(): Promise<{ id: number; ufvk: string }[]> {
+    const accounts = await this.guarded(() => this.open_.get_account_ufvks());
+    return accounts.map(([id, ufvk]) => ({ id, ufvk }));
+  }
+
+  /**
+   * The repair rescan (ZcashEngine.repair), the glue's reset_for_rescan (patches/webzjs/0005).
+   * The glue never waits for the database: while a pass or a spend holds it the call rejects
+   * (`code` "WalletBusy") and nothing is changed.
+   */
+  async repair(): Promise<{ rescanFrom: number }> {
+    const reset = await this.guarded(() => this.open_.reset_for_rescan());
+    return { rescanFrom: reset.rescanFrom };
+  }
 
   addSeedAccount(phrase: string, birthday: number): Promise<number> {
     return this.open_.create_account('Celari', phrase, ACCOUNT_HD_INDEX, birthday);
@@ -237,7 +255,7 @@ export class WebzjsEngine implements ZcashEngine {
   }
 
   sync(): Promise<void> {
-    return this.guarded(() => this.open_.sync());
+    return this.data(() => this.open_.sync());
   }
 
   /**
@@ -267,7 +285,7 @@ export class WebzjsEngine implements ZcashEngine {
   }
 
   async summary(account: number): Promise<Summary | null> {
-    const summary: WalletSummary | undefined = await this.guarded(() => this.open_.get_wallet_summary());
+    const summary: WalletSummary | undefined = await this.data(() => this.open_.get_wallet_summary());
     if (!summary) return null;
     const entry = (summary.account_balances as [number, RawBalance][]).find(([id]) => id === account);
     const b = entry?.[1];
@@ -277,11 +295,14 @@ export class WebzjsEngine implements ZcashEngine {
   }
 
   async addresses(account: number): Promise<Addresses> {
-    const unified = await this.guarded(() => this.open_.get_current_address(account));
+    // The engine hands out an address only if the account's viewing key derives it
+    // (AddressMismatchError otherwise: audit 2026-11-14, M1).
+    const unified = await this.data(() => this.open_.get_current_address(account));
     let transparent: string | null = null;
     try {
-      transparent = await this.guarded(() => this.open_.get_current_address_transparent(account));
-    } catch {
+      transparent = await this.data(() => this.open_.get_current_address_transparent(account));
+    } catch (e) {
+      if (e instanceof AddressMismatchError || e instanceof EngineStoppedError) throw e;
       // Viewing keys without a transparent component have no t-address.
     }
     return { unified, transparent };
@@ -289,7 +310,7 @@ export class WebzjsEngine implements ZcashEngine {
 
   nextShieldedAddress(account: number): Promise<string> {
     // Waits for the database write lock, which a sync pass holds until it ends.
-    return this.guarded(() => this.open_.get_next_shielded_address(account));
+    return this.data(() => this.open_.get_next_shielded_address(account));
   }
 
   async history(account: number, limit: number): Promise<HistoryItem[]> {

@@ -9,7 +9,7 @@ import { sha256 } from '@noble/hashes/sha256';
 
 import { acceptsMemo, checkAddress } from '../lib/address';
 import { CrashWatch } from './webzjs-crash';
-import { buildError, sendError } from './webzjs-errors';
+import { buildError, sendError, walletError } from './webzjs-errors';
 import type {
   Addresses,
   Balances,
@@ -63,6 +63,21 @@ function engineRefusal(code: NonNullable<FakeKnobs['refuseSpend']>, tip: number)
             { expiry_height: tip + 2, network_tip: tip },
           ];
   return Object.assign(new Error(message), { code, ...numbers });
+}
+
+/**
+ * The JS Error the ported WebZjs throws for a problem in the wallet's data (webzjs-wallet
+ * error.rs, patches/webzjs/0005): the engine's text, with the code at its start and as `code`.
+ */
+function engineDataError(code: 'TreeConflict' | 'ValueOutOfRange' | 'AddressMismatch'): Error {
+  const message = {
+    TreeConflict:
+      'TreeConflict: Syncing Error: Error while interacting with wallet commitment trees: Inserted root conflicts with existing root at address Address { level: Level(16), index: 0 }',
+    ValueOutOfRange: "ValueOutOfRange: the wallet's stored notes and outputs sum above MAX_MONEY",
+    AddressMismatch:
+      "AddressMismatch: the wallet database holds an address for account AccountId(0) that the account's viewing key does not derive at its recorded index; it is not shown. The stored wallet data was changed by something other than this wallet.",
+  }[code];
+  return Object.assign(new Error(message), { code });
 }
 
 /**
@@ -163,6 +178,21 @@ export interface FakeKnobs {
    * engine's text, `code` and numbers.
    */
   refuseSpend?: 'UpgradePending' | 'PcztWrongBranch' | 'PcztExpired';
+  /**
+   * The wallet's data holds what no valid chain gives it, as a wallet synced against a malicious
+   * server may (audit 2026-11-14, ERR-CODES): with 'TreeConflict' every pass fails, with
+   * 'ValueOutOfRange' every summary (and open() names no account), each with the engine's coded
+   * error, which reaches the app as a RepairableWalletError. It lasts until repair() has run on
+   * the database (recorded in it, so it stays repaired across a reload).
+   */
+  walletData?: 'TreeConflict' | 'ValueOutOfRange';
+  /** Set by the fake: how many times repair() has run in this page. */
+  repairs?: number;
+  /**
+   * addresses() and nextShieldedAddress() fail as the engine does for a database whose address
+   * rows are not the account's own (audit 2026-11-14, M1): AddressMismatchError.
+   */
+  addressMismatch?: boolean;
   /** Set by the fake: the last value setHistoryEnhancement() received (undefined: never called). */
   historyEnhancement?: boolean;
   /** Set by the fake: the txids rebroadcast() was called with, in order. */
@@ -192,6 +222,8 @@ interface FakeAccount {
   shieldedAddresses?: string[];
   /** Ranges of heights still to scan, [from, to] inclusive (FakeKnobs.budgetedPasses only). */
   unscanned?: [number, number][];
+  /** repair() has run on this database: FakeKnobs.walletData no longer applies to it. */
+  repaired?: boolean;
   balances: Record<keyof Balances, string>;
   history: (Omit<HistoryItem, 'valueZats' | 'feeZats'> & { valueZats: string; feeZats: string | null })[];
 }
@@ -373,10 +405,39 @@ export class FakeEngine implements ZcashEngine {
     for (const a of this.accounts) a.balances.ironwood ??= '0';
     this.opened = true;
     // Like the WebZjs adapter, which reads the account from the summary: none before a pass
-    // has set the chain tip (summaryBeforePass: the engine before the port had one).
+    // has set the chain tip (summaryBeforePass: the engine before the port had one), and none
+    // when the summary fails (walletData 'ValueOutOfRange').
     const first = this.accounts[0];
-    if (!first) return null;
+    if (!first || this.dataProblem() === 'ValueOutOfRange') return null;
     return !k.summaryBeforePass && first.tip < first.birthday ? null : first.id;
+  }
+
+  /** FakeKnobs.walletData, while the open database has not been repaired. */
+  private dataProblem(): FakeKnobs['walletData'] {
+    return this.accounts.some((a) => !a.repaired) ? knobs().walletData : undefined;
+  }
+
+  /**
+   * Like the glue's reset_for_rescan: the wallet forgets what it learned from the chain and
+   * scans again from its birthday at the next pass (which finds the same funds and history
+   * again; the fake keeps them); no summary until then. Refused while a pass runs. Never called
+   * by open() or sync().
+   */
+  async repair(): Promise<{ rescanFrom: number }> {
+    this.crash.check();
+    if (!this.opened || this.accounts.length === 0) throw new Error('wallet not open');
+    if (this.pass || this.counters.running) {
+      throw Object.assign(new Error('WalletBusy: the wallet database is in use (a sync pass or a payment is running); nothing was changed. Try again when it has ended.'), { code: 'WalletBusy' });
+    }
+    for (const a of this.accounts) {
+      a.repaired = true;
+      a.tip = a.birthday - 1;
+      a.scanned = a.birthday - 1;
+      delete a.unscanned;
+    }
+    const g = globalThis as { __fakeEngine?: FakeKnobs };
+    g.__fakeEngine = { ...g.__fakeEngine, repairs: (g.__fakeEngine?.repairs ?? 0) + 1 };
+    return { rescanFrom: Math.min(...this.accounts.map((a) => a.birthday)) };
   }
 
   private add(kind: FakeAccount['kind'], key: string, birthday: number): number {
@@ -430,6 +491,11 @@ export class FakeEngine implements ZcashEngine {
     if (knobs().failPass) {
       await sleep(100);
       throw new Error('fake pass failure');
+    }
+    if (this.dataProblem() === 'TreeConflict') {
+      await sleep(100);
+      // Through the adapter's own mapping (./webzjs-errors.ts), as WebzjsEngine does.
+      throw walletError(engineDataError('TreeConflict'));
     }
     const pass = this.runPass();
     // WebZjs holds its database lock for the whole pass, so nothing can watch it move.
@@ -602,6 +668,8 @@ export class FakeEngine implements ZcashEngine {
     const a = this.accounts.find((x) => x.id === id);
     if (!a) return null;
     if (!knobs().summaryBeforePass && a.tip < a.birthday) return null;
+    // Through the adapter's own mapping (./webzjs-errors.ts), as WebzjsEngine does.
+    if (this.dataProblem() === 'ValueOutOfRange') throw walletError(engineDataError('ValueOutOfRange'));
     return {
       tipHeight: a.tip,
       scannedHeight: a.scanned,
@@ -617,6 +685,7 @@ export class FakeEngine implements ZcashEngine {
 
   async addresses(id: number): Promise<Addresses> {
     this.crash.check();
+    if (knobs().addressMismatch) throw walletError(engineDataError('AddressMismatch'));
     const a = this.account(id);
     return { unified: fakeUa(a.keyHash, [0x00, 0x02, 0x03]), transparent: fakeTransparent(a.keyHash) };
   }
@@ -625,6 +694,7 @@ export class FakeEngine implements ZcashEngine {
     this.crash.check();
     // WebZjs takes the database's write lock, which a running pass holds until it ends.
     await this.pass;
+    if (knobs().addressMismatch) throw walletError(engineDataError('AddressMismatch'));
     const a = this.account(id);
     a.shieldedAddresses ??= [];
     const address = fakeUa(`${a.keyHash}/shielded/${a.shieldedAddresses.length}`, [0x02, 0x03]);

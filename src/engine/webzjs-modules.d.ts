@@ -89,10 +89,20 @@ declare module '@chainsafe/webzjs-wallet' {
     set_status_check_seconds(seconds: number): void;
     get_wallet_summary(): Promise<WalletSummary | undefined>;
     /**
-     * Every account id with its UFVK, encoded for the wallet's network (glue patch 0005, audit
-     * 2026-11-14, M1.2). Optional here: the adapter feature-detects it until the vendored build has it.
+     * patches/webzjs/0005 (audit 2026-11-14, M1.2): every account id with its UFVK, encoded for
+     * the wallet's network; answers for a database that has not synced yet.
      */
-    get_account_ufvks?(): Promise<Array<[number, string]>>;
+    get_account_ufvks(): Promise<Array<[number, string]>>;
+    /**
+     * patches/webzjs/0005 (audit 2026-11-14, REPAIR): the opt-in repair rescan. Does not sync;
+     * rejects with `code` "WalletBusy" while a pass or a payment holds the database.
+     */
+    reset_for_rescan(): Promise<{
+      rescanFrom: number;
+      droppedNotes: number;
+      droppedTransparentOutputs: number;
+      droppedTransactions: number;
+    }>;
     db_to_bytes(): Promise<Uint8Array>;
     get_current_address(account_id: number): Promise<string>;
     get_current_address_transparent(account_id: number): Promise<string>;
