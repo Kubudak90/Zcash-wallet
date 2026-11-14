@@ -625,7 +625,36 @@ Result (MEASURED 2026-10-29, advisory database at `ee1a49a2`, 2026-10-29):
     <- `postcard` <- `pczt` (librustzcash). Not compiled into either wasm
     (`cargo tree --target wasm32-unknown-unknown` with the build's features does
     not reach it).
+- Added 2026-11-14 (audit 2026-11-14, L12; the weekly `engine-audit` run had been
+  red since 9 November, run 42622758756), both recorded in `scripts/deny.toml`:
+  - RUSTSEC-2026-0459, `libsqlite3-sys` 0.35.0, a vulnerability in the bundled
+    SQLite (uninitialized page-cache memory for a crafted database and `-wal`
+    pair; fixed in 0.39). Reached only through webzjs-wallet's optional
+    `sqlite-db` feature (`zcash_client_sqlite`), which neither wasm build
+    enables; cargo-deny sees it because `scripts/deny.toml` sets all-features.
+    The wallet stores its data in IndexedDB. Upgrading means librustzcash's
+    `zcash_client_sqlite` moving to rusqlite 0.41.
+  - RUSTSEC-2026-0441, `pin-utils` 0.1.1, unmaintained (archived upstream). In
+    the wallet wasm only through `async-std` <- `wasm_thread`, the path of
+    RUSTSEC-2025-0052; it goes when `wasm_thread` does.
+- `scripts/audit-engine.sh` checks what these entries rely on, on the graphs the
+  build resolves (`cargo tree --target wasm32-unknown-unknown -e normal,build`
+  with the crates and features of `scripts/build-webzjs.sh`, from the patched
+  crate's directory, so `.webzjs/.cargo/config.toml`'s wasm32 rustflags decide
+  the cfg()-gated dependencies, and with the caller's RUSTFLAGS cleared): no
+  `libsqlite3-sys` or `atomic-polyfill` in either wasm, `pin-utils` only through
+  `async-std` <- `wasm_thread`. Two sanity checks keep the guard honest:
+  `wasm_thread` must be in the wallet's graph, and the config's rustflags must
+  change that graph (getrandom 0.4 and uuid add `js-sys` only under
+  `target_feature = "atomics"`), which fails if they were not applied.
+  MEASURED 2026-11-14: passes on the real files; with `sqlite-db` added to the
+  wallet's features it fails ("libsqlite3-sys reaches the wasm"); evaluated
+  with RUSTFLAGS set to nothing it fails the rustflags check.
 - Sources: crates.io and that one git dependency, pinned by full commit.
+  `scripts/check-pins.sh` (also in `engine-audit`, audit 2026-11-14, L15) checks
+  that every pinned git commit (WEBZJS_COMMIT and each git source of both
+  lockfiles) is on a branch or tag of its upstream repository; `wasm_thread`'s
+  `9e432077` is on upstream branch `ec2/bundler`, not on its default branch.
 - Licences: all permissive. 269 crates MIT OR Apache-2.0, 58 MIT, 13 Apache-2.0,
   3 CC0-1.0 (secp256k1, secp256k1-sys, bounded-vec), a few BSD-2/3-Clause, ISC,
   Zlib, Unicode-3.0, CDLA-Permissive-2.0 (webpki-roots, native only); the only
