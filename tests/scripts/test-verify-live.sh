@@ -25,29 +25,8 @@ if ! command -v sha256sum >/dev/null; then
 fi
 export PATH="$tmp/bin:$PATH"
 
-cat >"$tmp/bin/fake-gh" <<'EOF'
-#!/usr/bin/env bash
-printf 'gh %s\n' "$*" >>"$FAKE/calls"
-case "$1 $2" in
-  "api -X")
-    # The run list, or the jobs of one run (jobs.<run id> if the case wrote one).
-    case "$4" in
-      */jobs) id="${4%/jobs}"; id="${id##*/}"; cat "$FAKE/jobs.$id" 2>/dev/null || cat "$FAKE/jobs" ;;
-      *) cat "$FAKE/runs" ;;
-    esac
-    ;;
-  "run download")
-    dir=""
-    while [ "$#" -gt 0 ]; do [ "$1" = -D ] && dir="$2"; shift; done
-    mkdir -p "$dir" && cp -R "$FAKE/artifact/." "$dir/"
-    ;;
-  "attestation verify")
-    [ "$3" = --help ] && { echo "      --source-digest string"; exit 0; }
-    [ ! -f "$FAKE/attest_fail" ] && cmp -s "$3" "$FAKE/signed_list" || exit 1
-    ;;
-  *) exit 1 ;;
-esac
-EOF
+# gh: tests/scripts/fake-gh.sh, shared with test-release.sh.
+cp "$ROOT/tests/scripts/fake-gh.sh" "$tmp/bin/fake-gh"
 
 # The live site: files under $FAKE/live, every response with $FAKE/live.headers (plus a year of
 # caching under /assets/), the HTML rules of auto-trailing-slash, and per-path overrides in
@@ -133,12 +112,13 @@ git -C "$R" remote add origin "$tmp/origin.git"
 # fresh: the artifact of $D as CI signs it, and a site that serves exactly that.
 fresh() {
   rm -rf "$FAKE"
-  mkdir -p "$FAKE/artifact/release" "$FAKE/override"
-  cp -R "$D" "$FAKE/artifact/dist"
-  (cd "$D" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$FAKE/artifact/release/celari-dist.sha256"
-  cp "$FAKE/artifact/release/celari-dist.sha256" "$FAKE/signed_list"
-  printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n' "$C" >"$FAKE/runs"
-  printf 'Typecheck, unit and UI tests\tsuccess\nEngine dependencies (advisories, sources, licences)\tsuccess\nBuild WebZjs from source, production build, mainnet smoke test\tsuccess\nAttest the release hash list\tsuccess\n' >"$FAKE/jobs"
+  mkdir -p "$FAKE/gh/artifact/release" "$FAKE/override"
+  cp -R "$D" "$FAKE/gh/artifact/dist"
+  (cd "$D" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$FAKE/gh/artifact/release/celari-dist.sha256"
+  cp "$FAKE/gh/artifact/release/celari-dist.sha256" "$FAKE/gh/signed_list"
+  printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n' "$C" >"$FAKE/gh/runs"
+  printf '%s\n' "$C" >"$FAKE/gh/attest_commit"
+  printf 'Typecheck, unit and UI tests\tsuccess\nEngine dependencies (advisories, sources, licences)\tsuccess\nBuild WebZjs from source, production build, mainnet smoke test\tsuccess\nAttest the release hash list\tsuccess\n' >"$FAKE/gh/jobs"
   cp -R "$D" "$FAKE/live"
   rm "$FAKE/live/_headers"
   sed -n 's/^  //p' "$ROOT/public/_headers" | grep -v '^Cache-Control' >"$FAKE/live.headers"
@@ -175,7 +155,9 @@ check() {
 
 fresh
 expect 0 "(a) the site serves the signed build of the newest signed tag" "^ok: https://app.celariwallet.com serves" verify
-check "(a) ... every listed file but _headers was fetched" test "$(grep -c '^curl ' "$FAKE/calls")" = "$(($(wc -l <"$FAKE/signed_list") - 1))"
+check "(a) ... every listed file but _headers was fetched" test "$(grep -c '^curl ' "$FAKE/calls")" = "$(($(wc -l <"$FAKE/gh/signed_list") - 1))"
+check "(e) ... gh attestation verify was asked for this repository, ci.yml, refs/heads/main, the commit, GitHub's runners" \
+  grep -q -x -E -- "gh attestation verify [^ ]+/celari-dist\.sha256 -R Kubudak90/Zcash-wallet --signer-workflow Kubudak90/Zcash-wallet/\.github/workflows/ci\.yml --source-ref refs/heads/main --source-digest $C --deny-self-hosted-runners" "$FAKE/calls"
 check "(g) ... 404.html was fetched as /404 (auto-trailing-slash), not /404.html" bash -c 'grep -q "https://app.celariwallet.com/404 *$" "$1" && ! grep -q "/404.html" "$1"' _ "$FAKE/calls"
 check "(a) ... index.html as /" grep -q 'https://app.celariwallet.com/ *$' "$FAKE/calls"
 check "(a) ... no redirect followed" bash -c '! grep -q -E -- "(^| )(-L|--location)( |$)" "$1"' _ "$FAKE/calls"
@@ -211,8 +193,13 @@ grep -v '^Strict-Transport-Security' "$FAKE/live.headers" >"$FAKE/h" && mv "$FAK
 expect 1 "(d) a header of public/_headers is missing" "Strict-Transport-Security is '<missing>'" verify
 
 fresh
-touch "$FAKE/attest_fail"
+touch "$FAKE/gh/attest_fail"
 expect 1 "(e) the attestation does not verify" "does not verify" verify
+check "(e) ... nothing was fetched from the site" bash -c '! grep -q "^curl " "$1"' _ "$FAKE/calls"
+
+fresh
+printf '%s\n' 0000000000000000000000000000000000000000 >"$FAKE/gh/attest_commit"
+expect 1 "(e) the attestation of this list was made for another commit (--source-digest)" "does not verify for $C" verify
 check "(e) ... nothing was fetched from the site" bash -c '! grep -q "^curl " "$1"' _ "$FAKE/calls"
 
 rm "$D/.well-known/security.txt"

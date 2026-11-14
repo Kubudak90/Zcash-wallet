@@ -32,30 +32,8 @@ export -f san
 
 ## Stand-ins. Every call is logged to $FAKE/calls as "<program> <args>".
 
-cat >"$tmp/bin/fake-gh" <<'EOF'
-#!/usr/bin/env bash
-printf 'gh %s\n' "$*" >>"$FAKE/calls"
-case "$1 $2" in
-  "api -X")
-    # The run list, or the jobs of one run (jobs.<run id> if the case wrote one).
-    case "$4" in
-      */jobs) id="${4%/jobs}"; id="${id##*/}"; cat "$FAKE/gh/jobs.$id" 2>/dev/null || cat "$FAKE/gh/jobs" ;;
-      *) cat "$FAKE/gh/runs" ;;
-    esac
-    ;;
-  "run download")
-    dir=""
-    while [ "$#" -gt 0 ]; do [ "$1" = -D ] && dir="$2"; shift; done
-    mkdir -p "$dir" && cp -R "$FAKE/gh/artifact/." "$dir/"
-    ;;
-  "attestation verify")
-    [ "$3" = --help ] && { echo "      --source-digest string"; exit 0; }
-    # A signature over the list CI made: any other bytes, or a failing verification, fail.
-    [ ! -f "$FAKE/gh/attest_fail" ] && cmp -s "$3" "$FAKE/gh/signed_list" || { echo "verification failed" >&2; exit 1; }
-    ;;
-  *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
-esac
-EOF
+# gh: tests/scripts/fake-gh.sh, shared with test-verify-live.sh.
+cp "$ROOT/tests/scripts/fake-gh.sh" "$tmp/bin/fake-gh"
 
 cat >"$tmp/bin/fake-cf-api" <<'EOF'
 #!/usr/bin/env bash
@@ -199,6 +177,7 @@ printf '[%s, %s]\n' "$OLD_ENGINE" "$NEW_ENGINE" >"$R/deploy/cloudflare/engines.j
 git -C "$R" add -A
 git -C "$R" commit -q -m "new engine"
 C="$(git -C "$R" rev-parse HEAD)"
+PREV="$(git -C "$R" rev-parse HEAD^)"
 git clone -q --bare "$R" "$tmp/origin.git"
 git -C "$R" remote add origin "$tmp/origin.git"
 git -C "$R" fetch -q origin
@@ -239,7 +218,18 @@ fresh() {
   git -C "$R" config gpg.format ssh
   for t in $(git -C "$R" tag --list 'app-*'); do [ "$t" = app-2026-11-01-0000000 ] || git -C "$R" tag -d "$t" >/dev/null; done
 }
-runs() { printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n' "$1" >"$FAKE/gh/runs"; }
+# runs <commit>: CI's push run 901 of <commit>, and the attestation made for it.
+runs() {
+  printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n' "$1" >"$FAKE/gh/runs"
+  printf '%s\n' "$1" >"$FAKE/gh/attest_commit"
+}
+# one_run <field number> <value>: the run list holds run 901 as above, with one field changed
+# (1 id, 2 event, 3 branch, 4 commit, 6 workflow path, 7 repository).
+one_run() {
+  local f=(901 push main "$C" success .github/workflows/ci.yml Kubudak90/Zcash-wallet 2026-11-14T10:00:00Z)
+  f[$(($1 - 1))]="$2"
+  (IFS=$'\t'; printf '%s\n' "${f[*]}") >"$FAKE/gh/runs"
+}
 # r2store <path> <file> <sha hex or "none">
 r2store() {
   local k="$FAKE/r2/$(san "${1#/}")"
@@ -298,6 +288,11 @@ check "(i3) ... and checked again after the upload" test "$(grep -c '^r2 head as
 check "(i3) ... the R2 object now carries the checksum" test "$(cat "$FAKE/r2/$(san assets/webzjs_wallet_bg-N3wN3wN3.wasm).sum")" = "$(node -e 'process.stdout.write(Buffer.from(process.argv[1], "hex").toString("base64"))' -- "$NEW_SHA")"
 check "(i) ... the engine of the last release was checked, not uploaded" bash -c '! grep -q "^r2 put assets/webzjs_wallet_bg-0ld0ld00" "$1"' _ "$FAKE/calls"
 printf '# test signers\nrelease@example.invalid namespaces="git" %s\n' "$(cut -d ' ' -f 1,2 "$tmp/key.pub")" >"$tmp/signers"
+# Review item 2: what makes the attestation mean "CI built this commit of main": the
+# repository, the signing workflow, the ref, the commit and GitHub's own runners.
+check "(c) ... gh attestation verify was asked for this repository, ci.yml, refs/heads/main, the commit, GitHub's runners" \
+  grep -q -x -E -- "gh attestation verify [^ ]+/release/celari-dist\.sha256 -R Kubudak90/Zcash-wallet --signer-workflow Kubudak90/Zcash-wallet/\.github/workflows/ci\.yml --source-ref refs/heads/main --source-digest $C --deny-self-hosted-runners" "$FAKE/calls"
+check "(c) ... and the artifact by its name, from this repository" grep -q -x -E -- "gh run download 901 -R Kubudak90/Zcash-wallet -n celari-release -D [^ ]+" "$FAKE/calls"
 check "(k) the signed tag verifies with .github/allowed_signers" git -C "$R" -c gpg.ssh.allowedSignersFile="$tmp/signers" tag -v "$TAG"
 check "(k) ... and names the run, the list's hash and the versions" bash -c '
   m="$(git -C "$1" tag -l --format="%(contents)" "$2")"
@@ -403,6 +398,32 @@ printf '901\tpull_request\tfeature\t%s\tsuccess\t.github/workflows/ci.yml\tKubud
 expect 1 "(b) only a pull request run, a push of another branch and a fork's run" "no push run of .* whose jobs" release "$C"
 check "(b) ... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
 
+# Review item 15: each check of a run by itself, on a run that is good in everything else.
+fresh
+one_run 2 workflow_dispatch
+expect 1 "(b) a manual run of main at the commit (event)" "not used: run 901 \(workflow_dispatch of main" release "$C"
+check "(b) ... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
+fresh
+one_run 3 release-candidate
+expect 1 "(b) a push of another branch at the commit (branch)" "not used: run 901 \(push of release-candidate" release "$C"
+check "(b) ... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
+fresh
+one_run 4 "$PREV"
+expect 1 "(b) a push run of main at another commit (head_sha)" "not used: run 901 \(push of main at $PREV" release "$C"
+check "(b) ... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
+fresh
+one_run 6 .github/workflows/other.yml
+expect 1 "(b) a push run of another workflow (path)" "not used: run 901 .*\.github/workflows/other\.yml" release "$C"
+check "(b) ... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
+fresh
+one_run 7 someone/Zcash-wallet
+expect 1 "(b) a push run in a fork (repository)" "not used: run 901 .*someone/Zcash-wallet" release "$C"
+check "(b) ... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
+fresh
+one_run 1 '901 -R someone/fork'
+expect 1 "(b) a run id that is not a number" "no push run of .* whose jobs" release "$C"
+check "(b) ... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
+
 fresh
 printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n905\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T12:00:00Z\n' "$C" "$C" >"$FAKE/gh/runs"
 expect 0 "several push runs (re-runs): the newest is used, all are printed" "several push runs of .* passed" release "$C" --dry-run
@@ -426,6 +447,20 @@ fresh
 printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n905\tpush\tmain\t%s\tfailure\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T12:00:00Z\n' "$C" "$C" >"$FAKE/gh/runs"
 printf 'Build WebZjs from source, production build, mainnet smoke test\tcancelled\n' >"$FAKE/gh/jobs.905"
 expect 0 "a newer re-run that was cancelled: the older passing run is used" "CI run 901" release "$C" --dry-run
+
+# Without filter=latest GitHub lists the jobs of every attempt: the first attempt's passed
+# build must not stand in for the failed build of the re-run.
+fresh
+cp "$FAKE/gh/jobs" "$FAKE/gh/jobs.all"
+sed -i.bak 's/^\(Build WebZjs.*\)	success$/\1	failure/' "$FAKE/gh/jobs"
+cat "$FAKE/gh/jobs" >>"$FAKE/gh/jobs.all"
+expect 1 "a run whose latest attempt failed the build after an earlier attempt passed (filter=latest)" "no push run of .* whose jobs" release "$C"
+check "... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
+
+fresh
+printf '%s\n' "$PREV" >"$FAKE/gh/attest_commit"
+expect 1 "(c) the attestation of this list was made for another commit (--source-digest)" "does not verify for $C" release "$C"
+check "(c) ... wrangler never called, R2 never read" bash -c '! grep -q -E "^(wrangler|r2) " "$1"' _ "$FAKE/calls"
 
 fresh
 touch "$FAKE/gh/attest_fail"
@@ -474,8 +509,16 @@ expect 1 "(g) an extra top-level entry named *: printed as it is, not expanded i
 
 fresh
 sed -i.bak 's/frame-ancestors/frame-ancestors-x/' "$FAKE/gh/artifact/dist/_headers"
+rm "$FAKE/gh/artifact/dist/_headers.bak"
 relist
 expect 1 "dist/_headers that is not the commit's public/_headers" "_headers is not public/_headers" release "$C"
+
+fresh
+sed -i.bak 's/http-equiv="Content-Security-Policy" content="/&script-src * ; /' "$FAKE/gh/artifact/dist/index.html"
+rm "$FAKE/gh/artifact/dist/index.html.bak"
+relist
+expect 1 "a page whose CSP <meta> is not the commit's CSP (list signed)" "CSP <meta> of dist/index.html is not the CSP of" release "$C"
+check "... no R2 or wrangler call" bash -c '! grep -q -E "^(r2|wrangler) " "$1"' _ "$FAKE/calls"
 
 fresh
 { head -c 26214400 /dev/zero; printf 'enginf'; } >"$tmp/other.wasm"
