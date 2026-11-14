@@ -13,9 +13,12 @@ pub mod transparent;
 pub use account::{Account, AccountId};
 pub(crate) use account::Accounts;
 pub(crate) use block::MemoryWalletBlock;
-pub use memory_wallet::{MemoryWalletDb, ScanQueueObserver, ScanQueueSize};
+pub use memory_wallet::{
+    ImplausibleTipTime, MemoryWalletDb, ScanQueueObserver, ScanQueueSize, TIP_SPAN_MIN_BLOCKS,
+    TIP_TIME_AHEAD_SECS, WallClock,
+};
 pub(crate) use nullifier::Nullifier;
 
 pub use notes::{ReceivedNote, ReceivedNoteTable, SentNoteTable, SentOutput, SentOutputId};
-pub use transaction::{TransactionEntry, TransactionTable};
+pub use transaction::{EXPIRY_TIP_SPAN_BLOCKS, TransactionEntry, TransactionTable};
 pub use transparent::{ReceivedTransparentOutput, TransparentOutputs};

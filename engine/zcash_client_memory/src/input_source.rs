@@ -171,7 +171,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .filter(|rn| {
                 self.tx_table
                     .get(&rn.txid())
-                    .is_some_and(|t| t.is_mined_or_unexpired_for(&self.params, target))
+                    .is_some_and(|t| self.tx_mined_or_unexpired(t, target))
             })
             .collect();
         for rn in candidates {

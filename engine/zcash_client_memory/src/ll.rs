@@ -214,11 +214,17 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         // tip + 1 at most: an inflated height would otherwise become a FoundNote range above
         // the tip, which chain_tip_height() then reports as the tip (audit 2026-11-14, L19).
         // Blocks the server mined since the last tip update are queued by the next one.
+        // Nor above the tip ceiling (audit 2026-11-14, M2, reviewer R4): a wallet saved with
+        // a tip above it, by a build without a ceiling, must not have that tip confirmed by a
+        // FoundNote range (the next chain tip update drops the unscanned queue above the
+        // ceiling).
         let chain_tip = self.chain_tip_height();
-        let range_max = shard_end(*max_idx).map(|end| match chain_tip {
-            Some(tip) => (end + 1).min(tip + 1),
-            None => end + 1,
-        });
+        let range_max = shard_end(*max_idx)
+            .map(|end| match chain_tip {
+                Some(tip) => (end + 1).min(tip + 1),
+                None => end + 1,
+            })
+            .map(|end| self.tip_ceiling.map_or(end, |ceiling| end.min(ceiling + 1)));
         Some(Range {
             start: range.start.min(range_min.unwrap_or(range.start)),
             end: range.end.max(range_max.unwrap_or(range.end)),
@@ -309,7 +315,10 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         match (t.confirmed_unmined_at_height(), t.expiry_height()) {
             (None, _) => true,
             (Some(_), Some(e)) if u32::from(e) == 0 => true,
-            (Some(c), Some(e)) => c < e,
+            // Seen unmined at or above its expiry height: over, unless the wallet built it
+            // and the expiry rule's wall-clock wait still runs (audit 2026-11-14, M2). The
+            // height it was seen unmined at is the server's tip, as inflatable as any.
+            (Some(c), Some(e)) => c < e || t.held_by_wall_clock(&self.params, self.wall_now()),
             (Some(c), None) => {
                 let delta = default_tx_expiry_delta(BranchId::for_height(
                     &self.params,
@@ -496,7 +505,7 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
             // transaction is mined or unexpired, the output is unspent, and it is not a
             // likely-spent wallet-internal ephemeral output.
             let creating_ok = creating_tx
-                .is_some_and(|t| t.is_mined_or_unexpired_for(&self.params, target_height));
+                .is_some_and(|t| self.tx_mined_or_unexpired(t, target_height));
             if !creating_ok || self.is_utxo_spent(outpoint, target_height) {
                 return Ok(None);
             }
@@ -1300,5 +1309,57 @@ mod tests {
         db.scan_complete(h..h + 1, &[(ShieldedPool::Sapling, Position::from(5))])
             .unwrap();
         assert_eq!(db.chain_tip_height(), Some(BlockHeight::from_u32(TIP)));
+    }
+
+    /// Audit 2026-11-14, M2 (reviewer R4): with a tip ceiling, a subtree whose completing
+    /// height the server reports far above it cannot lift the wallet's chain tip past the
+    /// ceiling when a note in it is scanned, whatever tip the wallet was saved with.
+    #[test]
+    fn subtree_completing_height_cannot_lift_tip_above_ceiling() {
+        const CEILING: u32 = TIP - 20;
+        let h = BlockHeight::from_u32;
+
+        // A tip update under the ceiling first, as in every pass: the tip is the ceiling, and
+        // the scan keeps it there.
+        let mut db = wallet_with_inflated_subtree_end();
+        db.set_tip_ceiling(Some(h(CEILING)));
+        db.update_chain_tip(h(499_000_000)).unwrap();
+        assert_eq!(db.chain_tip_height(), Some(h(CEILING)));
+        db.scan_complete(h(SCANNED)..h(SCANNED + 1), &[(ShieldedPool::Sapling, Position::from(5))])
+            .unwrap();
+        assert_eq!(db.chain_tip_height(), Some(h(CEILING)));
+
+        // A wallet saved with a tip above the ceiling (TIP, by a build without one) that scans
+        // before its next tip update: the extension ends at the ceiling, not at that tip.
+        let mut db = wallet_with_inflated_subtree_end();
+        db.set_tip_ceiling(Some(h(CEILING)));
+        let extended = db
+            .extend_range(
+                ShieldedPool::Sapling,
+                &(h(SCANNED)..h(SCANNED + 1)),
+                &BTreeSet::from([0]),
+                None,
+                db.wallet_birthday(),
+            )
+            .expect("an extended range");
+        assert_eq!(extended.end, h(CEILING + 1), "{extended:?}");
+        // The scanned range itself is never cut, also above the ceiling.
+        let above = h(CEILING + 5)..h(CEILING + 6);
+        let extended = db
+            .extend_range(ShieldedPool::Sapling, &above, &BTreeSet::from([0]), None, db.wallet_birthday())
+            .expect("an extended range");
+        assert_eq!(extended.end, above.end);
+        // Without a ceiling: the chain tip, as before (L19).
+        db.set_tip_ceiling(None);
+        let extended = db
+            .extend_range(
+                ShieldedPool::Sapling,
+                &(h(SCANNED)..h(SCANNED + 1)),
+                &BTreeSet::from([0]),
+                None,
+                db.wallet_birthday(),
+            )
+            .expect("an extended range");
+        assert_eq!(extended.end, h(TIP + 1));
     }
 }

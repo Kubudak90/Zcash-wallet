@@ -154,7 +154,111 @@ impl TransactionEntry {
             }
         }
     }
+
+    /// [`Self::is_mined_or_unexpired_for`], except that a transaction this wallet built does
+    /// not expire by height alone (audit 2026-11-14, M2): it still counts until
+    /// [`Self::expiry_wait`] has also passed on the clock (`now`) since the wallet built it.
+    ///
+    /// The heights come from the server. One that takes a payment without relaying it and
+    /// then reports a tip above its expiry height, with empty blocks chained from a real one,
+    /// made the wallet show the payment as expired, release its inputs and stop sending it
+    /// again; the user paid a second time, and the server relayed the first payment too,
+    /// which the real chain could still mine. The time a real chain needs to pass the expiry
+    /// height is something the server cannot shorten.
+    ///
+    /// Today's height rule alone decides, as before, for
+    /// - a transaction the wallet did not build (`created` is `None`: one found by scanning
+    ///   or fetched from the server), which a rescan finds again if it is mined;
+    /// - an expiry height of 0 (never expires) or unknown;
+    /// - a wallet without a clock (`now` is `None`), which is every wallet until
+    ///   `MemoryWalletDb::set_wall_clock` gives it one;
+    /// - a creation time more than a day after `now` (the device clock was wrong then or is
+    ///   wrong now), so that a clock set back never holds a payment's inputs for good.
+    ///
+    /// Nothing is stored for this: `created`, the target height and the expiry height are
+    /// what every build since format version 1 has stored for a transaction it built.
+    pub fn is_mined_or_unexpired_at<P: consensus::Parameters>(
+        &self,
+        params: &P,
+        target_height: BlockHeight,
+        now: Option<OffsetDateTime>,
+    ) -> bool {
+        self.is_mined_or_unexpired_for(params, target_height) || self.held_by_wall_clock(params, now)
+    }
+
+    /// Whether the wall-clock part of [`Self::is_mined_or_unexpired_at`] can apply at all: the
+    /// wallet built the transaction, it is not mined and it has an expiry height. (Lets the
+    /// wallet read its clock only for these.)
+    pub(crate) fn waits_for_wall_clock(&self) -> bool {
+        self.created.is_some()
+            && self.mined_height.is_none()
+            && self.expiry_height.is_some_and(|e| u32::from(e) != 0)
+    }
+
+    /// Whether a transaction this wallet built is still within [`Self::expiry_wait`] of its
+    /// creation at `now`. `false` wherever [`Self::is_mined_or_unexpired_at`] says the height
+    /// rule alone decides.
+    pub(crate) fn held_by_wall_clock<P: consensus::Parameters>(
+        &self,
+        params: &P,
+        now: Option<OffsetDateTime>,
+    ) -> bool {
+        if !self.waits_for_wall_clock() {
+            return false;
+        }
+        let (Some(now), Some(created), Some(wait)) = (now, self.created, self.expiry_wait(params))
+        else {
+            return false;
+        };
+        if created - now > CREATED_AHEAD_LIMIT {
+            return false;
+        }
+        // (A creation time a little after `now` counts as no time passed.)
+        now - created < wait
+    }
+
+    /// How long after a transaction this wallet built was created it may still be mined, as
+    /// far as the wallet can tell without believing the server's heights: the target time of
+    /// the blocks from [`EXPIRY_TIP_SPAN_BLOCKS`] below the chain tip it was built on (its
+    /// target height - 1) up to its expiry height, a quarter more for a chain running slow,
+    /// and half an hour. `None` without an expiry height.
+    ///
+    /// Counted from below the tip the wallet built on, not from that tip (reviewer R1): the
+    /// server chose it. A tip inflated with empty blocks before the build puts the expiry
+    /// height as many blocks further above the real chain, and a wait counted from the target
+    /// height would end while the real chain can still mine the transaction.
+    /// `EXPIRY_TIP_SPAN_BLOCKS` is the inflation that `MemoryWalletDb::implausible_tip_time`
+    /// lets through; see there for what bounds it and what does not.
+    ///
+    /// After NU7 (25 s blocks, expiry 120 blocks above the target) this is about 6.8 hours;
+    /// for a ZIP 318 canonical crossing, whose expiry is 30 to 60 days away, a quarter more
+    /// than that.
+    pub fn expiry_wait<P: consensus::Parameters>(&self, params: &P) -> Option<time::Duration> {
+        let expiry = self.expiry_height.filter(|e| u32::from(*e) != 0)?;
+        // A transaction the wallet built has its target height; the height it was first
+        // observed at is the same (`store_transaction_to_be_sent`).
+        let target = self.target_height.map_or(self.min_observed_height, BlockHeight::from);
+        let real_tip = target.saturating_sub(1 + EXPIRY_TIP_SPAN_BLOCKS);
+        let nominal = consensus::target_time_between(params, real_tip, expiry).as_secs();
+        let secs = nominal.saturating_add(nominal.div_ceil(4)).saturating_add(EXPIRY_WAIT_MARGIN_SECS);
+        Some(time::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX)))
+    }
 }
+
+/// The most blocks a server can put a wallet's chain tip above the real chain's before the
+/// wallet builds a transaction on it, where the times of the blocks the wallet held before are
+/// true: `MemoryWalletDb::implausible_tip_time` refuses a tip whose blocks are less than half
+/// the target spacing apart on average or whose time is more than two hours ahead of the
+/// clock, and 600 blocks at half of NU7's 25 s are a little over two hours. The wall-clock wait
+/// of the expiry rule counts from this far below the tip ([`TransactionEntry::expiry_wait`]).
+pub const EXPIRY_TIP_SPAN_BLOCKS: u32 = 600;
+
+/// Added to the wall-clock wait of the expiry rule, in seconds: blocks that come late.
+const EXPIRY_WAIT_MARGIN_SECS: u64 = 30 * 60;
+
+/// A creation time further than this after the clock's "now" is not believed (see
+/// [`TransactionEntry::is_mined_or_unexpired_at`]).
+const CREATED_AHEAD_LIMIT: time::Duration = time::Duration::days(1);
 
 /// The wallet's transactions, keyed by txid.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -381,5 +485,132 @@ impl TransactionTable {
                 entry.tx_index = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::{Duration, OffsetDateTime};
+    use zcash_protocol::consensus::{BlockHeight, Network};
+
+    use super::*;
+
+    const NET: Network = Network::MainNetwork;
+    /// Mainnet's NU7 activation height: 25 s blocks and a default expiry delta of 120 from it.
+    const NU7: u32 = 3_543_405;
+
+    fn h(n: u32) -> BlockHeight {
+        BlockHeight::from_u32(n)
+    }
+
+    fn t0() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+    }
+
+    /// A transaction the wallet built at `t0()` for `target`, expiring `delta` blocks above it.
+    fn built(target: u32, delta: u32) -> TransactionEntry {
+        let mut tx = TransactionEntry::new(TxId::from_bytes([1; 32]), h(target));
+        tx.created = Some(t0());
+        tx.target_height = Some(TargetHeight::from(h(target)));
+        tx.expiry_height = Some(h(target + delta));
+        tx
+    }
+
+    /// Audit 2026-11-14, M2: once the chain tip has passed the expiry height, a transaction
+    /// the wallet built still counts (its inputs spent) until the wall-clock wait is over.
+    #[test]
+    fn wall_clock_keeps_a_built_send_unexpired_until_its_time() {
+        let target = NU7 + 50_000;
+        let tx = built(target, 120);
+        let past_expiry = h(target + 122);
+        assert!(!tx.is_mined_or_unexpired_for(&NET, past_expiry), "the height rule: expired");
+        let wait = tx.expiry_wait(&NET).unwrap();
+
+        let at = |after: Duration| tx.is_mined_or_unexpired_at(&NET, past_expiry, Some(t0() + after));
+        assert!(at(Duration::minutes(10)), "ten minutes after the build it still counts");
+        assert!(at(wait - Duration::seconds(1)));
+        assert!(!at(wait), "released once the wait is over");
+        assert!(!at(wait + Duration::seconds(1)));
+        // Below its expiry height the height rule says unexpired, whatever the clock.
+        assert!(tx.is_mined_or_unexpired_at(&NET, h(target + 120), Some(t0() + wait * 10)));
+        assert!(tx.is_mined_or_unexpired_at(&NET, h(target + 120), None));
+    }
+
+    /// Reviewer R1: the wait is counted from EXPIRY_TIP_SPAN_BLOCKS below the tip the wallet
+    /// built on, which the server may have inflated, not from the target height.
+    #[test]
+    fn wait_counts_from_below_the_target() {
+        // After NU7: (1 + 600 + 120) blocks of 25 s, a quarter more, half an hour.
+        let tx = built(NU7 + 50_000, 120);
+        let blocks = u64::from(1 + EXPIRY_TIP_SPAN_BLOCKS + 120);
+        let nominal = blocks * 25;
+        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds((nominal + nominal.div_ceil(4) + 1800) as i64)));
+        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds(24_332)), "about 6.8 hours");
+        // Two hours after the build the server's tip is past the expiry height: still counted.
+        // (Counted from the target height the wait would be 120 x 25 s x 1.25 + 30 min = 92.5
+        // minutes, over while the real chain, up to 600 blocks lower, could still mine it.)
+        assert!(tx.is_mined_or_unexpired_at(&NET, h(NU7 + 50_000 + 500), Some(t0() + Duration::hours(2))));
+        assert!(!tx.is_mined_or_unexpired_at(&NET, h(NU7 + 50_000 + 500), Some(t0() + Duration::hours(7))));
+
+        // Before NU7: 75 s blocks, expiry 40 above the target.
+        let tx = built(NU7 - 5_000, 40);
+        let nominal = u64::from(1 + EXPIRY_TIP_SPAN_BLOCKS + 40) * 75;
+        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds((nominal + nominal.div_ceil(4) + 1800) as i64)));
+        // Across the activation each block counts at its own height's spacing.
+        let tx = built(NU7 + 100, 120);
+        // (The heights NU7 - 500 ..= NU7 - 1 at 75 s, NU7 ..= NU7 + 220 at 25 s.)
+        let nominal = u64::from(EXPIRY_TIP_SPAN_BLOCKS - 100) * 75 + u64::from(100u32 + 120 + 1) * 25;
+        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds((nominal + nominal.div_ceil(4) + 1800) as i64)));
+        // A ZIP 318 crossing's expiry, 30 to 60 days away: a quarter more than that.
+        let tx = built(NU7 + 50_000, 150_000);
+        let wait = tx.expiry_wait(&NET).unwrap();
+        assert!(wait > Duration::days(54) && wait < Duration::days(55), "{wait}");
+    }
+
+    /// Where today's height rule alone decides, clock or not: a transaction the wallet did not
+    /// build, one without an expiry height or that never expires, a wallet without a clock,
+    /// and a creation time the clock cannot have seen.
+    #[test]
+    fn height_rule_alone_decides_without_creation_time_clock_or_expiry() {
+        let target = NU7 + 50_000;
+        let past_expiry = h(target + 122);
+        let soon = Some(t0() + Duration::minutes(10));
+
+        // Observed, not built: `created` is None.
+        let mut observed = built(target, 120);
+        observed.created = None;
+        assert!(!observed.is_mined_or_unexpired_at(&NET, past_expiry, soon));
+        assert!(observed.is_mined_or_unexpired_at(&NET, h(target + 120), soon));
+
+        // No clock.
+        let tx = built(target, 120);
+        assert!(!tx.is_mined_or_unexpired_at(&NET, past_expiry, None));
+
+        // Created "in the future" by more than a day: the clock was or is wrong.
+        assert!(tx.is_mined_or_unexpired_at(&NET, past_expiry, Some(t0() - Duration::hours(23))));
+        assert!(!tx.is_mined_or_unexpired_at(&NET, past_expiry, Some(t0() - Duration::hours(25))));
+
+        // Expiry unknown: the default-delta guess from the first observation, as before.
+        let mut unknown = built(target, 120);
+        unknown.expiry_height = None;
+        assert_eq!(unknown.expiry_wait(&NET), None);
+        assert!(unknown.is_mined_or_unexpired_at(&NET, h(target + 120), soon));
+        assert!(!unknown.is_mined_or_unexpired_at(&NET, h(target + 121), soon));
+        // Expiry 0: never expires.
+        let mut never = built(target, 120);
+        never.expiry_height = Some(h(0));
+        assert_eq!(never.expiry_wait(&NET), None);
+        assert!(never.is_mined_or_unexpired_at(&NET, h(target + 1_000_000), None));
+
+        // Mined: counted by its height, as before.
+        let mut mined = built(target, 120);
+        mined.mined_height = Some(h(target + 3));
+        assert!(mined.is_mined_or_unexpired_at(&NET, past_expiry, None));
+        assert!(!mined.waits_for_wall_clock());
+
+        // A target height that was not stored: the first observation stands in.
+        let mut no_target = built(target, 120);
+        no_target.target_height = None;
+        assert_eq!(no_target.expiry_wait(&NET), built(target, 120).expiry_wait(&NET));
     }
 }

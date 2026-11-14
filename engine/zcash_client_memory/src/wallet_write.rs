@@ -240,6 +240,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             anchor_retention_interval: self.anchor_retention_interval,
             scan_queue_observer: self.scan_queue_observer.clone(),
             utxo_response_totals: self.utxo_response_totals.clone(),
+            wall_clock: self.wall_clock.clone(),
+            tip_ceiling: self.tip_ceiling,
+            tip_deferred: self.tip_deferred,
         }
     }
 
@@ -417,8 +420,28 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .ok_or(Error::AccountUnknown(account_id))
     }
 
+    /// `scanning::update_chain_tip`, below the wallet's tip ceiling (audit 2026-11-14, M2;
+    /// [`Self::set_tip_ceiling`]): a tip above the ceiling is taken as the ceiling, so that
+    /// nothing above a height the device's clock rules out is queued, scanned or built on.
+    /// What was left out is counted for the scan queue observer (`tip_deferred`): the blocks
+    /// of the reported tip above the wallet's tip after the update.
+    fn update_chain_tip_internal(&mut self, reported_tip: BlockHeight) -> Result<(), Error> {
+        let new_tip = match self.tip_ceiling {
+            Some(ceiling) if reported_tip > ceiling => ceiling,
+            _ => reported_tip,
+        };
+        self.update_chain_tip_to(new_tip)?;
+        self.tip_deferred = if new_tip < reported_tip {
+            let wallet_tip = self.chain_tip_height().map_or(new_tip, |tip| tip.max(new_tip));
+            u32::from(reported_tip).saturating_sub(u32::from(wallet_tip))
+        } else {
+            0
+        };
+        Ok(())
+    }
+
     /// `scanning::update_chain_tip`.
-    fn update_chain_tip_internal(&mut self, new_tip: BlockHeight) -> Result<(), Error> {
+    fn update_chain_tip_to(&mut self, new_tip: BlockHeight) -> Result<(), Error> {
         let sapling_activation = match self.params.activation_height(NetworkUpgrade::Sapling) {
             Some(h) if h <= new_tip => h,
             _ => return Ok(()),
