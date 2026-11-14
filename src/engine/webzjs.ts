@@ -38,6 +38,7 @@ import type {
 import { balancesFrom, type RawBalance } from './webzjs-balances';
 import { buildError, openError, sendError } from './webzjs-errors';
 import { historyFrom, type RawHistoryEntry } from './webzjs-history';
+import { accountFromSummary } from './webzjs-open';
 import { webzjsLocalStatus, webzjsNetworkStatus } from './webzjs-upgrades';
 
 const NETWORK = 'main';
@@ -202,12 +203,11 @@ export class WebzjsEngine implements ZcashEngine {
       throw openError(e);
     }
     // No summary before a pass has set the chain tip (zcash_client_sqlite's rule), so
-    // a database saved before its first pass ended names no account here.
-    const summary = await this.wallet.get_wallet_summary();
-    if (!summary) return null;
-    const first = (summary.account_balances as [number, RawBalance][])[0];
-    summary.free();
-    return first ? first[0] : null;
+    // a database saved before its first pass ended names no account here; nor does one whose
+    // summary fails (audit 2026-11-14, M3: the controller then takes the account from the
+    // metadata). Guarded, like every other call: a trap while it runs fails it at once.
+    const wallet = this.wallet;
+    return accountFromSummary(() => this.guarded(() => wallet.get_wallet_summary()));
   }
 
   addSeedAccount(phrase: string, birthday: number): Promise<number> {

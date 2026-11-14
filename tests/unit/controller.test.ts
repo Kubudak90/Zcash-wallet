@@ -213,6 +213,63 @@ describe('the birthday sealed with the secret (audit 2026-11-14, L4.4)', () => {
   });
 });
 
+describe('a wallet the engine cannot summarise (audit 2026-11-14, M3)', () => {
+  /** The engine opens the database but names no account, and every summary fails. */
+  function unsummarisable() {
+    h.engine.open.mockResolvedValue(null);
+    h.engine.summary.mockRejectedValue(new Error('Balance(Overflow)'));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  }
+
+  it('opens from the account in the metadata, without balances, and says so', async () => {
+    unsummarisable();
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(controller.getState().accountId).toBe(0);
+    expect(controller.getState().summary).toBeNull();
+    expect(controller.getState().dataProblem).toEqual({ reason: 'summary', message: 'Balance(Overflow)' });
+  });
+
+  it('never saves a database it cannot summarise', async () => {
+    unsummarisable();
+    await storeWallet();
+    const stored = memory.get('db');
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(await controller.receiveAddress({})).toEqual({ address: ENGINE_FRESH_UA, fresh: true });
+    await settleController(controller);
+    expect(writes).not.toContain('setDb');
+    expect(memory.get('db')).toEqual(stored);
+  });
+
+  it('a wallet that summarises saves its fresh address, and has no data problem', async () => {
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await controller.receiveAddress({});
+    await settleController(controller);
+    expect(writes).toContain('setDb');
+    expect(controller.getState().dataProblem).toBeNull();
+  });
+
+  it('a summary failing after a pass shows the problem, and one that works again clears it', async () => {
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    // The fresh address's save reads a summary too: done first.
+    await settleController(controller);
+    expect(controller.getState().dataProblem).toBeNull();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    h.engine.summary.mockRejectedValueOnce(new Error('ValueOutOfRange: x'));
+    await expect(controller.refresh()).rejects.toThrow('ValueOutOfRange');
+    expect(controller.getState().dataProblem?.reason).toBe('summary');
+    await controller.refresh();
+    expect(controller.getState().dataProblem).toBeNull();
+  });
+});
+
 describe('reload and broadcast during a spend (audit 2026-11-14, L9)', () => {
   const UA_TO = ENGINE_FRESH_UA;
   /** A send that stops at 'proving' until released, then asks beforeBroadcast and broadcasts. */

@@ -149,6 +149,8 @@ export const tr: Record<MessageKey, string> = {
     'Celari’nin cüzdan motoru durdu (belleği yetmedi ya da iç bir hata oluştu) ve bu sekmede devam edemiyor. Paran güvende; şimdiye kadar kaydedilen her şey duruyor. Kaldığı yerden sürmesi için Celari’yi yeniden yükle.',
   'engine.reload': 'Celari’yi yeniden yükle',
   'engine.reloadPending': 'Celari, ödeme bitince yeniden yüklenecek (en fazla 5 dakika).',
+  'data.summaryProblem':
+    'Celari bu cüzdanın bakiyesini kayıtlı verilerinden hesaplayamıyor; bu yüzden bakiye gösterilmiyor ve Celari bunu yapabilene kadar kayıtlı cüzdanın üzerine hiçbir şey kaydetmiyor. Paran güvende.',
   'sync.firstSyncNote': 'Eşitleme sürüyor. Bitene kadar bakiye eksik görünebilir.',
 
   'network.outdatedTitle': 'Celari Zcash ağının gerisinde kaldı',

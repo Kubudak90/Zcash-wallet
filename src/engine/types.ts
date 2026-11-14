@@ -238,7 +238,9 @@ export interface ZcashEngine {
   /**
    * Opens the wallet database (or a fresh one) and returns the first account id,
    * or null if the engine cannot name one yet (WebZjs gives no summary, and so no
-   * account list, before a pass has set the chain tip). Throws
+   * account list, before a pass has set the chain tip). Also null when the database opened
+   * but its summary failed (audit 2026-11-14, M3): summary() will fail again, and the caller
+   * takes the account from its own records. Throws
    * OldDatabaseFormatError or NewerDatabaseFormatError for a database in another
    * format; any other error means the database could not be read.
    */

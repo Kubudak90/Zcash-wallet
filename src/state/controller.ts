@@ -77,6 +77,18 @@ export interface WalletState {
    * SPEND_LOCK_MAX_MS (restartEngine, audit 2026-11-14, L9).
    */
   reloadPending: boolean;
+  /**
+   * The engine cannot compute the wallet's summary from its database (audit 2026-11-14, M3: a
+   * balance that overflows, from impossible amounts a server sent): balances are not shown, and
+   * nothing is saved over the stored database until a summary works again (persist).
+   */
+  dataProblem: DataProblem | null;
+}
+
+/** Why the wallet's data cannot be used as it is (WalletState.dataProblem). */
+export interface DataProblem {
+  reason: 'summary';
+  message: string;
 }
 
 const SYNC_INTERVAL_MS = 30_000;
@@ -211,6 +223,8 @@ async function requestPersistence(): Promise<void> {
   }
 }
 
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 /** A server address in the form two of them are compared in: normalised when it can be, else as it is. */
 const sameServerForm = (url: string) => normalizeServerUrl(url) ?? url;
 
@@ -287,6 +301,7 @@ export class WalletController {
       upgradeRescan: false,
       unsavedSpend: false,
       reloadPending: false,
+      dataProblem: null,
     };
   }
 
@@ -593,7 +608,15 @@ export class WalletController {
       phase: 'ready',
       sync: { ...this.state.sync, status: 'starting', error: null, catchUp: null, progress: null, queue },
     });
-    await this.refresh();
+    try {
+      await this.refresh();
+    } catch (e) {
+      // The wallet opens without its balances rather than not at all (audit 2026-11-14, M3);
+      // refresh() has set dataProblem when the summary was what failed.
+      if (e instanceof EngineStoppedError) throw e;
+      console.warn('the wallet opened, but reading it failed', e);
+      if (!this.state.dataProblem) this.set({ dataProblem: { reason: 'summary', message: errorText(e) } });
+    }
     // Asked for before the first pass takes the database, so Receive has one at once.
     this.prepareAddress();
     void this.syncLoop();
@@ -920,7 +943,8 @@ export class WalletController {
       const tip = await this.readTip();
       if (tip !== null) this.setSync({ networkTip: tip });
       await this.refresh();
-      const saved = await this.persist();
+      // The summary was just read: persist need not read it again.
+      const saved = await this.persist({ summarised: true });
       // Not awaited: resends of unmined sends, between passes, never while one runs.
       if (saved) void this.rebroadcastPending();
       // After an upgrade's rebuild: the old database goes once a pass that reached the
@@ -1080,7 +1104,7 @@ export class WalletController {
     if (this.state.accountId === null || this.summaryInFlight) return;
     this.summaryInFlight = true;
     try {
-      this.set({ summary: await this.eng.summary(this.state.accountId) });
+      this.set({ summary: await this.readSummary(this.state.accountId) });
     } catch (e) {
       console.warn('summary failed', e);
     } finally {
@@ -1088,11 +1112,27 @@ export class WalletController {
     }
   }
 
+  /**
+   * The engine's summary of `account`. Every summary the controller reads goes through here
+   * (reviewer D2-R7): one that fails for another reason than a stopped engine sets dataProblem
+   * (balances unavailable; persist saves nothing meanwhile), one that works clears it.
+   */
+  private async readSummary(account: number): Promise<Summary | null> {
+    try {
+      const summary = await this.eng.summary(account);
+      if (this.state.dataProblem) this.set({ dataProblem: null });
+      return summary;
+    } catch (e) {
+      if (!(e instanceof EngineStoppedError)) this.set({ dataProblem: { reason: 'summary', message: errorText(e) } });
+      throw e;
+    }
+  }
+
   async refresh(): Promise<void> {
     const id = this.state.accountId;
     if (id === null) return;
     const [summary, addresses, history] = await Promise.all([
-      this.eng.summary(id),
+      this.readSummary(id),
       this.state.addresses ? Promise.resolve(this.state.addresses) : this.eng.addresses(id),
       this.eng.history(id, HISTORY_LIMIT).catch((e) => {
         console.warn('history failed', e);
@@ -1102,12 +1142,30 @@ export class WalletController {
     this.set({ summary, addresses, history });
   }
 
-  /** Saves the database; true once it is written. Calls run one after another, in order. */
-  private persist(): Promise<boolean> {
+  /**
+   * Saves the database; true once it is written. Calls run one after another, in order.
+   *
+   * A database the engine cannot summarise is never saved (audit 2026-11-14, M3): saving a
+   * fresh address, or a spend, over the stored copy would make a wallet that the build before
+   * this one opens fail to open there too. So unless the caller has just read a summary
+   * (`summarised`, the sync loop after its refresh), one is read first; when it fails nothing is
+   * written, dataProblem says why, and the result is false.
+   */
+  private persist({ summarised = false }: { summarised?: boolean } = {}): Promise<boolean> {
     const run = this.persisting.then(async () => {
       const key = this.key;
       if (!key) return false;
       const salt = this.vaultSalt!;
+      const account = this.state.accountId;
+      if (!summarised && account !== null) {
+        try {
+          await this.readSummary(account);
+        } catch (e) {
+          if (e instanceof EngineStoppedError) throw e;
+          console.warn('not saved: the engine cannot summarise the wallet', e);
+          return false;
+        }
+      }
       const blob = await encryptDb(key, await this.eng.exportDb());
       // Wiped meanwhile (a soft lock leaves the wipe button on screen while a
       // pass runs): writing now would bring the removed database back.
