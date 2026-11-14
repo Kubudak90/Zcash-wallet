@@ -17,6 +17,18 @@ const CAPTURED = new Uint8Array(readFileSync(new URL('../fixtures/lightdinfo.bin
 const ANCHOR = Date.UTC(2026, 9, 28, 12, 50, 36);
 const DAY = 86_400_000;
 
+/**
+ * The height an honest chain has `ms` after the anchor, a little slower than it has ever run:
+ * 75.4 s per block up to NU7 (mainnet's average since Blossom), 26 s from it on (target 25 s).
+ */
+function honestHeight(ms: number): number {
+  const preNu7 = NU7_ACTIVATION_HEIGHT - 3_533_575;
+  const seconds = ms / 1000;
+  return seconds <= preNu7 * 75.4
+    ? 3_533_575 + Math.floor(seconds / 75.4)
+    : NU7_ACTIVATION_HEIGHT + Math.floor((seconds - preNu7 * 75.4) / 26);
+}
+
 const stuck: LightdInfo = {
   version: 'v0.4.0',
   vendor: 'ECC LightWalletD',
@@ -33,12 +45,39 @@ describe('WebZjs and the network it runs on', () => {
     // A clock set back years, or only two days ahead, never lowers or raises it.
     expect(chainFloor(new Date(Date.UTC(2020, 0, 1)))).toBe(3_533_575);
     expect(chainFloor(new Date(ANCHOR + 2 * DAY))).toBe(3_533_575);
-    // 80 s blocks after that: slower than mainnet's ~75.4 s average and NU7's 25 s.
+    // 80 s blocks after that, up to NU7: slower than mainnet's ~75.4 s average.
     expect(chainFloor(new Date(ANCHOR + 2 * DAY + 80_000_000))).toBe(3_533_575 + 1000);
-    for (const days of [30, 400, 730]) {
-      const real = 3_533_575 + Math.floor((days * DAY) / 75_400);
-      expect(chainFloor(new Date(ANCHOR + days * DAY)), `${days} days on`).toBeLessThan(real);
+    for (const days of [0, 1, 2, 3, 9, 10, 11, 12, 30, 120, 365, 400, 730]) {
+      expect(chainFloor(new Date(ANCHOR + days * DAY)), `${days} days on`).toBeLessThanOrEqual(honestHeight(days * DAY));
+      if (days > 2) expect(chainFloor(new Date(ANCHOR + days * DAY))).toBeLessThan(honestHeight((days - 2) * DAY));
     }
+  });
+
+  // Audit 2026-11-14, INFO-3: from NU7 (3,543,405) blocks are 25 s apart. A floor that went on
+  // counting 80 s per block fell about 2,400 blocks further behind the chain every day, so a
+  // server stuck days in the past passed for current (tipBelowClock, src/engine/lightd.ts).
+  it('follows NU7\'s 25 s blocks from the activation height on', () => {
+    // The blocks from the anchor up to NU7, at 80 s each; the time left, at 30 s per block.
+    const preNu7Seconds = (NU7_ACTIVATION_HEIGHT - 3_533_575) * 80;
+    const expected = (days: number) => NU7_ACTIVATION_HEIGHT + Math.floor(((days - 2) * 86_400 - preNu7Seconds) / 30);
+    expect(chainFloor(new Date(ANCHOR + 30 * DAY))).toBeGreaterThanOrEqual(expected(30));
+    expect(chainFloor(new Date(ANCHOR + 365 * DAY))).toBeGreaterThanOrEqual(expected(365));
+    // Just under the activation height the pace is still 80 s; it never jumps.
+    const atNu7 = ANCHOR + 2 * DAY + preNu7Seconds * 1000;
+    expect(chainFloor(new Date(atNu7 - 1000))).toBe(NU7_ACTIVATION_HEIGHT - 1);
+    expect(chainFloor(new Date(atNu7))).toBe(NU7_ACTIVATION_HEIGHT);
+    expect(chainFloor(new Date(atNu7 + 30_000))).toBe(NU7_ACTIVATION_HEIGHT + 1);
+    // A month after the anchor, a server stuck a week in the past is under the floor (before:
+    // the floor was some 34,000 blocks, two weeks of them, under the chain, and it passed).
+    const live = decodeLightdInfo(grpcWebUnary(CAPTURED));
+    const nu7 = { ...live, consensusBranchId: '77190ad9', upgradeName: '', upgradeHeight: 0 };
+    const now = new Date(ANCHOR + 30 * DAY);
+    expect(webzjsNetworkStatus({ ...nu7, blockHeight: honestHeight(30 * DAY) }, now)).toMatchObject({ supported: true });
+    expect(webzjsNetworkStatus({ ...nu7, blockHeight: honestHeight(23 * DAY) }, now)).toMatchObject({
+      supported: false,
+      behind: 'server',
+      tipBelowClock: true,
+    });
   });
 
   it('supports the network now and through NU7, whatever the clock says', () => {

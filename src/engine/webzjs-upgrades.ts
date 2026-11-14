@@ -9,7 +9,7 @@
 // which implements NU6.2, NU6.3 (Ironwood) and NU7. Add an upgrade here only
 // once the vendored engine really implements it.
 
-import { CHAIN_ANCHOR } from '../lib/birthday';
+import { CHAIN_ANCHOR, NU7_ACTIVATION_HEIGHT } from '../lib/birthday';
 
 import { localStatus, networkStatusFor, type EngineRules, type KnownUpgrade, type LightdInfo } from './lightd';
 import type { NetworkStatus } from './types';
@@ -39,17 +39,33 @@ export const WEBZJS_MISSING_UPGRADES: readonly KnownUpgrade[] = [];
 export const WEBZJS_RULES: EngineRules = { known: WEBZJS_UPGRADES, missing: WEBZJS_MISSING_UPGRADES };
 
 /**
- * Slower than mainnet has ever averaged since Blossom (about 75.4 s), and
- * blind to NU7's 25 s blocks, so the floor stays under the real height.
+ * Seconds per block the floor counts below NU7's activation height: slower than mainnet has
+ * ever averaged since Blossom (about 75.4 s, target 75 s), so the floor stays under the real height.
  */
 const FLOOR_BLOCK_SECONDS = 80;
+/**
+ * And from NU7's activation height on, where the target is 25 s (ZIP 218): 20% slower, the
+ * margin 80 s has over 75.4 s and more (audit 2026-11-14, INFO-3). Counting 80 s there too left
+ * the floor about 2,400 blocks further behind the chain every day, so a server stuck days in
+ * the past was not told from a current one.
+ */
+const FLOOR_FAST_BLOCK_SECONDS = 30;
 /** A device clock this far ahead still does not raise the floor. */
 const CLOCK_SLACK_MS = 2 * 86_400_000;
 
-/** A mainnet height the chain has surely reached at `now`. */
+/**
+ * A mainnet height the chain has surely reached at `now`: the blocks since CHAIN_ANCHOR, each
+ * at the floor's pace for its height (80 s up to NU7's activation height, 30 s from it on), on
+ * a clock set back by the slack.
+ */
 export function chainFloor(now: Date): number {
-  const seconds = (now.getTime() - CLOCK_SLACK_MS - CHAIN_ANCHOR.time) / 1000;
-  return CHAIN_ANCHOR.height + Math.max(0, Math.floor(seconds / FLOOR_BLOCK_SECONDS));
+  const seconds = Math.max(0, (now.getTime() - CLOCK_SLACK_MS - CHAIN_ANCHOR.time) / 1000);
+  // The blocks from the anchor up to NU7's activation height, at the slow pace.
+  const slowBlocks = Math.max(0, NU7_ACTIVATION_HEIGHT - CHAIN_ANCHOR.height);
+  const slow = Math.min(slowBlocks, Math.floor(seconds / FLOOR_BLOCK_SECONDS));
+  const left = seconds - slow * FLOOR_BLOCK_SECONDS;
+  const fast = slow < slowBlocks ? 0 : Math.floor(left / FLOOR_FAST_BLOCK_SECONDS);
+  return CHAIN_ANCHOR.height + slow + fast;
 }
 
 /** WebzjsEngine.networkStatus(): a server's answer judged against this engine's rules. */
