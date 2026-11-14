@@ -25,13 +25,17 @@ to the wallet's keys).
   header shows how far down the page you are; elsewhere the page is simply
   still. `prefers-reduced-motion` stops all of it, and every element rests in
   a readable state.
-- `vercel.json` is the Vercel project's configuration (project root
-  `landing/`, no build, output `public/`): a CSP that allows no scripts, no
-  inline styles and nothing from another origin, HSTS, no framing, and a
-  permanent redirect from www.celariwallet.com to celariwallet.com.
-- Deploying: the Vercel project `celari-site` (root `landing/`, output
-  `public/`, not linked to Git) deploys a commit of `main` on request, like the
-  wallet's `celari-app` deploys `deploy/app` (deploy/README.md).
+- `public/_headers` holds the headers the site sends: a CSP that allows no scripts, no inline
+  styles and nothing from another origin, HSTS, no framing, and a year of caching for the fonts
+  (the same values as `vercel.json`, the earlier Vercel project's configuration, which is kept
+  until that project is removed; `tests/unit/vite-security.test.ts` keeps them equal).
+- Deploying: the Cloudflare Worker `celari-site` serves `public/` as static assets
+  (`wrangler.toml`; no script, no build, not connected to Git). It is deployed by hand from a
+  commit of `main`: in `landing/`, `npx wrangler@<the version pinned in
+  deploy/cloudflare/package.json> deploy`. `wrangler.toml` marks the settings not yet read from
+  the live Worker `# UNCONFIRMED`; compare them in the dashboard before the first deploy from it.
+  The permanent redirect from www.celariwallet.com is a separate Worker (`celari-www`) whose
+  configuration is not in the repository yet.
 
 The facts on the page come from the repository's README and
 docs/engine-port.md; when those change, change the page with them.

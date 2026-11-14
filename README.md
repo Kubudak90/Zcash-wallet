@@ -110,7 +110,7 @@ CI builds WebZjs from source and compares the SHA-256 of every file in `vendor/`
 
 ## Deployment
 
-The wallet runs at **https://app.celariwallet.com** and the website at **https://celariwallet.com**, on Vercel: two projects on two origins, so nothing of the website runs next to the wallet's keys. Vercel does not build the wallet. What it serves is the `celari-dist` artifact of CI's from-source build of `main`; `deploy/make-branch.sh` puts it on a temporary `deploy/app` branch only if its wasm files are in `scripts/webzjs-vendor.sha256`, and the branch is deleted after the release, so `main` is the repository's only branch. The steps are in [`deploy/README.md`](deploy/README.md); the website is in [`landing/`](landing/README.md).
+The wallet runs at **https://app.celariwallet.com** and the website at **https://celariwallet.com**, on Cloudflare Workers: two Workers on two origins, so nothing of the website runs next to the wallet's keys. Cloudflare does not build the wallet. `deploy/release.sh <commit>` deploys CI's build of a commit of `main` and nothing else: it requires the push run's build, smoke-test and attestation jobs to have passed, verifies the build provenance attestation CI signed for the build's hash list, checks every file against it, compares the live Worker's settings with `deploy/cloudflare/wrangler.toml`, uploads the engine wasm (over Cloudflare's 25 MiB static-asset limit) to R2 with its SHA-256 checksum and never overwrites one, deploys with a pinned wrangler and makes a signed release tag. A weekly CI workflow (`scripts/verify-live.sh`) checks that the live site still serves those exact bytes and headers. The Worker's code and configuration are in [`deploy/cloudflare/`](deploy/cloudflare/), the steps and the rollback in [`deploy/README.md`](deploy/README.md); the website is in [`landing/`](landing/README.md). `deploy/vercel.json` and `deploy/make-branch.sh` are left from the earlier Vercel hosting and are no longer used.
 
 To host it yourself: WebZjs uses `SharedArrayBuffer`, so the page must be **cross-origin isolated**. The server must send:
 
@@ -119,7 +119,7 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-`public/_headers` does this for Netlify and Cloudflare Pages, together with a strict Content-Security-Policy header (for Vercel, the same is in `deploy/vercel.json`). GitHub Pages cannot send custom headers, so it does not work. The production build also carries the policy as a `<meta>` tag, and the build fails if it cannot add it.
+`public/_headers` does this for Cloudflare Workers static assets (and Netlify), together with a strict Content-Security-Policy header and the other headers app.celariwallet.com sends. The engine wasm is about 60 MB, over the 25 MiB file limit of Cloudflare's static assets; `deploy/cloudflare/handler.js` shows one way to serve it from R2 with the same headers. GitHub Pages cannot send custom headers, so it does not work. The production build also carries the policy as a `<meta>` tag, and the build fails if it cannot add it.
 
 ## Roadmap
 
