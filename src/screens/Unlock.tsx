@@ -10,7 +10,7 @@ import { DEFAULT_SERVER } from '../lib/settings';
 import { UnsupportedVaultError, WrongPasswordError } from '../lib/vault';
 import { clearAutoLocked, useAutoLockReason } from '../state/autoLockNotice';
 import { useIdle } from '../state/useIdle';
-import { OtherTabError, RebuildConsentError, WalletDataError, WalletMismatchError } from '../state/controller';
+import { OtherTabError, RebuildConsentError, RepairConsentError, WalletDataError, WalletMismatchError } from '../state/controller';
 import { useController, useWallet } from '../state/wallet';
 import { EngravedC } from './AccountLayout';
 import { LanguageSwitch } from './LanguageSwitch';
@@ -35,10 +35,10 @@ export function Unlock() {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  // Unlocking asked before rebuilding the database (audit 2026-11-14, M1.3).
-  const [consent, setConsent] = useState<RebuildConsentError | null>(null);
+  // Unlocking asked before rebuilding the database (audit 2026-11-14, M1.3) or repairing it (REPAIR).
+  const [consent, setConsent] = useState<Consent | null>(null);
   const [forgot, setForgot] = useState(false);
-  const { meta, softLocked, upgradeRescan, settings, settingsInvalid } = useWallet();
+  const { meta, softLocked, upgradeRescan, repairRescan, settings, settingsInvalid } = useWallet();
   const autoLocked = useAutoLockReason();
   const field = useRef<HTMLInputElement>(null);
   const errorId = useId();
@@ -76,7 +76,7 @@ export function Unlock() {
       // rebuild or repair consent) take it in their own field, cleared when they close.
       setPassword('');
       setBusy(false);
-      if (err instanceof RebuildConsentError) {
+      if (err instanceof RebuildConsentError || err instanceof RepairConsentError) {
         setError(null);
         setConsent(err);
         return;
@@ -171,10 +171,16 @@ export function Unlock() {
               <p data-testid="upgrade-rescan-locked">{t('unlock.upgradeRescan')}</p>
             </Notice>
           )}
+          {/* A rescan after a repair that has not reached the tip (audit 2026-11-14, REPAIR). */}
+          {repairRescan && (
+            <Notice tone="info">
+              <p data-testid="repair-rescan-locked">{t('repair.rescanningLocked')}</p>
+            </Notice>
+          )}
           {/* One password field at a time: the consent takes the lock form's place (not `hidden`,
               which .stack's display would undo), and closing it mounts the form again, focused. */}
           {consent ? (
-            <RebuildConsent
+            <UnlockConsent
               consent={consent}
               view={meta?.kind === 'view'}
               autoLockMinutes={settings.autoLockMinutes}
@@ -247,19 +253,47 @@ export function Unlock() {
   );
 }
 
+/** What unlocking asks about before it goes on: a rebuild (audit 2026-11-14, M1.3) or a repair (REPAIR). */
+type Consent = RebuildConsentError | RepairConsentError;
+
+/** The words of each consent, and the option that tells unlock() it was given. */
+function consentOf(consent: Consent, view: boolean) {
+  if (consent instanceof RepairConsentError) {
+    return {
+      testId: 'repair-consent',
+      title: 'repair.confirmTitle',
+      why: consent.reason === 'conflict' ? 'repair.unlock.conflict' : 'repair.unlock.range',
+      what: view ? 'repair.unlockConsentView' : 'repair.unlockConsent',
+      button: 'repair.unlockButton',
+      field: 'repair-password',
+      options: { repair: true },
+    } as const;
+  }
+  return {
+    testId: 'rebuild-consent',
+    title: 'unlock.rebuildTitle',
+    why: consent.reason === 'missing' ? 'unlock.rebuildMissing' : 'unlock.rebuildOldFormat',
+    what: view ? 'unlock.rebuildConsentView' : 'unlock.rebuildConsent',
+    button: 'unlock.rebuildButton',
+    field: 'rebuild-password',
+    options: { rebuild: true },
+  } as const;
+}
+
 /**
- * Asks before unlocking rebuilds the database under a version 1 vault (audit 2026-11-14, M1.3):
- * says why, from which block it rescans, and that an unexpected rebuild can mean a replaced
- * wallet. The password is asked again here (the lock screen's field is cleared on every failure,
- * L10) and cleared on every failure, after the idle time, and when the panel closes.
+ * Asks before unlocking rebuilds the database under a version 1 vault (audit 2026-11-14, M1.3),
+ * or repairs one the engine refuses to open (REPAIR): says why, from which block it rescans, and
+ * that an unexpected one can mean a replaced wallet. The password is asked again here (the lock
+ * screen's field is cleared on every failure, L10; reviewer D4-R4) and cleared on every failure,
+ * after the idle time, and when the panel closes.
  */
-function RebuildConsent({
+function UnlockConsent({
   consent,
   view,
   autoLockMinutes,
   onClose,
 }: {
-  consent: RebuildConsentError;
+  consent: Consent;
   view: boolean;
   autoLockMinutes: number;
   onClose: () => void;
@@ -272,6 +306,7 @@ function RebuildConsent({
   const titleId = useId();
   const errorId = useId();
   useIdle(true, autoLockMinutes, () => setPassword(''), { hidden: true });
+  const words = consentOf(consent, view);
 
   async function confirm(e: FormEvent) {
     e.preventDefault();
@@ -279,7 +314,7 @@ function RebuildConsent({
     setBusy(true);
     setError(null);
     try {
-      await controller.unlock(password, { rebuild: true });
+      await controller.unlock(password, words.options);
       clearAutoLocked();
     } catch (err) {
       setPassword('');
@@ -292,13 +327,13 @@ function RebuildConsent({
   const wrongPassword = error instanceof WrongPasswordError;
   const openFailure = openFailureKey(error, view);
   return (
-    <form className="stack danger-panel" data-testid="rebuild-consent" aria-labelledby={titleId} onSubmit={confirm}>
-      <h2 id={titleId}>{t('unlock.rebuildTitle')}</h2>
-      <p>{t(consent.reason === 'missing' ? 'unlock.rebuildMissing' : 'unlock.rebuildOldFormat')}</p>
-      <p>{t(view ? 'unlock.rebuildConsentView' : 'unlock.rebuildConsent', { height })}</p>
+    <form className="stack danger-panel" data-testid={words.testId} aria-labelledby={titleId} onSubmit={confirm}>
+      <h2 id={titleId}>{t(words.title)}</h2>
+      <p>{t(words.why)}</p>
+      <p>{t(words.what, { height })}</p>
       <PasswordField
         label={t('common.password')}
-        name="rebuild-password"
+        name={words.field}
         value={password}
         onChange={setPassword}
         autoFocus
@@ -322,7 +357,7 @@ function RebuildConsent({
             <Spinner /> {t('unlock.unlocking')}
           </>
         ) : (
-          t('unlock.rebuildButton')
+          t(words.button)
         )}
       </button>
       <button

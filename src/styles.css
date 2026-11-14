@@ -669,6 +669,29 @@ input[type='checkbox'] {
   font-weight: 600;
 }
 
+/* The repair offer's buttons, and those of its confirmation: side by side, wrapping on a phone. */
+.repair-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* The confirmation follows its notice in the page's own rhythm (.content's gap). */
+.content > .repair-confirm {
+  margin-top: 0;
+}
+
+.repair-confirm h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.repair-confirm p {
+  margin: 0;
+}
+
 .notice-info {
   --tone: var(--info);
 }

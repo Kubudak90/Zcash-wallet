@@ -11,6 +11,7 @@ import { History } from './History';
 import { Home } from './Home';
 import { NetworkBanner, useNetworkView } from './NetworkBanner';
 import { Receive } from './Receive';
+import { RepairNotice } from './Repair';
 import { Send } from './Send';
 import { Settings } from './Settings';
 import { Shield } from './Shield';
@@ -84,7 +85,8 @@ export function Main() {
   const { t, lang } = useI18n();
   const controller = useController();
   // Leaving the screen mid-spend would hide its outcome, so navigation waits for it.
-  const { spending, upgradeRescan, sync, settings, reloadPending, dataProblem, vaultUpgradedFromV1, meta } = useWallet();
+  const { spending, upgradeRescan, sync, settings, reloadPending, dataProblem, repairOffer, vaultUpgradedFromV1, meta } =
+    useWallet();
   const network = useNetworkView();
   const [tab, setTab] = useState<Tab>('home');
   // Shield opens from Balance or from Send: that tab stays marked, and Back and Close return to it.
@@ -193,12 +195,15 @@ export function Main() {
             </p>
           </Notice>
         )}
-        {/* Balances unavailable; nothing is saved meanwhile (audit 2026-11-14, M3). */}
-        {dataProblem?.reason === 'summary' && (
+        {/* Balances unavailable; nothing is saved meanwhile (audit 2026-11-14, M3). With an engine
+            that can repair, the repair offer below says it, and what can be done about it. */}
+        {dataProblem?.reason === 'summary' && !repairOffer && (
           <Notice tone="warn">
             <p data-testid="data-problem">{t('data.summaryProblem')}</p>
           </Notice>
         )}
+        {/* Only for a wallet whose data needs it, and only an offer (audit 2026-11-14, REPAIR). */}
+        <RepairNotice onOpenSettings={() => setTab('settings')} />
         {/* Once, on the unlock that upgraded a version 1 vault (audit 2026-11-14, M1.3). */}
         {vaultUpgradedFromV1 && (
           <Notice tone="warn">

@@ -57,7 +57,7 @@ export function SpendConfirm({
   const { t, lang } = useI18n();
   const view = useSyncView();
   const network = useNetworkView();
-  const { sync, summary } = useWallet();
+  const { sync, summary, repairRescan, repairing } = useWallet();
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState<SendStage | null>(null);
@@ -85,6 +85,9 @@ export function SpendConfirm({
   let waitFor = spendWaitText(wait, t, lang);
   // The first network check has not answered yet; the controller would wait for it too.
   if (waitFor === null && network.kind === 'checking') waitFor = t('send.waitForConnect');
+  // Rescanning after a repair: the balance is not complete until it reaches the tip, and the
+  // controller refuses meanwhile (RepairRescanError; audit 2026-11-14, REPAIR).
+  if (repairRescan || repairing) waitFor = t('repair.spendWait');
 
   async function submit(e: FormEvent) {
     e.preventDefault();
