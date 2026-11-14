@@ -1,0 +1,43 @@
+name: Verify live
+
+# Checks that https://app.celariwallet.com serves exactly CI's signed build of the last release
+# (audit 2026-11-14, H1.5): scripts/verify-live.sh fetches every file of the attested hash list
+# and compares the bytes and the headers. Weekly, and by hand after a release (Run workflow;
+# give the commit after a rollback, when the live build is not the newest app-* tag).
+on:
+  schedule:
+    - cron: '41 5 * * 2'
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Check this commit of main instead of the newest signed app-* tag
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+
+jobs:
+  verify:
+    name: The live site serves the signed release
+    runs-on: ubuntu-24.04
+    steps:
+      # Pinned as in ci.yml. Tags and history: the newest app-* tag reachable from main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Compare the live site with the signed hash list
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          args=()
+          if [ -n "${COMMIT:-}" ]; then args=(--commit "$COMMIT"); fi
+          bash scripts/verify-live.sh "${args[@]}"

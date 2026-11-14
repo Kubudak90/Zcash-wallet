@@ -55,6 +55,14 @@ jobs:
         run: npm audit --audit-level=low || echo "::warning title=npm audit::a dev dependency has an advisory; see the log"
       - run: npm run typecheck
       - run: npm test
+      # deploy/release.sh and scripts/verify-live.sh against stand-ins for gh, wrangler, the
+      # Cloudflare API, R2 and the live site: every refusal path, no network (audit 2026-11-14,
+      # H1.3, H1.5, H1.6).
+      - name: Release and live-check scripts (stand-ins, no network)
+        shell: bash
+        run: |
+          bash tests/scripts/test-release.sh
+          bash tests/scripts/test-verify-live.sh
       - run: npx playwright install --with-deps chromium
       - name: UI tests (fake engine)
         run: npm run test:e2e
@@ -372,6 +380,22 @@ jobs:
             exit 1
           }
           echo "dist/$entry carries https://zcash-mainnet.chainsafe.dev"
+      # What the celari-app Worker needs from the build (audit 2026-11-14, H1.4): the headers
+      # file and the 404 page, and every file over Cloudflare's 25 MiB static asset limit listed
+      # in deploy/cloudflare/engines.json (served from R2). deploy/release.sh refuses a build
+      # whose engine is not listed; this says so on the pull request that changes the engine.
+      - name: The build has what the Worker deploys
+        run: |
+          [ -f dist/404.html ] || { echo "::error::dist/404.html is missing"; exit 1; }
+          cmp -s public/_headers dist/_headers || { echo "::error::dist/_headers is not public/_headers"; exit 1; }
+          while IFS= read -r -d '' f; do
+            path="/${f#dist/}" size="$(wc -c < "$f")" sum="$(sha256sum "$f" | cut -c 1-64)"
+            if ! jq -e --arg p "$path" --argjson s "$size" --arg h "$sum" 'any(.[]; .path == $p and .size == $s and .sha256 == $h)' deploy/cloudflare/engines.json > /dev/null; then
+              echo "::warning title=Engine not in deploy/cloudflare/engines.json::$path ($size bytes) is over 25 MiB; deploy/release.sh will refuse this build until deploy/cloudflare/engines.json lists {\"path\": \"$path\", \"size\": $size, \"sha256\": \"$sum\"} and wrangler.toml routes it (run_worker_first)."
+            else
+              echo "$path is a listed engine ($size bytes)"
+            fi
+          done < <(find dist -type f -size +26214400c -print0)
 
       # The release artifact (audit 2026-11-14, H1.1). Right after the build, before any test
       # tooling runs, dist/ is copied out of the workspace and its hash list is written next
