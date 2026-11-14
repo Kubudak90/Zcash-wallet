@@ -2,7 +2,6 @@
 
 interface ImportMetaEnv {
   readonly VITE_FAKE_ENGINE?: string;
-  readonly VITE_DEFAULT_LIGHTWALLETD?: string;
 }
 
 interface ImportMeta {
