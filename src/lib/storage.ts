@@ -3,6 +3,7 @@
 
 import { createStore, del, get, set } from 'idb-keyval';
 
+import { defaultSettings, type Settings } from './settings';
 import type { EncryptedBlob, VaultRecord } from './vault';
 
 const store = createStore('celari', 'kv');
@@ -29,30 +30,9 @@ export interface WalletMeta {
   accountId?: number;
 }
 
-export interface Settings {
-  lang: 'tr' | 'en';
-  serverUrl: string;
-  autoLockMinutes: number;
-  /** Amounts show as a placeholder (useHideBalances); kept across locks. */
-  hideBalances: boolean;
-  /**
-   * Sync passes fetch the wallet's own transactions in full (ZcashEngine.setHistoryEnhancement):
-   * memos, and after a restore the recipients and fees of past sends; the server then learns
-   * which transactions are the wallet's. On by default.
-   */
-  historyEnhancement: boolean;
-}
-
-export const DEFAULT_SERVER = import.meta.env.VITE_DEFAULT_LIGHTWALLETD || 'https://zcash-mainnet.chainsafe.dev';
-
-/**
- * English is the primary language, whatever the browser's: Turkish is one tap
- * away on Welcome, Unlock and Settings. A language chosen earlier is stored
- * with the settings and still wins (getSettings spreads it over these).
- */
-export function defaultSettings(): Settings {
-  return { lang: 'en', serverUrl: DEFAULT_SERVER, autoLockMinutes: 15, hideBalances: false, historyEnhancement: true };
-}
+// The settings and their defaults live in settings.ts, which opens no storage; re-exported for
+// the modules that import them from here.
+export { DEFAULT_SERVER, defaultSettings, type Settings } from './settings';
 
 /**
  * A wallet is stored already: another Celari tab added one after this page looked

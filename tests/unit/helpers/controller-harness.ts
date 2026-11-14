@@ -14,7 +14,8 @@
 import { vi, type Mock } from 'vitest';
 
 import type { Addresses, NetworkStatus, Summary, ZcashEngine } from '../../../src/engine/types';
-import type { Settings, WalletMeta, storage as realStorage } from '../../../src/lib/storage';
+import { defaultSettings, type Settings } from '../../../src/lib/settings';
+import type { WalletMeta, storage as realStorage } from '../../../src/lib/storage';
 import { createVault, encryptDb, type EncryptedBlob, type Secret, type VaultRecord, type VaultVersion } from '../../../src/lib/vault';
 
 /** A low PBKDF2 iteration count keeps unlocking fast; production uses KDF_ITERATIONS. */
@@ -103,15 +104,9 @@ export function storageModule() {
   return { storage: memoryStorage };
 }
 
-/** Settings as the controller is constructed with them (the real defaults, without importing storage). */
+/** Settings as the controller is constructed with them: the real defaults (settings.ts opens no storage). */
 export function testSettings(): Settings {
-  return {
-    lang: 'en',
-    serverUrl: 'https://zcash-mainnet.chainsafe.dev',
-    autoLockMinutes: 15,
-    hideBalances: false,
-    historyEnhancement: true,
-  };
+  return defaultSettings();
 }
 
 // --- engine -----------------------------------------------------------------------------
