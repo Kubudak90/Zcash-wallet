@@ -169,7 +169,16 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             fallback_start_height
         };
         let range_min = range_min.map(|h| birthday_height.map_or(h, |b| std::cmp::max(b, h)));
-        let range_max = shard_end(*max_idx).map(|end| end + 1);
+        // The completing height is what the server reported for the subtree root. An honest
+        // root cannot complete above the server's chain tip, so the range ends at the wallet's
+        // tip + 1 at most: an inflated height would otherwise become a FoundNote range above
+        // the tip, which chain_tip_height() then reports as the tip (audit 2026-11-14, L19).
+        // Blocks the server mined since the last tip update are queued by the next one.
+        let chain_tip = self.chain_tip_height();
+        let range_max = shard_end(*max_idx).map(|end| match chain_tip {
+            Some(tip) => (end + 1).min(tip + 1),
+            None => end + 1,
+        });
         Some(Range {
             start: range.start.min(range_min.unwrap_or(range.start)),
             end: range.end.max(range_max.unwrap_or(range.end)),
@@ -1185,5 +1194,71 @@ impl<P: consensus::Parameters> AddressStore for MemoryWalletDb<P> {
         self.require_account(account_id)?;
         self.addresses
             .store_range(account_id, KeyScope::from_transparent(key_scope)?, list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use incrementalmerkletree::Hashable;
+    use secrecy::SecretVec;
+    use zcash_client_backend::data_api::{AccountBirthday, WalletWrite, chain::ChainState};
+    use zcash_protocol::consensus::Network;
+
+    use super::*;
+    use crate::{PRUNING_DEPTH, types::memory_wallet::SubtreeInfo};
+
+    const BIRTHDAY: u32 = 3_000_000;
+    const TIP: u32 = 3_000_100;
+    const SCANNED: u32 = 3_000_050;
+
+    /// A wallet whose chain tip is TIP, and whose Sapling subtree 0 a server reported as
+    /// completed far above it.
+    fn wallet_with_inflated_subtree_end() -> MemoryWalletDb<Network> {
+        let mut db = MemoryWalletDb::new(Network::MainNetwork, PRUNING_DEPTH as usize);
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from_u32(BIRTHDAY - 1), BlockHash([0; 32])),
+            None,
+        );
+        db.create_account("test", &SecretVec::new(vec![7u8; 32]), &birthday, None)
+            .unwrap();
+        db.update_chain_tip(BlockHeight::from_u32(TIP)).unwrap();
+        db.sapling.subtrees.insert(
+            0,
+            SubtreeInfo {
+                root: sapling::Node::empty_leaf(),
+                end_height: BlockHeight::from_u32(499_000_000),
+            },
+        );
+        db
+    }
+
+    /// Audit 2026-11-14, L19: a subtree's completing height comes from the server; the range
+    /// to scan for a note in it ends at the wallet's chain tip at most.
+    #[test]
+    fn extend_range_clips_to_chain_tip() {
+        let db = wallet_with_inflated_subtree_end();
+        let h = BlockHeight::from_u32(SCANNED);
+        let extended = db
+            .extend_range(
+                ShieldedPool::Sapling,
+                &(h..h + 1),
+                &BTreeSet::from([0]),
+                None,
+                db.wallet_birthday(),
+            )
+            .expect("an extended range");
+        assert!(extended.end <= BlockHeight::from_u32(TIP + 1), "{extended:?}");
+        assert!(extended.start <= h && extended.end >= h + 1, "the scanned range is never cut");
+    }
+
+    /// Audit 2026-11-14, L19: scanning a note in that subtree leaves the wallet's chain tip
+    /// where the last chain tip update put it.
+    #[test]
+    fn scan_complete_keeps_chain_tip() {
+        let mut db = wallet_with_inflated_subtree_end();
+        let h = BlockHeight::from_u32(SCANNED);
+        db.scan_complete(h..h + 1, &[(ShieldedPool::Sapling, Position::from(5))])
+            .unwrap();
+        assert_eq!(db.chain_tip_height(), Some(BlockHeight::from_u32(TIP)));
     }
 }
