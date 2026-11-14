@@ -56,6 +56,15 @@ describe('controller harness', () => {
     expect(memory.get('vault')).toMatchObject({ v: 2 });
   });
 
+  it('opens a version 1 vault an older Celari stored, with its database, and stores it as version 2', async () => {
+    await storeWallet({ version: 1 });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(h.engine.open).toHaveBeenCalledWith(expect.any(Uint8Array));
+    expect(memory.get('vault')).toMatchObject({ v: 2 });
+  });
+
   it('refuses a wrong password before taking the tab lock', async () => {
     await storeWallet();
     await controller.boot();
