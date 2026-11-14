@@ -5,6 +5,7 @@ import { Icon, type IconName } from '../components/icons';
 import { Notice } from '../components/ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { syncLabel, syncView, type SyncView } from '../lib/syncView';
+import { vaultV2Since } from '../lib/vaultNotice';
 import { useController, useWallet } from '../state/wallet';
 import { History } from './History';
 import { Home } from './Home';
@@ -80,10 +81,10 @@ function SyncPill() {
 }
 
 export function Main() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const controller = useController();
   // Leaving the screen mid-spend would hide its outcome, so navigation waits for it.
-  const { spending, upgradeRescan, sync, settings, reloadPending, dataProblem } = useWallet();
+  const { spending, upgradeRescan, sync, settings, reloadPending, dataProblem, vaultUpgradedFromV1, meta } = useWallet();
   const network = useNetworkView();
   const [tab, setTab] = useState<Tab>('home');
   // Shield opens from Balance or from Send: that tab stays marked, and Back and Close return to it.
@@ -196,6 +197,17 @@ export function Main() {
         {dataProblem?.reason === 'summary' && (
           <Notice tone="warn">
             <p data-testid="data-problem">{t('data.summaryProblem')}</p>
+          </Notice>
+        )}
+        {/* Once, on the unlock that upgraded a version 1 vault (audit 2026-11-14, M1.3). */}
+        {vaultUpgradedFromV1 && (
+          <Notice tone="warn">
+            <p data-testid="vault-v1-notice">
+              {t(meta?.kind === 'view' ? 'upgrade.vaultV1View' : 'upgrade.vaultV1', { date: vaultV2Since(lang) })}
+            </p>
+            <button type="button" className="secondary" onClick={() => controller.dismissVaultNotice()}>
+              {t('upgrade.vaultV1Dismiss')}
+            </button>
           </Notice>
         )}
         {upgradeRescan && (

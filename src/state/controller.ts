@@ -6,10 +6,13 @@
 // state. While unlocked, only the database key stays in memory so the
 // wallet database can be re-encrypted after each sync. A vault of version 2
 // seals the secret under a different key, so that one cannot open it; a
-// version 1 vault, which this release still writes, can (lib/vault.ts, review
-// round 7, VAULT-1). Locking reloads the page, which drops the key and the wasm
-// memory together; during a catch-up pass the lock screen shows first and the
-// reload waits until the pass is saved (see lock()).
+// version 1 vault can (lib/vault.ts, review round 7, VAULT-1), and so can be
+// forged with it. Unlock therefore checks the database against the secret and
+// stores a vault upgrade only after that, and later password checks must open
+// the secret unlock opened (audit 2026-11-14, M1). Locking reloads the page,
+// which drops the key and the wasm memory together; during a catch-up pass
+// the lock screen shows first and the reload waits until the pass is saved
+// (see lock()).
 //
 // One page at a time opens the wallet (lib/tabLock.ts): every page saves its own
 // copy of the database over the stored one.

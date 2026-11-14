@@ -235,3 +235,82 @@ test('a wallet saved before its first pass ended unlocks without a rebuild', asy
   expect(await idb(page, 'db')).not.toEqual(db); // saved after the pass, not replaced before it
   expect(await idb(page, 'db-legacy')).toBeUndefined();
 });
+
+// Audit 2026-11-14, M1: the vault and the database are checked against each other on unlock, and
+// a version 1 vault (the format a session's database key can forge) is upgraded only after that.
+
+/**
+ * Puts a version 1 vault in place of the stored one: `secret` sealed with the stored vault's salt
+ * and the password's raw PBKDF2 key, as Celari before round 7 wrote it (and as code holding an
+ * unlocked session's database key can).
+ */
+function putV1Vault(page: Page, secret: object): Promise<void> {
+  return page.evaluate(
+    async ([password, plaintext]) => {
+      const get = (key: string) =>
+        new Promise<unknown>((resolve, reject) => {
+          const open = indexedDB.open('celari');
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const req = open.result.transaction('kv', 'readonly').objectStore('kv').get(key);
+            req.onsuccess = () => {
+              open.result.close();
+              resolve(req.result);
+            };
+          };
+        });
+      const vault = (await get('vault')) as { kdf: { salt: string; iterations: number } };
+      const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+      const salt = Uint8Array.from(atob(vault.kdf.salt), (c) => c.charCodeAt(0));
+      const enc = new TextEncoder();
+      const material = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey(
+        { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: vault.kdf.iterations },
+        material,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt'],
+      );
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = new Uint8Array(
+        await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode('celari/secret/v1') }, key, enc.encode(plaintext)),
+      );
+      const record = { v: 1, kdf: vault.kdf, secret: { iv: b64(iv), ct: b64(ct) } };
+      await new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open('celari');
+        open.onsuccess = () => {
+          const tx = open.result.transaction('kv', 'readwrite');
+          tx.objectStore('kv').put(record, 'vault');
+          tx.oncomplete = () => {
+            open.result.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+      });
+    },
+    [PASSWORD, JSON.stringify(secret)] as const,
+  );
+}
+
+const V1_NOTICE =
+  'Celari updated how this wallet’s recovery phrase is stored. You see this once, only if the wallet was created with Celari before 31 October 2026 and has not been opened since. If you have opened this wallet in this browser after 31 October 2026, someone may have replaced it: compare the Receive address with one you used before, or remove the wallet and restore it from your own recovery phrase.';
+
+test('a version 1 vault an older Celari stored opens with a one-time notice, then as version 2', async ({ page }) => {
+  const words = await createWallet(page);
+  // Before round 8: the same wallet, its secret in a version 1 vault (no sealed birthday then).
+  await putV1Vault(page, { kind: 'seed', phrase: words.join(' ') });
+  await lock(page);
+  await unlock(page);
+  await expect(page.getByTestId('vault-v1-notice')).toHaveText(V1_NOTICE);
+  await expect(page.getByTestId('balance-total')).toContainText('1.75');
+  expect(await idb(page, 'vault')).toMatchObject({ v: 2 });
+  await page.getByRole('button', { name: 'Understood' }).click();
+  await expect(page.getByTestId('vault-v1-notice')).toHaveCount(0);
+
+  // The reload and the next unlock find version 2: no notice.
+  await lock(page);
+  await unlock(page);
+  await expect(page.getByTestId('balance-total')).toContainText('1.75');
+  await expect(page.getByTestId('vault-v1-notice')).toHaveCount(0);
+});

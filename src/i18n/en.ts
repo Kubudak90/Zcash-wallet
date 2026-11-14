@@ -125,6 +125,11 @@ export const en = {
 
   'upgrade.rescanning':
     'Celari was updated for the new Zcash network rules and is rescanning this wallet from its starting block. This can take a while, an hour or more for an older wallet, and it runs only while Celari is unlocked: it pauses whenever the wallet locks (after {minutes} minutes without activity, or 1 minute in a background tab) and goes on when you unlock. Keep this tab open and in front, or raise the auto-lock time in Settings until it is done. Your funds are safe; the balance and history fill in as the scan goes on.',
+  'upgrade.vaultV1':
+    'Celari updated how this wallet’s recovery phrase is stored. You see this once, only if the wallet was created with Celari before {date} and has not been opened since. If you have opened this wallet in this browser after {date}, someone may have replaced it: compare the Receive address with one you used before, or remove the wallet and restore it from your own recovery phrase.',
+  'upgrade.vaultV1View':
+    'Celari updated how this wallet’s viewing key is stored. You see this once, only if the wallet was added to Celari before {date} and has not been opened since. If you have opened this wallet in this browser after {date}, someone may have replaced it: compare the Receive address with one you used before, or remove the wallet and add it again with your own viewing key.',
+  'upgrade.vaultV1Dismiss': 'Understood',
 
   'nav.home': 'Balance',
   'nav.receive': 'Receive',

@@ -127,6 +127,11 @@ export const tr: Record<MessageKey, string> = {
 
   'upgrade.rescanning':
     'Celari yeni Zcash ağ kuralları için güncellendi ve bu cüzdanı başlangıç bloğundan itibaren yeniden tarıyor. Bu biraz sürebilir, eski bir cüzdanda bir saati aşabilir; tarama yalnızca Celari’nin kilidi açıkken ilerler: cüzdan kilitlendiğinde ({minutes} dakika işlem yapılmayınca ya da sekme 1 dakika arka planda kalınca) durur, kilidi açınca devam eder. Bitene kadar bu sekmeyi açık ve önde tut ya da Ayarlar’dan otomatik kilit süresini uzat. Paran güvende; bakiye ve geçmiş tarama ilerledikçe tamamlanır.',
+  'upgrade.vaultV1':
+    'Celari bu cüzdanın kurtarma kelimelerinin saklanma biçimini güncelledi. Bunu yalnızca bir kez görürsün, o da cüzdan {date} öncesinde Celari ile oluşturulduysa ve o günden beri açılmadıysa. Bu cüzdanı bu tarayıcıda {date} sonrasında açtıysan biri onu değiştirmiş olabilir: Al ekranındaki adresi daha önce kullandığın bir adresle karşılaştır ya da cüzdanı silip kendi kurtarma kelimelerinle yeniden yükle.',
+  'upgrade.vaultV1View':
+    'Celari bu cüzdanın görüntüleme anahtarının saklanma biçimini güncelledi. Bunu yalnızca bir kez görürsün, o da cüzdan {date} öncesinde Celari’ye eklendiyse ve o günden beri açılmadıysa. Bu cüzdanı bu tarayıcıda {date} sonrasında açtıysan biri onu değiştirmiş olabilir: Al ekranındaki adresi daha önce kullandığın bir adresle karşılaştır ya da cüzdanı silip kendi görüntüleme anahtarınla yeniden ekle.',
+  'upgrade.vaultV1Dismiss': 'Anladım',
 
   'nav.home': 'Bakiye',
   'nav.receive': 'Al',
