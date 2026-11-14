@@ -288,6 +288,11 @@ retag -s "$(release_message "$(list_sha)"; printf 'release/celari-dist.sha256: %
 expect 1 "(5) a signed release tag whose message records two list hashes" "does not record the SHA-256 of release/celari-dist.sha256" verify
 
 fresh
+retag -a "$(release_message "$(printf '%064d' 0)")"
+expect 0 "(5) --commit of a commit whose only app-* tag is unsigned: the tag, and the hash it names, count for nothing" "^commit $C \(--commit; it has no signed release tag" verify --commit "$C"
+check "(5) ... the GitHub Release was not asked for" bash -c '! grep -q "^gh release" "$1"' _ "$FAKE/calls"
+
+fresh
 git -C "$R" tag -d "$T" >/dev/null
 git -C "$R" push -q origin ":refs/tags/$T"
 expect 0 "(5) --commit of a commit that has no release tag: CI's artifact and attestation only, and it says so" "^commit $C \(--commit; it has no signed release tag" verify --commit "$C"
