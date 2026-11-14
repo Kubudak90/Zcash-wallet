@@ -40,6 +40,19 @@ function varint(bytes: Uint8Array, at: number): [number, number] {
   throw new Error('protobuf varint too long');
 }
 
+/** The largest block height there can be: Zcash heights are u32, though the protocol sends uint64. */
+const MAX_HEIGHT = 0xffff_ffff;
+
+/**
+ * A height field's value, refused when no block can have it (audit 2026-11-14, INFO-LIGHTD).
+ * Past 2^53 a double would not even hold it exactly; the caller records the error, and spending
+ * stays off as for any server that does not answer (fail closed).
+ */
+function height(value: number): number {
+  if (!Number.isInteger(value) || value > MAX_HEIGHT) throw new Error(`height out of range: ${value}`);
+  return value;
+}
+
 /** Decodes one LightdInfo message. Unknown fields are skipped, as protobuf requires. */
 export function decodeLightdInfo(message: Uint8Array): LightdInfo {
   const text = new TextDecoder('utf-8', { fatal: true });
@@ -61,8 +74,8 @@ export function decodeLightdInfo(message: Uint8Array): LightdInfo {
     if (wire === 0) {
       let value: number;
       [value, at] = varint(message, at);
-      if (field === 7) info.blockHeight = value;
-      else if (field === 17) info.upgradeHeight = value;
+      if (field === 7) info.blockHeight = height(value);
+      else if (field === 17) info.upgradeHeight = height(value);
     } else if (wire === 2) {
       let length: number;
       [length, at] = varint(message, at);
@@ -123,7 +136,15 @@ export function grpcWebUnary(body: Uint8Array): Uint8Array {
 
 /** Reads a response body, refusing one larger than `max` bytes. */
 async function readCapped(res: Response, max: number): Promise<Uint8Array> {
-  if (!res.body) return new Uint8Array(await res.arrayBuffer());
+  if (!res.body) {
+    // No stream to read in parts (some fetch implementations): the cap holds all the same,
+    // before reading where the length is announced, and after (audit 2026-11-14, INFO-LIGHTD).
+    const announced = Number(res.headers.get('content-length') ?? NaN);
+    if (announced > max) throw new Error(`gRPC-web response larger than ${max} bytes`);
+    const body = new Uint8Array(await res.arrayBuffer());
+    if (body.byteLength > max) throw new Error(`gRPC-web response larger than ${max} bytes`);
+    return body;
+  }
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
