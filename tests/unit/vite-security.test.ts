@@ -8,11 +8,28 @@ import { resolveConfig, type Plugin } from 'vite';
 import { FAKE_ENGINE_MARKER } from '../../src/engine/fake-marker';
 import { CSP, HEADER_CSP, PERMISSIONS_POLICY, buildEnvGuard, cspPlugin, pinnedEngine, vendorList } from '../../vite.security';
 import viteConfig from '../../vite.config';
+import { CSP as WORKER_CSP, SECURITY_HEADERS } from '../../deploy/cloudflare/handler.js';
 
 // Review round 7, PLAT-2, PLAT-3 and DRIFT-1.
 
 const ROOT = new URL('../../', import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, ROOT), 'utf8');
+
+/** A _headers file as { path pattern: { header: value } }, in file order. */
+function headerBlocks(text: string): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {};
+  let current: Record<string, string> | undefined;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('#') || line.trim() === '') continue;
+    if (!/^\s/.test(line)) {
+      current = out[line.trim()] = {};
+      continue;
+    }
+    const i = line.indexOf(':');
+    current![line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  return out;
+}
 
 /** Calls a plugin hook the way Vite does, with a context that records warn and error. */
 function run(plugin: Plugin, hook: 'buildStart' | 'transformIndexHtml' | 'generateBundle', ...args: unknown[]) {
@@ -60,7 +77,42 @@ describe('the CSP', () => {
     expect(preview?.['Content-Security-Policy']).toBe(HEADER_CSP);
   });
 
-  it('is the same in deploy/vercel.json, which also makes the wallet cross-origin isolated', () => {
+  it('is the same in the Worker that serves the engine wasm (audit 2026-11-14, H1.4)', () => {
+    expect(WORKER_CSP).toBe(HEADER_CSP);
+    expect(SECURITY_HEADERS['Content-Security-Policy']).toBe(HEADER_CSP);
+    expect(SECURITY_HEADERS).toEqual(headerBlocks(read('public/_headers'))['/*']);
+  });
+
+  it('public/_headers sends what the live site sends, and caches the hashed assets for a year (H1.4)', () => {
+    const blocks = headerBlocks(read('public/_headers'));
+    expect(Object.keys(blocks)).toEqual(['/*', '/assets/*']);
+    expect(blocks['/*']).toMatchObject({
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Strict-Transport-Security': 'max-age=63072000',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+    });
+    expect(blocks['/assets/*']).toEqual({ 'Cache-Control': 'public, max-age=31536000, immutable' });
+  });
+
+  it('public/404.html carries no script and no inline style, which the CSP would refuse (H1.4)', () => {
+    const html = read('public/404.html');
+    expect(html).not.toMatch(/<script|<style|\sstyle=|\son[a-z]+=/i);
+    expect(html).toMatch(/<html lang="en">/);
+    expect(html).toMatch(/<p lang="tr">/);
+  });
+
+  it('landing/public/_headers sends what landing/vercel.json sent (H1.4)', () => {
+    const cfg = JSON.parse(read('landing/vercel.json')) as { headers: { source: string; headers: { key: string; value: string }[] }[] };
+    const vercel = Object.fromEntries(cfg.headers.map((h) => [h.source, Object.fromEntries(h.headers.map((x) => [x.key, x.value]))]));
+    const blocks = headerBlocks(read('landing/public/_headers'));
+    expect(blocks).toEqual({ '/*': vercel['/(.*)'], '/fonts/*': vercel['/fonts/(.*)'] });
+  });
+
+  it('is the same in deploy/vercel.json (legacy), which also makes the wallet cross-origin isolated', () => {
     const cfg = JSON.parse(read('deploy/vercel.json')) as { headers: { source: string; headers: { key: string; value: string }[] }[] };
     const all = Object.fromEntries(cfg.headers.find((h) => h.source === '/(.*)')!.headers.map((h) => [h.key, h.value]));
     expect(all['Content-Security-Policy']).toBe(HEADER_CSP);

@@ -1,0 +1,24 @@
+# The celari-site Worker that serves https://celariwallet.com (audit 2026-11-14, H1.4): static
+# assets only, no script. The headers are in public/_headers (the same as landing/vercel.json,
+# which the earlier Vercel project used; tests/unit/vite-security.test.ts keeps them equal).
+#
+# Deployed by hand from a commit of main: `npx wrangler@<the version in
+# deploy/cloudflare/package.json> deploy` in landing/ (see landing/README.md). The redirect from
+# www.celariwallet.com is a separate Worker (celari-www) whose configuration is not in the
+# repository yet. Lines marked UNCONFIRMED hold values not yet read from the live Worker:
+# compare them in the dashboard before the first deploy from this file.
+
+name = "celari-site"
+compatibility_date = "2026-11-09" # UNCONFIRMED
+workers_dev = true # UNCONFIRMED
+preview_urls = true # UNCONFIRMED
+
+[assets]
+directory = "./public"
+# Vercel's cleanUrls: /tr answers with tr/index.html, and /tr/index.html redirects to /tr.
+html_handling = "auto-trailing-slash" # UNCONFIRMED: the default
+not_found_handling = "none" # UNCONFIRMED: the default
+
+[[routes]]
+pattern = "celariwallet.com" # UNCONFIRMED: a custom domain, not a zone route
+custom_domain = true
