@@ -1,6 +1,6 @@
 use std::{array::TryFromSliceError, convert::Infallible};
 
-use shardtree::error::ShardTreeError;
+use shardtree::error::{InsertionError, ShardTreeError};
 use transparent::address::TransparentAddress;
 use zcash_address::ConversionError;
 use zcash_keys::{
@@ -8,7 +8,7 @@ use zcash_keys::{
     keys::{AddressGenerationError, DerivationError},
 };
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::{consensus::BlockHeight, memo};
+use zcash_protocol::{ShieldedPool, consensus::BlockHeight, memo};
 
 use crate::AccountId;
 
@@ -95,6 +95,47 @@ pub enum Error {
 
     #[error("Error converting int to zip32: {0}")]
     Zip32FromInt(zip32::TryFromIntError),
+
+    /// A value from wallet or server data that no valid chain can hold: above MAX_MONEY, or
+    /// summing above it (audit 2026-11-14, M3/M8). Code `ValueOutOfRange`; the app offers a
+    /// repair rescan. Only raised where the value came from stored or server data, never for
+    /// arithmetic overflow elsewhere (that stays `Balance`, without a code).
+    #[error("ValueOutOfRange: {0}")]
+    ValueOutOfRange(String),
+    /// A note commitment tree conflicts with what the server reports (audit 2026-11-14, M9).
+    /// Code `TreeConflict`; the app offers a repair rescan.
+    #[error("TreeConflict: the {pool:?} note commitment tree conflicts with {what}; the wallet needs a repair rescan")]
+    TreeConflict {
+        pool: Option<ShieldedPool>,
+        what: String,
+    },
+}
+
+impl Error {
+    /// A stable code for the errors the app handles specially, or `None` (audit 2026-11-14,
+    /// ERR-codes). The glue copies it to the `code` property of the JavaScript error; the app
+    /// matches on that, never on the text.
+    ///
+    /// `Error::ShardTree` holding an insert conflict is classified as `TreeConflict` with its
+    /// text unchanged; that covers conflicts raised by `put_blocks` and by truncation's
+    /// `reset_pool_to_subtree_roots`. A generic `Balance(Overflow)` gets no code: it also
+    /// comes from honest arithmetic (e.g. proposal note metadata), which a repair would not fix.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Error::ValueOutOfRange(_) => Some("ValueOutOfRange"),
+            Error::TreeConflict { .. } => Some("TreeConflict"),
+            Error::ShardTree(e) if is_tree_conflict(e) => Some("TreeConflict"),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a note commitment tree error is a conflict between a stored node and one being
+/// inserted (audit 2026-11-14, M9): a subtree root or block range the server reports that
+/// differs from what the tree holds. `put_*_subtree_roots` returns `ShardTreeError` itself
+/// (sync's `Error::WalletTrees`), so the glue classifies it with this function.
+pub fn is_tree_conflict<S>(e: &ShardTreeError<S>) -> bool {
+    matches!(e, ShardTreeError::Insert(InsertionError::Conflict(_)))
 }
 
 impl From<zcash_address::ParseError> for Error {
@@ -168,5 +209,64 @@ impl From<zcash_keys::keys::transparent::gap_limits::GapAddressesError<Error>> f
                 Error::Other("gap address generation for an unknown account".into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use incrementalmerkletree::{Address, Level};
+    use shardtree::error::{InsertionError, QueryError, ShardTreeError};
+    use zcash_protocol::{ShieldedPool, value::BalanceError};
+
+    use super::*;
+
+    /// The codes the glue and the app match on (audit 2026-11-14, ERR-codes): the coded
+    /// variants' texts start with "<code>: ", a tree insert conflict is classified without
+    /// changing its text, and every other error, generic balance overflow included, has no
+    /// code and keeps its text.
+    #[test]
+    fn codes_are_stable() {
+        let e = Error::ValueOutOfRange("received note value".into());
+        assert_eq!(e.code(), Some("ValueOutOfRange"));
+        assert_eq!(e.to_string(), "ValueOutOfRange: received note value");
+
+        let e = Error::TreeConflict {
+            pool: Some(ShieldedPool::Sapling),
+            what: "blocks 10..12".into(),
+        };
+        assert_eq!(e.code(), Some("TreeConflict"));
+        assert!(e.to_string().starts_with("TreeConflict: "), "{e}");
+
+        let conflict: ShardTreeError<Infallible> =
+            ShardTreeError::Insert(InsertionError::Conflict(Address::from_parts(Level::from(16), 0)));
+        assert!(is_tree_conflict(&conflict));
+        let text = Error::ShardTree(conflict.clone()).to_string();
+        assert_eq!(text, format!("ShardTree error: {conflict}"), "the text is unchanged");
+        assert_eq!(Error::ShardTree(conflict).code(), Some("TreeConflict"));
+
+        let other: ShardTreeError<Infallible> = ShardTreeError::Insert(InsertionError::TreeFull);
+        assert!(!is_tree_conflict(&other));
+        assert_eq!(Error::ShardTree(other).code(), None);
+        let query: ShardTreeError<Infallible> = ShardTreeError::Query(QueryError::NotContained(
+            Address::from_parts(Level::from(16), 0),
+        ));
+        assert!(!is_tree_conflict(&query));
+        assert!(is_tree_conflict::<String>(&ShardTreeError::Insert(InsertionError::Conflict(
+            Address::from_parts(Level::from(0), 3)
+        ))));
+
+        // Generic overflow also comes from honest arithmetic (proposal metadata): no code.
+        assert_eq!(Error::Balance(BalanceError::Overflow).code(), None);
+
+        // Texts the app already reads (tests/unit/webzjs-errors.test.ts) are unchanged.
+        let e = Error::CorruptedData("wallet data: unexpected end of data".into());
+        assert_eq!(e.code(), None);
+        assert_eq!(e.to_string(), "Corrupted Data: wallet data: unexpected end of data");
+        let e = Error::UnsupportedFormat(Some(2));
+        assert_eq!(e.code(), None);
+        assert_eq!(
+            e.to_string(),
+            "Unsupported wallet data format (version Some(2)); the wallet must be rebuilt and rescanned"
+        );
     }
 }
