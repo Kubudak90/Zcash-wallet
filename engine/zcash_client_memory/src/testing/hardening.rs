@@ -371,3 +371,133 @@ pub(super) mod funded {
         eprintln!("{}: {} bytes, {:?}", path.display(), bytes.len(), row_counts(st.wallet()));
     }
 }
+
+/// A block cache the test keeps a handle to, so that it can replace blocks the way a reorg
+/// does (`TestState::cache` needs zcash_client_backend's `unstable` feature).
+#[derive(Clone, Default)]
+pub(super) struct SharedCache(pub(super) std::sync::Arc<crate::MemBlockCache>);
+
+impl SharedCache {
+    pub(super) fn block(&self, height: BlockHeight) -> zcash_client_backend::proto::compact_formats::CompactBlock {
+        self.0.find_block(height).expect("a cached block")
+    }
+
+    pub(super) fn put(&self, block: zcash_client_backend::proto::compact_formats::CompactBlock) {
+        self.0 .0.write().unwrap().insert(block.height(), block);
+    }
+}
+
+impl zcash_client_backend::data_api::testing::TestCache for SharedCache {
+    type BsError = std::convert::Infallible;
+    type BlockSource = crate::MemBlockCache;
+    type InsertResult = super::MemBlockCacheInsertionResult;
+
+    fn block_source(&self) -> &Self::BlockSource {
+        &self.0
+    }
+
+    fn insert(&mut self, cb: &zcash_client_backend::proto::compact_formats::CompactBlock) -> Self::InsertResult {
+        self.put(cb.clone());
+        super::MemBlockCacheInsertionResult {
+            txids: cb.vtx.iter().map(|tx| tx.txid()).collect(),
+        }
+    }
+
+    fn truncate_to_height(&mut self, height: BlockHeight) {
+        self.0 .0.write().unwrap().retain(|h, _| *h <= height);
+    }
+}
+
+/// Audit 2026-11-14, M7: after a reorg, the same transaction (same txid) is mined again in a
+/// block at the same height, behind another transaction, so its Sapling output lands one
+/// position later and has a new nullifier. Truncation keeps the note and its old nullifier
+/// (the transaction is only un-mined); the rescan must take the new nullifier and position
+/// instead of failing every sync pass at that block.
+#[test]
+fn audit_m7_sapling_note_remined_at_another_position() {
+    use zcash_client_backend::data_api::{
+        Account as _,
+        testing::{AddressType, TestBuilder, pool::ShieldedPoolTester, sapling::SaplingPoolTester},
+    };
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::{ShieldedPool, value::Zatoshis};
+
+    let cache = SharedCache::default();
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(super::TestMemDbFactory::new())
+        .with_block_cache(cache.clone())
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+    let account_id = st.test_account().unwrap().id();
+    let dfvk = st.test_account_sapling().cloned().unwrap();
+    let other = SaplingPoolTester::sk_to_fvk(&SaplingPoolTester::sk(&[0xf5; 32]));
+
+    // An earlier block (so that block h - 1 is a checkpoint to truncate to), then block h with
+    // the note that will be re-mined, then a block paying someone else, whose transaction the
+    // reorg puts in front of it.
+    let (h0, _, _) = st.generate_next_block(&dfvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(10_000));
+    let (h, _, _) = st.generate_next_block(&dfvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(50_000));
+    st.scan_cached_blocks(h0, 2);
+    let (h_other, _, _) = st.generate_next_block(&other, AddressType::DefaultExternal, Zatoshis::const_from_u64(7_000));
+    let (prev, original, extra) = (cache.block(h - 1), cache.block(h), cache.block(h_other));
+    assert_eq!(original.vtx.len(), 1);
+    let note_id = st
+        .wallet()
+        .received_notes
+        .iter()
+        .find(|rn| rn.txid() == original.vtx[0].txid())
+        .map(|rn| rn.note_id())
+        .expect("the note received in block h");
+    let before = st.wallet().received_notes.get(&note_id).cloned().unwrap();
+    let total = st.get_total_balance(account_id);
+    assert_eq!(total, Zatoshis::const_from_u64(60_000));
+
+    st.truncate_to_height(h - 1);
+
+    // Block h again: the other transaction first, then the same transaction.
+    let size = |b: &zcash_client_backend::proto::compact_formats::CompactBlock| {
+        let m = b.chain_metadata.as_ref().unwrap();
+        (m.sapling_commitment_tree_size, m.orchard_commitment_tree_size, m.ironwood_commitment_tree_size)
+    };
+    // Tree sizes at the end of blocks h - 1, h and h + 1; the other transaction adds x - o.
+    let (p, o, x) = (size(&prev), size(&original), size(&extra));
+    let mut reorged = original.clone();
+    let mut first = extra.vtx[0].clone();
+    first.index = 1;
+    let mut second = original.vtx[0].clone();
+    second.index = 2;
+    reorged.vtx = vec![first, second];
+    reorged.hash = vec![0x5a; 32];
+    let meta = reorged.chain_metadata.as_mut().unwrap();
+    meta.sapling_commitment_tree_size = o.0 + (x.0 - o.0);
+    meta.orchard_commitment_tree_size = o.1 + (x.1 - o.1);
+    meta.ironwood_commitment_tree_size = o.2 + (x.2 - o.2);
+    assert_eq!(meta.sapling_commitment_tree_size, p.0 + 2, "one Sapling output each");
+    cache.put(reorged);
+
+    st.try_scan_cached_blocks(h, 1)
+        .expect("the reorged block scans");
+
+    let after = st.wallet().received_notes.get(&note_id).cloned().unwrap();
+    assert_eq!(
+        after.commitment_tree_position(),
+        before.commitment_tree_position().map(|p| p + 1),
+        "the note moved one position up"
+    );
+    assert_ne!(after.nullifier(), before.nullifier(), "the note has its new nullifier");
+    assert!(st.wallet().received_notes.by_nullifier(before.nullifier().unwrap()).is_none());
+    assert_eq!(
+        st.wallet().received_notes.by_nullifier(after.nullifier().unwrap()).map(|rn| rn.note_id()),
+        Some(note_id)
+    );
+    assert_eq!(after.pool(), ShieldedPool::Sapling);
+    assert_eq!(st.get_total_balance(account_id), total, "the note counts once");
+    assert_eq!(st.wallet().received_notes.iter().count(), 2);
+
+    let mut bytes = vec![];
+    st.wallet().encode(&mut bytes).unwrap();
+    let decoded = MemoryWalletDb::decode_new(&bytes, *st.network(), PRUNING_DEPTH as usize).unwrap();
+    let mut again = vec![];
+    decoded.encode(&mut again).unwrap();
+    assert!(bytes == again);
+}
