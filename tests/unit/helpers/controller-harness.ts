@@ -14,7 +14,7 @@
 import { vi, type Mock } from 'vitest';
 
 import type { Addresses, NetworkStatus, Summary, ZcashEngine } from '../../../src/engine/types';
-import { defaultSettings, mergeSettings, sanitizeSettings, type Settings } from '../../../src/lib/settings';
+import { defaultSettings, mergeSettings, sanitizeSettings, settingsAfterWipe, type Settings } from '../../../src/lib/settings';
 import type { WalletMeta, storage as realStorage } from '../../../src/lib/storage';
 import { createVault, encryptDb, type EncryptedBlob, type Secret, type VaultRecord, type VaultVersion } from '../../../src/lib/vault';
 
@@ -98,6 +98,7 @@ export const memoryStorage = {
     if (vault !== undefined && vault.kdf.salt !== salt) return false;
     writes.push('wipeWallet');
     for (const key of ['vault', 'meta', 'db', 'db-legacy']) memory.delete(key);
+    if (memory.has('settings')) memory.set('settings', settingsAfterWipe(read<unknown>('settings')));
     return true;
   },
 } satisfies typeof realStorage;

@@ -3,7 +3,7 @@ import { generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english';
 import { expect, test } from '@playwright/test';
 
-import { PASSWORD, UA, createWallet, nav } from './helpers';
+import { PASSWORD, UA, createWallet, nav, saveServer, storedEntry } from './helpers';
 
 test('create, receive, send, shield, lock and unlock', async ({ page }) => {
   await createWallet(page);
@@ -268,4 +268,29 @@ test('"I don’t know" the month means a full scan from Sapling activation (revi
   await expect(page.getByText(/scan from Sapling activation in October 2018, so no payment is missed/)).toBeVisible();
   await page.getByRole('button', { name: 'Continue' }).click();
   await expect(page.getByText('Sync will start at block 419,200.')).toBeVisible();
+});
+
+test('"Remove wallet" puts the server back to the default and keeps the other settings (audit 2026-11-14, L4.3)', async ({
+  page,
+}) => {
+  await createWallet(page);
+  await saveServer(page, 'https://lightd.example.com');
+  await page.getByLabel('Password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await nav(page, 'Settings');
+  await page.getByLabel('Auto-lock').selectOption('30');
+  // The confirmation says the server goes back to the default.
+  await expect(page.getByTestId('wipe-server')).toContainText('zcash-mainnet.chainsafe.dev');
+  await page.getByLabel('Type DELETE to confirm').fill('DELETE');
+  await page.getByRole('button', { name: 'Remove wallet from this browser' }).click();
+  await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeVisible();
+  expect(await storedEntry(page, 'settings')).toMatchObject({
+    serverUrl: 'https://zcash-mainnet.chainsafe.dev',
+    autoLockMinutes: 30,
+  });
+
+  await createWallet(page);
+  await nav(page, 'Settings');
+  await expect(page.getByLabel('Server (lightwalletd gRPC-web proxy)')).toHaveValue('https://zcash-mainnet.chainsafe.dev');
+  await expect(page.getByLabel('Auto-lock')).toHaveValue('30');
 });

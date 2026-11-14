@@ -1,5 +1,14 @@
 // The lightwalletd address typed in Settings, in the one form Celari stores and compares.
 
+/** The host (and port) of a server address, for display; the address as it is when it does not parse. */
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
 /**
  * `value` as a server address: https, no user name or password, no query and no fragment, without
  * a trailing slash; null for anything else (review round 8, A-4). Celari appends gRPC-web paths

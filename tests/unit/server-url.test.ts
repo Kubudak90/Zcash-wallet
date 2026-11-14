@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { normalizeServerUrl } from '../../src/lib/serverUrl';
+import { hostOf, normalizeServerUrl } from '../../src/lib/serverUrl';
 
 // Review round 8, A-4: the server address was checked for https only, and compared and saved as typed.
 describe('normalizeServerUrl', () => {
@@ -32,5 +32,16 @@ describe('normalizeServerUrl', () => {
     // src/lib/storage.ts DEFAULT_SERVER (storage opens IndexedDB, which the unit tests lack).
     const DEFAULT_SERVER = 'https://zcash-mainnet.chainsafe.dev';
     expect(normalizeServerUrl(` ${DEFAULT_SERVER}/ `)).toBe(DEFAULT_SERVER);
+  });
+});
+
+describe('hostOf (audit 2026-11-14, L4.2)', () => {
+  it('names a server by its host and port', () => {
+    expect(hostOf('https://lightd.example.com:9067/x')).toBe('lightd.example.com:9067');
+    expect(hostOf('https://zcash-mainnet.chainsafe.dev')).toBe('zcash-mainnet.chainsafe.dev');
+  });
+
+  it('shows what it cannot parse as it is', () => {
+    expect(hostOf('not a url')).toBe('not a url');
   });
 });

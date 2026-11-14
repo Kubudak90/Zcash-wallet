@@ -421,6 +421,8 @@ export const tr: Record<MessageKey, string> = {
   'settings.wipeHelp': 'Kurtarma kelimelerin yanında değilse paran kalıcı olarak kaybolur.',
   'settings.wipeHelpView':
     'Görüntüleme anahtarın yanında değilse bu cüzdanı yeniden ekleyemezsin. Harcama yetkisi olmadığı için para kaybı olmaz.',
+  'settings.wipeServer':
+    'Sunucu da varsayılana, {host} adresine döner: bu tarayıcıya sonra eklenen cüzdan, Ayarlar’dan başka bir sunucu seçene kadar ona bağlanır.',
   'settings.wipeConfirm': 'Onaylamak için {word} yaz',
   'settings.wipeWord': 'SİL',
   'settings.wipeChanged':

@@ -419,6 +419,8 @@ export const en = {
   'settings.wipe': 'Remove wallet from this browser',
   'settings.wipeHelp': 'Without your recovery phrase, your funds will be lost for good.',
   'settings.wipeHelpView': 'Without your viewing key you cannot add this wallet again. It cannot spend, so no funds are lost.',
+  'settings.wipeServer':
+    'The server also goes back to the default, {host}: a wallet added in this browser next connects to it until you choose another in Settings.',
   'settings.wipeConfirm': 'Type {word} to confirm',
   'settings.wipeWord': 'DELETE',
   'settings.wipeChanged':

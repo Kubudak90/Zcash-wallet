@@ -6,6 +6,7 @@ import { AmountParts, Notice, useHideBalances } from '../components/ui';
 import { SHIELD_MIN_ZATS, grandTotal, shieldedTotal, type Balances } from '../engine';
 import { useI18n } from '../i18n';
 import { spendingDisabled } from '../lib/network';
+import { hostOf } from '../lib/serverUrl';
 import { syncLabel } from '../lib/syncView';
 import { formatZec } from '../lib/zec';
 import { useWallet } from '../state/wallet';
@@ -15,14 +16,6 @@ import { disabledMessage, useNetworkView } from './NetworkBanner';
 
 /** How many transactions Recent activity shows; History has them all. */
 const RECENT = 5;
-
-function hostOf(url: string): string {
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
-}
 
 /**
  * The shielded and transparent shares as one rule. Hidden balances show a

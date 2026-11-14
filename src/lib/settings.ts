@@ -130,6 +130,6 @@ export function mergeSettings(stored: unknown, patch: Partial<Settings>): Settin
  * not start on the removed one's custom server unasked; language and display choices stay
  * (audit 2026-11-14, L4.3).
  */
-export function settingsAfterWipe<T extends object>(stored: T): T & { serverUrl: string } {
-  return { ...stored, serverUrl: DEFAULT_SERVER };
+export function settingsAfterWipe(stored: unknown): Settings {
+  return mergeSettings(stored, { serverUrl: DEFAULT_SERVER });
 }

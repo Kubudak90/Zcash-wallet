@@ -3,7 +3,7 @@
 
 import { createStore, del, get, update } from 'idb-keyval';
 
-import { mergeSettings, sanitizeSettings, type SanitizedSettings, type Settings } from './settings';
+import { mergeSettings, sanitizeSettings, settingsAfterWipe, type SanitizedSettings, type Settings } from './settings';
 import type { EncryptedBlob, VaultRecord } from './vault';
 
 const store = createStore('celari', 'kv');
@@ -45,15 +45,21 @@ export class WalletExistsError extends Error {
   }
 }
 
+/** What readThenWrite reads before `decide` runs. */
+interface Stored {
+  vault: VaultRecord | undefined;
+  meta: WalletMeta | undefined;
+  /** As stored, unchecked (see sanitizeSettings). */
+  settings: unknown;
+}
+
 /**
- * One readwrite transaction that first reads the stored vault and meta, then lets
+ * One readwrite transaction that first reads the stored vault, meta and settings, then lets
  * `decide` put and delete (or not) on what it read: no other tab can write between the
  * read and the writes. Resolves with what `decide` returned once the transaction commits;
  * `decide` throwing aborts it, and nothing is written.
  */
-function readThenWrite<T>(
-  decide: (stored: { vault: VaultRecord | undefined; meta: WalletMeta | undefined }, s: IDBObjectStore) => T,
-): Promise<T> {
+function readThenWrite<T>(decide: (stored: Stored, s: IDBObjectStore) => T): Promise<T> {
   return store(
     'readwrite',
     (s) =>
@@ -61,10 +67,11 @@ function readThenWrite<T>(
         let outcome: { value: T } | { error: unknown } | null = null;
         const vault = s.get('vault');
         const meta = s.get('meta');
-        // The requests of one transaction complete in order: the vault's is done here.
-        meta.onsuccess = () => {
+        const settings = s.get('settings');
+        // The requests of one transaction complete in order: the others are done here.
+        settings.onsuccess = () => {
           try {
-            outcome = { value: decide({ vault: vault.result, meta: meta.result }, s) };
+            outcome = { value: decide({ vault: vault.result, meta: meta.result, settings: settings.result }, s) };
           } catch (error) {
             outcome = { error };
             s.transaction.abort();
@@ -180,12 +187,15 @@ export const storage = {
    * Removes the wallet whose vault has `salt`, in one transaction: true once removed (or when
    * no vault is stored, the leftovers go). False, writing nothing, when the stored vault is
    * another one: the confirmation was given for a wallet that another tab removed and
-   * replaced since (review round 8, F-01).
+   * replaced since (review round 8, F-01). In the same transaction the server goes back to the
+   * default, the other settings stay (settingsAfterWipe, audit 2026-11-14, L4.3).
    */
   wipeWallet: (salt: string | null) =>
-    readThenWrite(({ vault }, s) => {
+    readThenWrite(({ vault, settings }, s) => {
       if (vault !== undefined && vault.kdf.salt !== salt) return false;
       for (const key of ['vault', 'meta', 'db', LEGACY_DB]) s.delete(key);
+      // Nothing stored means the defaults already.
+      if (settings !== undefined) s.put(settingsAfterWipe(settings), 'settings');
       return true;
     }),
 };
