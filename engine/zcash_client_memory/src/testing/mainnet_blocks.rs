@@ -475,6 +475,39 @@ fn subtree_roots_put_that_fails_changes_nothing() {
     assert_eq!(db.ironwood.subtrees.get(&2).unwrap().end_height, ironwood_end_2 + 1);
 }
 
+/// Audit 2026-11-14, M9: a wrong subtree root the server stored first (a fresh wallet takes
+/// any root) makes every later pass's honest roots conflict. `put_*_subtree_roots` returns
+/// the `ShardTreeError` itself (sync's `Error::WalletTrees`), which `is_tree_conflict`
+/// classifies, so the glue can give it code TreeConflict and the app can offer a repair.
+/// The other order (honest roots stored, a wrong one later) is the same conflict.
+#[test]
+fn audit_m9_conflicting_root_is_classified() {
+    let s_first = chain_state(TREESTATE_3533399);
+    let sapling_roots = subtree_roots::<sapling::Node>(SUBTREES_SAPLING);
+    let ironwood_roots = subtree_roots::<MerkleHashOrchard>(SUBTREES_IRONWOOD);
+    let mut db = MemoryWalletDb::new(Network::MainNetwork, PRUNING_DEPTH as usize);
+    let seed = SecretVec::new(vec![7u8; 32]);
+    db.create_account("test", &seed, &AccountBirthday::from_parts(s_first, None), None)
+        .unwrap();
+
+    // The poisoned order: root 1's value stored at index 0, then the honest roots.
+    let poisoned = [CommitmentTreeRoot::from_parts(sapling_roots[0].subtree_end_height(), *sapling_roots[1].root_hash())];
+    db.put_sapling_subtree_roots(0, &poisoned).expect("an empty tree takes any root");
+    let before = encoded(&db);
+    let e = db.put_sapling_subtree_roots(0, &sapling_roots).expect_err("the honest root 0 conflicts");
+    assert!(crate::is_tree_conflict(&e), "{e:?}");
+    let e = crate::Error::from(e);
+    assert_eq!(e.code(), Some("TreeConflict"), "{e}");
+    assert!(encoded(&db) == before, "the refused call changed nothing");
+
+    // Honest roots stored, then a wrong one.
+    db.put_ironwood_subtree_roots(0, &ironwood_roots).unwrap();
+    let wrong = [CommitmentTreeRoot::from_parts(ironwood_roots[3].subtree_end_height(), ironwood_roots[4].root_hash().clone())];
+    let e = db.put_ironwood_subtree_roots(3, &wrong).expect_err("a wrong root 3");
+    assert!(crate::is_tree_conflict(&e), "{e:?}");
+    assert_eq!(crate::Error::from(e).code(), Some("TreeConflict"));
+}
+
 /// `roots` with every completing height moved up by `delta`.
 fn roots_from(roots: &[CommitmentTreeRoot<MerkleHashOrchard>], delta: u32) -> Vec<CommitmentTreeRoot<MerkleHashOrchard>> {
     roots

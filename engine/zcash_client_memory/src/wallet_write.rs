@@ -1403,7 +1403,22 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                     "blocks are non-sequential: {block_height} follows {prev_height}"
                 )),
                 ll_wallet::PutBlocksError::Storage(e) => e,
+                // Error::code() classifies an insert conflict here as TreeConflict; its text
+                // is kept.
                 ll_wallet::PutBlocksError::ShardTree(e) => Error::ShardTree(e),
+                // The scanned blocks' note commitments conflict with what the tree holds,
+                // e.g. a wrong subtree root a malicious server had the wallet store. Every
+                // later pass fails the same way until a repair rescan clears the tree, so it
+                // gets code TreeConflict, which the app turns into a repair offer (audit
+                // 2026-11-14, M9).
+                ll_wallet::PutBlocksError::ShardTreeForBlockRange {
+                    pool,
+                    block_range,
+                    error,
+                } if crate::is_tree_conflict(&error) => Error::TreeConflict {
+                    pool: Some(pool),
+                    what: format!("the note commitments of blocks {block_range:?} ({error})"),
+                },
                 ll_wallet::PutBlocksError::ShardTreeForBlockRange {
                     pool,
                     block_range,

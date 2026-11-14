@@ -1237,3 +1237,68 @@ pub(super) mod impossible_amounts {
         assert!(st.wallet().tx_table.get(&TxId::from_bytes(*txid.as_ref())).is_none());
     }
 }
+
+/// Audit 2026-11-14, M9; reviewer R11: a wrong subtree root the server had the wallet store
+/// makes `put_blocks` fail when a scanned block completes that subtree. The wallet starts
+/// from a chain state whose Sapling tree holds 2^16 - 1 notes, so one Sapling output
+/// completes shard 0. The pass fails with code TreeConflict, which the app turns into a
+/// repair offer, and stores nothing. Before: `Error::Other`, without a code.
+#[test]
+fn audit_m9_put_blocks_conflict_has_code() {
+    use std::num::NonZeroU8;
+
+    use incrementalmerkletree::{Hashable, Level, frontier::Frontier};
+    use zcash_client_backend::data_api::{
+        WalletCommitmentTrees,
+        chain::{ChainState, CommitmentTreeRoot, error::Error as ChainError},
+        testing::{AddressType, InitialChainState, TestBuilder},
+    };
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::{ShieldedPool, consensus::{NetworkUpgrade, Parameters as _}, value::Zatoshis};
+
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(super::TestMemDbFactory::new())
+        .with_block_cache(crate::MemBlockCache::new())
+        .with_initial_chain_state(|rng, network| {
+            let birthday = network.activation_height(NetworkUpgrade::Nu5).unwrap() + 1000;
+            let (prior_sapling_roots, sapling_tree) =
+                Frontier::random_with_prior_subtree_roots(rng, ((1u64 << 16) - 1).into(), NonZeroU8::new(16).unwrap());
+            assert!(prior_sapling_roots.is_empty(), "shard 0 is not complete yet");
+            InitialChainState {
+                chain_state: ChainState::new(
+                    birthday - 1,
+                    BlockHash([5; 32]),
+                    sapling_tree,
+                    Frontier::empty(),
+                    Frontier::empty(),
+                ),
+                prior_sapling_roots: vec![],
+                prior_orchard_roots: vec![],
+            }
+        })
+        .with_account_having_current_birthday()
+        .build();
+    let dfvk = st.test_account_sapling().cloned().unwrap();
+    let (h, _, _) = st.generate_next_block(&dfvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(50_000));
+
+    // The server's wrong root of shard 0 (as a sync pass's put_sapling_subtree_roots stores it).
+    st.wallet_mut()
+        .put_sapling_subtree_roots(0, &[CommitmentTreeRoot::from_parts(h, sapling::Node::empty_root(Level::from(16)))])
+        .expect("the wallet has no root of shard 0 yet");
+    let before = {
+        let mut b = vec![];
+        st.wallet().encode(&mut b).unwrap();
+        b
+    };
+    match st.try_scan_cached_blocks(h, 1) {
+        Err(ChainError::Wallet(e)) => {
+            assert_eq!(e.code(), Some("TreeConflict"), "{e}");
+            assert!(e.to_string().starts_with("TreeConflict: "), "{e}");
+            assert!(matches!(e, crate::Error::TreeConflict { pool: Some(ShieldedPool::Sapling), .. }), "{e:?}");
+        }
+        other => panic!("expected the wallet's TreeConflict, got {other:?}"),
+    }
+    let mut after = vec![];
+    st.wallet().encode(&mut after).unwrap();
+    assert!(after == before, "the failed pass stored nothing");
+}
