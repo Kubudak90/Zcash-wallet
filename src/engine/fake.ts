@@ -189,6 +189,13 @@ export interface FakeKnobs {
   /** Set by the fake: how many times repair() has run in this page. */
   repairs?: number;
   /**
+   * open() of a stored database fails with this coded error, as an engine would that meets such
+   * a problem while it reads the database (audit 2026-11-14, REPAIR; the vendored WebZjs opens
+   * such a database and fails the pass or the summary instead, see `walletData`). It reaches the
+   * app as a RepairableWalletError. A fresh database opens.
+   */
+  openRefused?: 'TreeConflict' | 'ValueOutOfRange';
+  /**
    * addresses() and nextShieldedAddress() fail as the engine does for a database whose address
    * rows are not the account's own (audit 2026-11-14, M1): AddressMismatchError.
    */
@@ -392,6 +399,8 @@ export class FakeEngine implements ZcashEngine {
     const k = knobs();
     let text = db ? new TextDecoder().decode(db) : '[]';
     if (db && k.openFails) throw new Error(k.openFails);
+    // Through the adapter's own mapping (./webzjs-errors.ts), as WebzjsEngine.open() does.
+    if (db && k.openRefused) throw walletError(engineDataError(k.openRefused));
     for (const [tag, ours, Refused] of [
       [OLD_FORMAT, k.oldDbFormat, OldDatabaseFormatError],
       [NEWER_FORMAT, k.newerDbFormat, NewerDatabaseFormatError],
