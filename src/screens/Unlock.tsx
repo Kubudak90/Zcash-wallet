@@ -5,6 +5,8 @@ import { Icon } from '../components/icons';
 import { ErrorDetails, Notice, PasswordField, Spinner } from '../components/ui';
 import { NewerDatabaseFormatError } from '../engine';
 import { useI18n, type MessageKey } from '../i18n';
+import { hostOf } from '../lib/serverUrl';
+import { DEFAULT_SERVER } from '../lib/settings';
 import { UnsupportedVaultError, WrongPasswordError } from '../lib/vault';
 import { clearAutoLocked, useAutoLockReason } from '../state/autoLockNotice';
 import { OtherTabError, WalletDataError } from '../state/controller';
@@ -21,7 +23,7 @@ export function Unlock() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [forgot, setForgot] = useState(false);
-  const { meta, softLocked, upgradeRescan } = useWallet();
+  const { meta, softLocked, upgradeRescan, settings, settingsInvalid } = useWallet();
   const autoLocked = useAutoLockReason();
   const field = useRef<HTMLInputElement>(null);
   const errorId = useId();
@@ -59,6 +61,23 @@ export function Unlock() {
     }
   }
 
+  // The server is connected before unlocking (sync, history) and is chosen in Settings, which
+  // opens only after it: a server other than the default is named here, with a way back to the
+  // default (audit 2026-11-14, L4.2).
+  const serverInvalid = settingsInvalid.includes('serverUrl');
+  const customServer = serverInvalid || settings.serverUrl !== DEFAULT_SERVER;
+  const [switching, setSwitching] = useState(false);
+  async function switchToDefault() {
+    if (switching) return;
+    setSwitching(true);
+    try {
+      await controller.useDefaultServer();
+    } catch (err) {
+      setError(err);
+      setSwitching(false);
+    }
+  }
+
   const wrongPassword = error instanceof WrongPasswordError;
   // Unlocking changed nothing stored in these cases; say so rather than only that it failed.
   const openFailure: MessageKey | null =
@@ -90,7 +109,7 @@ export function Unlock() {
             <Icon name="lock" />
           </span>
           <h1 id={titleId}>{t('unlock.title')}</h1>
-          {(autoLocked !== null || softLocked) && (
+          {(autoLocked !== null || softLocked || customServer) && (
             <div className="lock-reasons">
               {autoLocked !== null && (
                 <p className="lock-reason" role="status">
@@ -106,6 +125,24 @@ export function Unlock() {
                 <p className="lock-reason">
                   <Icon name="sync" />
                   <span>{t('unlock.softLocked')}</span>
+                </p>
+              )}
+              {customServer && (
+                <p className="lock-reason" data-testid="lock-server">
+                  <Icon name="server" />
+                  <span>
+                    {serverInvalid
+                      ? t('unlock.serverInvalid')
+                      : t('unlock.serverCustom', { host: hostOf(settings.serverUrl) })}
+                    <button
+                      type="button"
+                      className="link"
+                      aria-disabled={switching || undefined}
+                      onClick={() => void switchToDefault()}
+                    >
+                      {t('unlock.useDefaultServer')}
+                    </button>
+                  </span>
                 </p>
               )}
             </div>

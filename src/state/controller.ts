@@ -30,7 +30,7 @@ import { isShieldedOnlyUnified, shieldedFallback } from '../lib/address';
 import { chainCeiling, newWalletBirthdayAt, shownBirthday } from '../lib/birthday';
 import { canSpend, nextCheck, type NetworkCheck } from '../lib/network';
 import { normalizeServerUrl } from '../lib/serverUrl';
-import { sanitizeSettings } from '../lib/settings';
+import { DEFAULT_SERVER, sanitizeSettings } from '../lib/settings';
 import { storage, type Settings, type WalletMeta } from '../lib/storage';
 import { resendable } from '../lib/resend';
 import { holdTabLock, type ReleaseTabLock } from '../lib/tabLock';
@@ -786,6 +786,17 @@ export class WalletController {
       return;
     }
     this.applySettings(settings);
+  }
+
+  /**
+   * The lock screen's "Use the default server" (audit 2026-11-14, L4.2): stores the default
+   * server and reloads onto it. Settings hold nothing secret, so this needs no password. During a
+   * soft lock the running pass's unsaved part is given up: it runs on the server the user just
+   * turned away from.
+   */
+  async useDefaultServer(): Promise<void> {
+    await storage.updateSettings({ serverUrl: DEFAULT_SERVER });
+    this.reloadLocked();
   }
 
   /**

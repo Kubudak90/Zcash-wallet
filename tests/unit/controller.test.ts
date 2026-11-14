@@ -169,3 +169,16 @@ describe('settings (audit 2026-11-14, L5)', () => {
     expect(h.reload).not.toHaveBeenCalled();
   });
 });
+
+describe('the lock screen server line (audit 2026-11-14, L4.2)', () => {
+  it('"Use the default server" stores the default, keeps the rest, and reloads onto it', async () => {
+    await storeWallet();
+    memory.set('settings', { ...testSettings(), serverUrl: 'https://lightd.example.com', lang: 'tr' });
+    await controller.boot();
+    await controller.useDefaultServer();
+    expect(memory.get('settings')).toMatchObject({ serverUrl: testSettings().serverUrl, lang: 'tr' });
+    expect(h.reload).toHaveBeenCalledTimes(1);
+    // Nothing of the wallet was written.
+    expect(writes).toEqual(['updateSettings']);
+  });
+});

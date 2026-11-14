@@ -1,6 +1,20 @@
 import { expect, test, type Page } from '@playwright/test';
 
-import { PASSWORD, TIP, UA, createWallet, en, fakeEngine, nav, restoreFromThisMonth, setHidden, setKnobs } from './helpers';
+import {
+  PASSWORD,
+  TIP,
+  UA,
+  createWallet,
+  en,
+  fakeEngine,
+  nav,
+  putStoredEntry,
+  restoreFromThisMonth,
+  saveServer,
+  setHidden,
+  setKnobs,
+  storedEntry,
+} from './helpers';
 
 // The wallet locks itself when its tab stays in the background, and a lock
 // that comes during a catch-up pass (a restore) keeps that pass's progress.
@@ -157,5 +171,49 @@ test.describe('a lock during a restore', () => {
     await page.getByRole('button', { name: 'Lock' }).click();
     await expect(lockScreen(page)).toBeVisible();
     await expect(page.getByText(/Locked automatically/)).toHaveCount(0);
+  });
+});
+
+test.describe('the server on the lock screen (audit 2026-11-14, L4.2)', () => {
+  const DEFAULT = 'https://zcash-mainnet.chainsafe.dev';
+
+  test('names a server other than the default, and switches back to the default before unlocking', async ({ page }) => {
+    await createWallet(page);
+    await page.getByRole('button', { name: 'Lock' }).click();
+    // The default server: nothing to point out.
+    await expect(lockScreen(page)).toBeVisible();
+    await expect(page.getByTestId('lock-server')).toHaveCount(0);
+
+    await unlock(page);
+    await saveServer(page, 'https://lightd.example.com:9067');
+    const line = page.getByTestId('lock-server');
+    await expect(line).toContainText('lightd.example.com:9067');
+    await expect(line).toContainText('not the default');
+
+    await mark(page);
+    const reloaded = page.waitForEvent('load');
+    await page.getByRole('button', { name: 'Use the default server' }).click();
+    await reloaded;
+    expect(await samePage(page)).toBe(false);
+    await expect(lockScreen(page)).toBeVisible();
+    await expect(page.getByTestId('lock-server')).toHaveCount(0);
+    expect(await storedEntry(page, 'settings')).toMatchObject({ serverUrl: DEFAULT });
+    await unlock(page);
+    await nav(page, 'Settings');
+    await expect(page.getByLabel('Server (lightwalletd gRPC-web proxy)')).toHaveValue(DEFAULT);
+  });
+
+  test('says when the saved server address is not valid, and keeps it until asked', async ({ page }) => {
+    await createWallet(page);
+    // As a build before review round 8 could have saved it.
+    const settings = (await storedEntry(page, 'settings')) as Record<string, unknown> | undefined;
+    await putStoredEntry(page, 'settings', { ...settings, serverUrl: 'https://u:p@lightd.example.com' });
+    await page.getByRole('button', { name: 'Lock' }).click();
+    await expect(lockScreen(page)).toBeVisible();
+    await expect(page.getByTestId('lock-server')).toContainText('The saved server address is not valid');
+    expect(await storedEntry(page, 'settings')).toMatchObject({ serverUrl: 'https://u:p@lightd.example.com' });
+    await page.getByRole('button', { name: 'Use the default server' }).click();
+    await expect(page.getByTestId('lock-server')).toHaveCount(0);
+    expect(await storedEntry(page, 'settings')).toMatchObject({ serverUrl: DEFAULT });
   });
 });

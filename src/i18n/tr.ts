@@ -111,6 +111,9 @@ export const tr: Record<MessageKey, string> = {
     'Şifreyi kurtarmanın yolu yok. Cüzdanı bu tarayıcıdan silip görüntüleme anahtarınla (uview1…) yeniden ekleyebilirsin.',
   'unlock.autoLocked': '{n} dakika işlem yapılmadığı için otomatik olarak kilitlendi.',
   'unlock.autoLockedHidden': 'Bu sekme 1 dakika arka planda kaldığı için otomatik olarak kilitlendi.',
+  'unlock.serverCustom': 'Sunucu: {host} (varsayılan değil). Kilidi açınca eşitleme bu sunucu üzerinden yapılır.',
+  'unlock.serverInvalid': 'Kayıtlı sunucu adresi geçerli değil; hiçbir yere bağlanılmıyor.',
+  'unlock.useDefaultServer': 'Varsayılan sunucuyu kullan',
   'unlock.softLocked':
     'Eşitleme, ilerlemesi kaydedilene kadar arka planda sürüyor; böylece uzun bir geri yükleme boşa gitmez.',
   'unlock.upgradeRescan':

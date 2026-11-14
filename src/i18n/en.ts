@@ -110,6 +110,9 @@ export const en = {
     'There is no way to recover the password. You can remove the wallet from this browser and add it again with your viewing key (uview1…).',
   'unlock.autoLocked': 'Locked automatically after {n} minutes of inactivity.',
   'unlock.autoLockedHidden': 'Locked automatically because this tab was in the background for 1 minute.',
+  'unlock.serverCustom': 'Server: {host} (not the default). Unlocking syncs through it.',
+  'unlock.serverInvalid': 'The saved server address is not valid; nothing connects to it.',
+  'unlock.useDefaultServer': 'Use the default server',
   'unlock.softLocked': 'The sync keeps running in the background until its progress is saved, so a long restore is not lost.',
   'unlock.upgradeRescan':
     'Celari was updated for the new Zcash network rules and is rescanning this wallet from its starting block. This can take a while, and it goes on while the wallet is unlocked. Your funds are safe.',
