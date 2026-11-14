@@ -33,6 +33,7 @@ import {
 import { isShieldedOnlyUnified, shieldedFallback } from '../lib/address';
 import { chainCeiling, newWalletBirthdayAt, shownBirthday } from '../lib/birthday';
 import { canSpend, nextCheck, type NetworkCheck } from '../lib/network';
+import { isStuck, isWalletBusy, nextStuckStreak, repairableOffer, type RepairOffer, type StuckStreak } from '../lib/repair';
 import { normalizeServerUrl } from '../lib/serverUrl';
 import { DEFAULT_SERVER, sanitizeSettings } from '../lib/settings';
 import { storage, type SealedSlot, type Settings, type WalletMeta } from '../lib/storage';
@@ -107,6 +108,25 @@ export interface WalletState {
    * notice is shown once (audit 2026-11-14, M1.3). Not stored: the next unlock finds version 2.
    */
   vaultUpgradedFromV1: boolean;
+  /**
+   * A repair rescan would cure what is wrong with the wallet's data, or may (audit 2026-11-14,
+   * REPAIR; lib/repair.ts): shown as an offer, with repairWallet() behind its confirmation.
+   * Never acted on by the controller itself. Null with an engine that cannot repair.
+   */
+  repairOffer: RepairOffer | null;
+  /** repairWallet() is running: no pass and no payment starts meanwhile. */
+  repairing: boolean;
+  /**
+   * The wallet was repaired and is being scanned again from `rescanFrom` (null after a reload:
+   * the wallet's birthday); the database from before is kept until a saved pass reaches the tip.
+   * Balances rebuild meanwhile, and nothing can be spent (RepairRescanError).
+   */
+  repairRescan: RepairRescan | null;
+}
+
+/** WalletState.repairRescan. */
+export interface RepairRescan {
+  rescanFrom: number | null;
 }
 
 export interface ControllerOptions {
@@ -155,6 +175,13 @@ const TIP_TIMEOUT_MS = 60_000;
 const REBROADCAST_MS = 5 * 60_000;
 /** How long one resend may take before the loop stops waiting for it (the engine's requests have no timeout). */
 const REBROADCAST_TIMEOUT_MS = 60_000;
+/**
+ * How long repairWallet() keeps asking an engine that says its database is in use, and how often.
+ * The pass has ended by then and no payment runs; what is left holds it for a moment only (a
+ * fresh address being recorded, a summary being read, a resend).
+ */
+const REPAIR_BUSY_WAIT_MS = 15_000;
+const REPAIR_BUSY_RETRY_MS = 250;
 
 /** The shielded address one opening of the Receive screen shows. */
 export interface ReceiveAddress {
@@ -250,6 +277,42 @@ export class RebuildConsentError extends Error {
   }
 }
 
+/**
+ * Unlocking found a stored database the engine refuses to open for a reason a rescan cures
+ * (RepairableWalletError: `reason` 'conflict' or 'range'). Asked first (audit 2026-11-14,
+ * REPAIR): unlock(password, { repair: true }) rebuilds the database from the secret and rescans
+ * from `birthday`, keeping the stored database as the repair copy. Nothing was written.
+ */
+export class RepairConsentError extends Error {
+  readonly reason: 'conflict' | 'range';
+  readonly birthday: number;
+  constructor(reason: 'conflict' | 'range', birthday: number, options?: { cause?: unknown }) {
+    super(`the wallet database needs a repair rescan (${reason}); asking first`, options);
+    this.name = 'RepairConsentError';
+    this.reason = reason;
+    this.birthday = birthday;
+  }
+}
+
+/** repairWallet() did not start: the wallet is not in a state to be repaired. Nothing was changed. */
+export class RepairRefusedError extends Error {
+  constructor(why: string) {
+    super(`the wallet was not repaired: ${why}; nothing was changed`);
+    this.name = 'RepairRefusedError';
+  }
+}
+
+/**
+ * A spend refused before anything was built: the wallet is being repaired, or rescanned after a
+ * repair, and its balance is not complete until that has reached the tip (WalletState.repairRescan).
+ */
+export class RepairRescanError extends Error {
+  constructor() {
+    super('spending is disabled until the rescan after the repair has finished');
+    this.name = 'RepairRescanError';
+  }
+}
+
 /** A spend refused before anything left the wallet: the network check did not say yes (see canSpend). */
 export class NetworkNotSupportedError extends Error {
   constructor() {
@@ -335,6 +398,16 @@ export class WalletController {
   /** A password is being checked during a soft lock; the reload waits for it. */
   private unlocking = false;
   private syncing = false;
+  /** Settles when the running pass has ended (syncLoop); settled while none runs. */
+  private passEnded: Promise<void> = Promise.resolve();
+  /** repairWallet() is under way: the sync loop starts no pass, and no spend starts. */
+  private repairBusy = false;
+  /** What the last failed pass said the wallet's data needs (a RepairableWalletError); a good pass clears it. */
+  private syncProblem: RepairOffer | null = null;
+  /** What the last failed summary stands for as an offer; a summary that works clears it. */
+  private summaryProblem: RepairOffer | null = null;
+  /** The failed passes in a row that may add up to a stuck sync (lib/repair.ts); a good pass clears it. */
+  private stuck: StuckStreak | null = null;
   /** The engine stopped (EngineStoppedError): nothing runs until the page is reloaded. */
   private stopped = false;
   private summaryInFlight = false;
@@ -373,6 +446,9 @@ export class WalletController {
       reloadPending: false,
       dataProblem: null,
       vaultUpgradedFromV1: false,
+      repairOffer: null,
+      repairing: false,
+      repairRescan: null,
     };
   }
 
@@ -418,7 +494,19 @@ export class WalletController {
       this.bootSalt = vault?.kdf.salt ?? null;
       // A rescan after an upgrade that has not reached the tip yet: the lock screen says so.
       const upgradeRescan = !!(vault && meta) && (await storage.hasLegacyDb());
-      this.set({ phase: vault && meta ? 'locked' : 'welcome', meta, upgradeRescan });
+      // A repair copy is the stored vault's, or it goes (audit 2026-11-14, REPAIR): one left by a
+      // wallet that a build without this key removed is nobody's. The vault's own means a rescan
+      // after a repair that has not reached the tip; the lock screen says so.
+      const repairing = await storage.pruneRepairBackup().catch((e) => {
+        console.warn('could not check the repair copy', e);
+        return false;
+      });
+      this.set({
+        phase: vault && meta ? 'locked' : 'welcome',
+        meta,
+        upgradeRescan,
+        repairRescan: vault && meta && repairing ? { rescanFrom: null } : null,
+      });
     } catch (e) {
       this.set({ phase: 'bootError', bootError: e instanceof Error ? e.message : String(e) });
     }
@@ -485,7 +573,7 @@ export class WalletController {
     this.key = key;
     this.vaultSalt = record.kdf.salt;
     this.boundKey = await this.secretViewingKey(secret);
-    this.set({ meta, accountId: meta.accountId ?? null, upgradeRescan: false, vaultUpgradedFromV1: false });
+    this.set({ meta, accountId: meta.accountId ?? null, upgradeRescan: false, vaultUpgradedFromV1: false, repairRescan: null });
     await this.enterReady();
   }
 
@@ -502,8 +590,14 @@ export class WalletController {
    * forged one with its database deleted would otherwise be rebuilt as the attacker's wallet
    * without a word (audit 2026-11-14, M1.3). A database that does not belong to the secret is
    * refused (WalletMismatchError, M1.2). The vault is stored upgraded only after all of that.
+   *
+   * A database the engine refuses to open for a reason a rescan cures (RepairableWalletError) is
+   * a third case, and always asked for, under any vault (RepairConsentError, then `repair: true`;
+   * audit 2026-11-14, REPAIR): the engine can only repair a database it has open, so this one is
+   * rebuilt from the secret too, and the stored blob is kept as the repair copy until a pass
+   * reaches the tip. `repair` changes nothing for a database that opens.
    */
-  async unlock(password: string, { rebuild = false }: { rebuild?: boolean } = {}): Promise<void> {
+  async unlock(password: string, { rebuild = false, repair = false }: { rebuild?: boolean; repair?: boolean } = {}): Promise<void> {
     const record = await storage.getVault();
     const meta = await storage.getMeta();
     if (!record || !meta) throw new Error('no wallet');
@@ -526,7 +620,7 @@ export class WalletController {
     let ufvk: string | null;
     try {
       ufvk = await this.secretViewingKey(opened.secret);
-      await this.openDatabase(record, meta, opened.secret, opened.key, ufvk, rebuild);
+      await this.openDatabase(record, meta, opened.secret, opened.key, ufvk, rebuild, repair);
       key = await this.storeVaultUpgrade(record, opened);
     } catch (e) {
       this.releaseTabLock();
@@ -558,10 +652,13 @@ export class WalletController {
     key: DbKey,
     ufvk: string | null,
     rebuild: boolean,
+    repair: boolean,
   ): Promise<void> {
     const blob = await storage.getDb();
     let accountId: number | null = null;
     let oldFormat = false;
+    /** The engine refused the stored database as one a rescan cures, and the user asked for the repair. */
+    let repairing = false;
     if (blob) {
       let bytes: Uint8Array;
       try {
@@ -574,15 +671,26 @@ export class WalletController {
         accountId = await this.eng.open(bytes);
       } catch (e) {
         if (e instanceof NewerDatabaseFormatError) throw e;
-        if (!(e instanceof OldDatabaseFormatError)) throw new WalletDataError(e);
-        console.warn('wallet database in an older engine format', e);
-        oldFormat = true;
+        const repairable = repairableOffer(e);
+        if (repairable) {
+          // Never without being asked (audit 2026-11-14, REPAIR). Nothing is open in the engine,
+          // so its repair() cannot run: with the consent, the database is rebuilt below.
+          const reason = repairable.reason === 'conflict' ? 'conflict' : 'range';
+          if (!repair) throw new RepairConsentError(reason, sealedBirthday(secret) ?? meta.birthday, { cause: e });
+          console.warn('the engine refuses the wallet database; rebuilding it as the repair asked for', e);
+          repairing = true;
+        } else if (!(e instanceof OldDatabaseFormatError)) {
+          throw new WalletDataError(e);
+        } else {
+          console.warn('wallet database in an older engine format', e);
+          oldFormat = true;
+        }
       }
-      if (!oldFormat) {
+      if (!oldFormat && !repairing) {
         // Before anything of it is used: the database must hold the secret's account.
         await this.bindDatabase(ufvk);
       }
-      if (!oldFormat && accountId === null) {
+      if (!oldFormat && !repairing && accountId === null) {
         // Read, but the engine names no account (WebZjs before a pass has set the chain
         // tip, or a summary it cannot compute): the one Celari recorded with the database.
         accountId = meta.accountId ?? null;
@@ -598,12 +706,16 @@ export class WalletController {
     }
 
     let upgradeRescan = await storage.hasLegacyDb();
+    // The vault's own repair copy is still there: the rescan after a repair has not reached the tip.
+    let repairRescan: RepairRescan | null =
+      (await storage.getRepairBackup())?.salt === record.kdf.salt ? { rescanFrom: null } : null;
     if (accountId === null) {
       // Missing, or in an older engine's format: rebuild it from the secret (bound by construction).
       // The birthday sealed with the secret when the vault has one: meta.birthday is plaintext,
       // and a raised one would skip every payment below it (audit 2026-11-14, L4.4).
       const birthday = sealedBirthday(secret) ?? meta.birthday;
-      if (record.v === 1 && !rebuild) throw new RebuildConsentError(oldFormat ? 'oldFormat' : 'missing', birthday);
+      // The repair's own consent stands for this one: it says what is rebuilt, and from where.
+      if (record.v === 1 && !rebuild && !repairing) throw new RebuildConsentError(oldFormat ? 'oldFormat' : 'missing', birthday);
       console.warn('rebuilding the wallet database from the secret');
       await this.eng.open(null);
       if (birthday !== meta.birthday) console.warn(`rebuilding from the sealed birthday ${birthday}, not ${meta.birthday}`);
@@ -617,11 +729,20 @@ export class WalletController {
       const ours = existing ? await decryptDb(key, existing).then(() => true, () => false) : false;
       const legacy = oldFormat && !ours ? blob! : null;
       const next: WalletMeta = { ...meta, accountId };
-      await storage.replaceDb(db, next, legacy, record.kdf.salt);
+      if (repairing) {
+        // The stored blob, as it is, becomes the repair copy, in the same write as the new
+        // database and its metadata (saveRepair keeps an earlier copy of this vault instead).
+        if (!(await storage.saveRepair(db, blob!, record.kdf.salt, accountId))) {
+          throw new Error('the wallet was removed or replaced in another tab');
+        }
+        repairRescan = { rescanFrom: birthday };
+      } else {
+        await storage.replaceDb(db, next, legacy, record.kdf.salt);
+      }
       upgradeRescan ||= oldFormat;
-      this.set({ meta: next, accountId, upgradeRescan });
+      this.set({ meta: next, accountId, upgradeRescan, repairRescan });
     } else {
-      this.set({ meta, accountId, upgradeRescan });
+      this.set({ meta, accountId, upgradeRescan, repairRescan });
     }
   }
 
@@ -1135,7 +1256,8 @@ export class WalletController {
   }
 
   private async syncLoop(): Promise<void> {
-    if (this.state.phase !== 'ready' || this.syncing || this.stopped) return;
+    // No pass starts while a repair has the database (repairWallet starts the next one).
+    if (this.state.phase !== 'ready' || this.syncing || this.stopped || this.repairBusy) return;
     // No pass starts during a spend (review round 7, SPEND-4): it would hold the database
     // between the spend storing its transaction, the broadcast and the save after it, and
     // a pass that hangs would hold the spend up with it. The spend's end starts the next one.
@@ -1145,6 +1267,8 @@ export class WalletController {
       return;
     }
     this.syncing = true;
+    let ended!: () => void;
+    this.passEnded = new Promise<void>((resolve) => (ended = resolve));
     void this.checkNetwork();
     const tipBefore = await this.readTip();
     // What is left, from the engine's scan queue: also right after a reload, mid-restore.
@@ -1160,8 +1284,13 @@ export class WalletController {
     const pass = this.eng.syncProgress ? this.watchPass() : null;
     const scannedBefore = this.state.summary?.scannedHeight;
     let delay = SYNC_INTERVAL_MS;
+    // Whether the engine's pass itself went through: what fails after it is not the pass's failure.
+    let synced = false;
     try {
       await this.eng.sync();
+      synced = true;
+      // A pass that goes through takes back what failed ones said about the wallet's data.
+      this.passSucceeded();
       // How the pass ended and what is left; lock-free, valid once the pass is over.
       const after = await this.readProgress();
       const queue = queueOf(after);
@@ -1182,9 +1311,10 @@ export class WalletController {
       // network's tip is saved (the tip read after the pass, so a server that does not
       // answer never counts as reached).
       const scanned = this.state.summary?.scannedHeight;
-      if (saved && this.state.upgradeRescan && tip !== null && scanned !== undefined && tip - scanned <= CATCH_UP_BLOCKS) {
-        await this.finishUpgradeRescan();
-      }
+      const reachedTip = saved && tip !== null && scanned !== undefined && tip - scanned <= CATCH_UP_BLOCKS;
+      if (reachedTip && this.state.upgradeRescan) await this.finishUpgradeRescan();
+      // After a repair, by the same rule: the database from before goes, and spending is back.
+      if (reachedTip && this.state.repairRescan) await this.finishRepairRescan();
       const gap = this.gapTo(tip);
       // A pass that ended at its time budget with blocks left goes on at once. The engine
       // scans the newest blocks first, so such a pass need not move the fully scanned height.
@@ -1204,12 +1334,15 @@ export class WalletController {
       } else {
         console.warn('sync failed', e);
         this.setSync({ status: 'error', error: e instanceof Error ? e.message : String(e), catchUp: null, progress: null, stalled: false });
+        // What the pass's own failure means for a repair offer; the summary's has its own (readSummary).
+        if (!synced) this.passFailed(e, tipBefore !== null, before, scannedBefore);
       }
       delay = SYNC_RETRY_MS;
     } finally {
       clearInterval(poll);
       pass?.stop();
       this.syncing = false;
+      ended();
     }
     // Soft-locked during the pass: it is saved now, so the lock goes through.
     // After a failed pass there is nothing new to save (only a pass that
@@ -1219,8 +1352,184 @@ export class WalletController {
       if (!this.unlocking) this.reloadLocked();
       return;
     }
-    if (this.stopped) return;
+    // A repair waited for this pass: it starts the next one itself.
+    if (this.stopped || this.repairBusy) return;
     this.syncTimer = setTimeout(() => void this.syncLoop(), delay);
+  }
+
+  // --- repair (audit 2026-11-14, REPAIR) ----------------------------------------
+
+  /**
+   * Shows the repair offer that stands now: what a failed pass said, else what a failed summary
+   * said, else a stuck sync. Only with an engine that can repair; and only shown: nothing here
+   * or anywhere else calls repairWallet() but the user's confirmation.
+   */
+  private offerRepair(): void {
+    const stuck: RepairOffer | null = isStuck(this.stuck, Date.now()) ? { reason: 'stuck', detail: this.stuck!.message } : null;
+    const can = typeof this.engine?.repair === 'function';
+    const next = can ? (this.syncProblem ?? this.summaryProblem ?? stuck) : null;
+    const shown = this.state.repairOffer;
+    if (next?.reason !== shown?.reason || next?.detail !== shown?.detail) this.set({ repairOffer: next });
+  }
+
+  /** A pass of the engine went through: nothing failed passes said stands any more. */
+  private passSucceeded(): void {
+    this.syncProblem = null;
+    this.stuck = null;
+    this.offerRepair();
+  }
+
+  /**
+   * A pass of the engine failed (not a stopped engine). The engine's coded error is an offer at
+   * once. Any other failure only counts towards a stuck sync, and only by the rule of
+   * lib/repair.ts (reviewer D4-R9): the same message, with the wallet at the same place, for at
+   * least 10 passes over at least 30 minutes, while the server answered the tip read, and never a
+   * transport or gRPC-status failure, which a rescan of hours would not cure.
+   *
+   * The wallet's place is its fully scanned height: it stays where it is while nothing gets
+   * scanned, whatever the chain does meanwhile (the tip the wallet knows moves with every block
+   * a failing pass still learns of). Before the first summary, the tip the scan queue knows.
+   */
+  private passFailed(e: unknown, tipAnswered: boolean, queue: QueueReading | null, scanned: number | undefined): void {
+    const repairable = repairableOffer(e);
+    if (repairable) {
+      this.syncProblem = repairable;
+      this.stuck = null;
+    } else {
+      const position = scanned !== undefined ? `scanned ${scanned}` : queue ? `tip ${queue.walletTip}` : null;
+      this.stuck = nextStuckStreak(this.stuck, { message: errorText(e), position, tipAnswered, now: Date.now() });
+    }
+    this.offerRepair();
+  }
+
+  /**
+   * The repair rescan, only ever called because the user confirmed it (audit 2026-11-14, REPAIR):
+   * the engine forgets what it learned from the chain and scans again from the wallet's birthday;
+   * accounts, addresses, the wallet's own sends and their memos stay (ZcashEngine.repair).
+   *
+   * Refused (RepairRefusedError) unless the wallet is open and idle: no payment, a key to save
+   * with, an engine that can repair. The sync loop is stopped and the running pass waited for,
+   * since the engine refuses while anything holds its database. Then the database is exported as
+   * it is, repaired, exported again, and both are stored in one write guarded by the vault's
+   * salt, with the account's id in the metadata (storage.saveRepair): the copy from before stays
+   * until a saved pass reaches the tip (finishRepairRescan). Until then nothing can be spent.
+   *
+   * When the repair or the write fails, nothing stored has changed, the engine is given back the
+   * database from before, the sync loop goes on, and the error is thrown for the screen to show.
+   */
+  async repairWallet(): Promise<void> {
+    if (this.state.phase !== 'ready') throw new RepairRefusedError('the wallet is locked');
+    if (this.stopped) throw new RepairRefusedError('the wallet engine stopped');
+    if (this.state.spending) throw new RepairRefusedError('a payment is running');
+    if (this.repairBusy) throw new RepairRefusedError('a repair is already running');
+    const engine = this.eng;
+    const key = this.key;
+    const salt = this.vaultSalt;
+    const account = this.state.accountId;
+    if (!key || salt === null || account === null) throw new RepairRefusedError('no wallet is open');
+    if (typeof engine.repair !== 'function') throw new RepairRefusedError('this engine cannot repair');
+
+    this.repairBusy = true;
+    this.set({ repairing: true });
+    try {
+      if (this.syncTimer) clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+      await this.passEnded;
+      // In line with the saves (persist): one under way lands first, and one asked for meanwhile
+      // (a fresh address) waits, so no older export is ever written over the repaired database.
+      const stored = this.persisting.then(async () => {
+        // Locked, removed or stopped while waiting (a soft lock reloads once its pass has ended).
+        if (this.state.phase !== 'ready' || this.key !== key || this.stopped) {
+          throw new RepairRefusedError('the wallet was locked meanwhile');
+        }
+        const before = await engine.exportDb();
+        const reset = await this.repairWhenFree(engine);
+        try {
+          const repaired = await engine.exportDb();
+          const [db, copy] = await Promise.all([encryptDb(key, repaired), encryptDb(key, before)]);
+          // Locked or removed meanwhile: like persist(), nothing is written for a wallet that is gone.
+          if (this.key !== key) throw new RepairRefusedError('the wallet was locked meanwhile');
+          if (!(await storage.saveRepair(db, copy, salt, account))) {
+            this.walletGone();
+            throw new Error('the wallet was removed or replaced in another tab');
+          }
+        } catch (e) {
+          await this.undoRepair(engine, before);
+          throw e;
+        }
+        return reset;
+      });
+      this.persisting = stored.catch(() => undefined);
+      const { rescanFrom } = await stored;
+
+      // Stored. What was said about the old data is over; the rescan starts from nothing.
+      this.syncProblem = null;
+      this.summaryProblem = null;
+      this.stuck = null;
+      const queue = queueOf(await this.readProgress());
+      this.set({
+        meta: this.state.meta && { ...this.state.meta, accountId: account },
+        summary: null,
+        dataProblem: null,
+        repairOffer: null,
+        repairRescan: { rescanFrom },
+        unsavedSpend: false,
+        sync: { ...this.state.sync, status: 'starting', error: null, catchUp: null, progress: null, stalled: false, queue },
+      });
+      // No summary until the next pass; History shows what the engine kept.
+      await this.refresh().catch((e) => console.warn('reading the repaired wallet failed', e));
+    } finally {
+      this.repairBusy = false;
+      this.set({ repairing: false });
+      // Whatever happened, the loop goes on (it does nothing for a wallet that is locked or stopped).
+      this.kickSync();
+    }
+  }
+
+  /**
+   * engine.repair(), asked again for a while when the engine says its database is in use
+   * (`code` WalletBusy: nothing was changed). No pass and no payment runs by now, so what holds
+   * it lets go within moments. Any other error, and one that lasts, is thrown.
+   */
+  private async repairWhenFree(engine: ZcashEngine): Promise<{ rescanFrom: number }> {
+    const deadline = Date.now() + REPAIR_BUSY_WAIT_MS;
+    for (;;) {
+      try {
+        return await engine.repair!();
+      } catch (e) {
+        if (!isWalletBusy(e) || Date.now() >= deadline) throw e;
+        await sleep(REPAIR_BUSY_RETRY_MS);
+      }
+    }
+  }
+
+  /**
+   * The engine repaired its database but the result could not be stored: the engine opens the
+   * database from before again, so that what is in memory is what is stored, and no later save
+   * writes a repaired database without its copy. If even that fails the page reloads, which
+   * opens what is stored: the wallet as it was.
+   */
+  private async undoRepair(engine: ZcashEngine, before: Uint8Array): Promise<void> {
+    // Being reloaded already (the wallet is gone, or was locked), or stopped (nothing of a
+    // stopped engine is saved): what is stored is opened next.
+    if (this.key === null || this.stopped) return;
+    try {
+      await engine.open(before);
+    } catch (e) {
+      console.error('could not reopen the wallet database after a failed repair; reloading', e);
+      this.reloadLocked();
+    }
+  }
+
+  /** The rescan after a repair reached the tip and is saved: the database from before is not needed any more. */
+  private async finishRepairRescan() {
+    try {
+      if (this.vaultSalt !== null) await storage.dropRepairBackup(this.vaultSalt);
+      this.set({ repairRescan: null });
+    } catch (e) {
+      // Kept for now; the next pass tries again.
+      console.warn('could not remove the repair copy of the wallet database', e);
+    }
   }
 
   /**
@@ -1346,15 +1655,24 @@ export class WalletController {
   /**
    * The engine's summary of `account`. Every summary the controller reads goes through here
    * (reviewer D2-R7): one that fails for another reason than a stopped engine sets dataProblem
-   * (balances unavailable; persist saves nothing meanwhile), one that works clears it.
+   * (balances unavailable; persist saves nothing meanwhile) and raises the repair offer, one
+   * that works clears both.
    */
   private async readSummary(account: number): Promise<Summary | null> {
     try {
       const summary = await this.eng.summary(account);
       if (this.state.dataProblem) this.set({ dataProblem: null });
+      this.summaryProblem = null;
+      this.offerRepair();
       return summary;
     } catch (e) {
-      if (!(e instanceof EngineStoppedError)) this.set({ dataProblem: { reason: 'summary', message: errorText(e) } });
+      if (!(e instanceof EngineStoppedError)) {
+        this.set({ dataProblem: { reason: 'summary', message: errorText(e) } });
+        // A repair rescan cures amounts no chain holds (the engine says so by its code), and may
+        // cure a summary that fails otherwise: offered either way, never run (REPAIR).
+        this.summaryProblem = repairableOffer(e) ?? { reason: 'summary', detail: errorText(e) };
+        this.offerRepair();
+      }
       throw e;
     }
   }
@@ -1497,6 +1815,9 @@ export class WalletController {
     run: (onStage: (s: SendStage) => void, beforeBroadcast: () => Promise<void>) => Promise<void>,
   ): Promise<void> {
     if (this.state.spending) throw new Error('another payment is still in progress');
+    // Not during a repair (it has the database), nor before its rescan has reached the tip: the
+    // balance is not complete until then, and the engine would catch up inside the spend.
+    if (this.repairBusy || this.state.repairRescan) throw new RepairRescanError();
     this.set({ spending: true });
     this.spendStage = null;
     // The unmined sends from before this one: only a send this spend adds counts as just sent.
