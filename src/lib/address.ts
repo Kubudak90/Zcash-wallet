@@ -179,6 +179,16 @@ export function isShieldedOnlyUnified(raw: string): boolean {
 }
 
 /**
+ * The first candidate that is a shielded-only unified address (isShieldedOnlyUnified), or null.
+ * Receive falls back to it when no fresh address is ready: the wallet's current address
+ * (get_current_address) keeps its transparent receiver, and must never show as the private
+ * one (audit 2026-11-14, L7).
+ */
+export function shieldedFallback(...candidates: (string | null | undefined)[]): string | null {
+  return candidates.find((a): a is string => typeof a === 'string' && isShieldedOnlyUnified(a)) ?? null;
+}
+
+/**
  * Whether a payment to this address can carry a memo. Only shielded
  * receivers take one: a Sapling address, or a unified address with a Sapling
  * or Orchard receiver. Transparent and TEX addresses cannot.

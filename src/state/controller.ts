@@ -26,7 +26,7 @@ import {
   type SyncProgress,
   type ZcashEngine,
 } from '../engine';
-import { isShieldedOnlyUnified } from '../lib/address';
+import { isShieldedOnlyUnified, shieldedFallback } from '../lib/address';
 import { canSpend, nextCheck, type NetworkCheck } from '../lib/network';
 import { storage, type Settings, type WalletMeta } from '../lib/storage';
 import { resendable } from '../lib/resend';
@@ -552,7 +552,8 @@ export class WalletController {
    * opening): a fresh one, never shown before, so payers cannot link their payments
    * through the address. Earlier addresses keep receiving. If none is ready within
    * RECEIVE_WAIT_MS (a sync pass holds the database) the last one shown comes back
-   * instead, marked not fresh; the fresh one then waits for the next opening.
+   * instead, marked not fresh; the fresh one then waits for the next opening. With none shown
+   * yet it rejects, and Receive offers to try again with a new `visit`.
    */
   receiveAddress(visit: object): Promise<ReceiveAddress> {
     let answer = this.receiveVisits.get(visit);
@@ -590,8 +591,11 @@ export class WalletController {
       void this.prepareAddress();
       return { address: got.address, fresh: true };
     }
-    const fallback = this.shownAddress ?? this.state.addresses?.unified;
-    if (!fallback) throw new Error('no address to show');
+    // Only a shielded-only address: the wallet's current one (addresses.unified) keeps its
+    // transparent receiver, so it is not shown as the private address (audit 2026-11-14, L7).
+    // Receive offers to try again instead.
+    const fallback = shieldedFallback(this.shownAddress, this.state.addresses?.unified);
+    if (!fallback) throw new Error('no private address is ready yet');
     return { address: fallback, fresh: false };
   }
 

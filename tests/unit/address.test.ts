@@ -8,6 +8,7 @@ import {
   checkAddress,
   isShieldedOnlyUnified,
   parsePaymentInput,
+  shieldedFallback,
   shortAddress,
   unifiedReceivers,
   unpayableReason,
@@ -257,6 +258,23 @@ describe('isShieldedOnlyUnified', () => {
     ]) {
       expect(isShieldedOnlyUnified(address), address).toBe(false);
     }
+  });
+});
+
+describe('shieldedFallback (audit 2026-11-14, L7)', () => {
+  const WITH_P2PKH = unified([[P2PKH, 20], [ORCHARD, 43]]);
+  const SHIELDED = unified([[SAPLING_RX, 43], [ORCHARD, 43]]);
+
+  it('never offers an address with a transparent receiver', () => {
+    expect(shieldedFallback(null, WITH_P2PKH)).toBeNull();
+    expect(shieldedFallback(WITH_P2PKH, undefined)).toBeNull();
+    expect(shieldedFallback(null, undefined)).toBeNull();
+  });
+
+  it('offers the first shielded-only candidate', () => {
+    expect(shieldedFallback(null, SHIELDED)).toBe(SHIELDED);
+    expect(shieldedFallback(SHIELDED, WITH_P2PKH)).toBe(SHIELDED);
+    expect(shieldedFallback(WITH_P2PKH, SHIELDED)).toBe(SHIELDED);
   });
 });
 

@@ -213,6 +213,8 @@ export const en = {
   'receive.showUnified': 'Back to shielded address',
   'receive.noTransparent': 'This key has no transparent address.',
   'receive.preparing': 'Preparing a new address…',
+  'receive.notReady': 'Celari could not prepare a private address yet. The wallet is probably syncing; try again in a moment.',
+  'receive.retry': 'Try again',
   'receive.freshNote':
     'For your privacy, Celari shows a new address each time you open this screen. Earlier addresses keep working.',
   'receive.previousNote':

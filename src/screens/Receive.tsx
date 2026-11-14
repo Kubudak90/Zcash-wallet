@@ -20,8 +20,11 @@ export function Receive() {
   const [transparent, setTransparent] = useState(false);
   // This opening of the screen: it shows one fresh shielded address, also after a
   // switch to the transparent address and back.
-  const [visit] = useState(() => ({}));
+  const [visit, setVisit] = useState(() => ({}));
   const [shielded, setShielded] = useState<ReceiveAddress | null>(null);
+  // No private address was ready: the wallet's current one carries a transparent receiver and is
+  // never shown in its place (audit 2026-11-14, L7). Trying again is a new opening (visit).
+  const [notReady, setNotReady] = useState(false);
   const kindId = useId();
   // The toggle moves between the panel's two sections, so React mounts a new
   // button; hand focus to it, or it falls to <body>. Also after a click or a
@@ -36,9 +39,13 @@ export function Receive() {
 
   useEffect(() => {
     let current = true;
+    setNotReady(false);
     controller.receiveAddress(visit).then(
       (a) => current && setShielded(a),
-      (e) => console.warn('no shielded address to show', e),
+      (e) => {
+        console.warn('no shielded address to show', e);
+        if (current) setNotReady(true);
+      },
     );
     return () => {
       current = false;
@@ -49,7 +56,7 @@ export function Receive() {
 
   const address = transparent ? addresses.transparent : shielded?.address;
   const label = t(transparent ? 'receive.transparent' : 'receive.unified');
-  const preparing = !transparent && !shielded;
+  const preparing = !transparent && !shielded && !notReady;
   const toggle = (
     <button
       type="button"
@@ -122,8 +129,17 @@ export function Receive() {
                   <span>{t('receive.verifyHint')}</span>
                 </p>
               </>
-            ) : (
+            ) : transparent ? (
               <p className="muted">{t('receive.noTransparent')}</p>
+            ) : (
+              <div className="stack" data-testid="receive-not-ready">
+                <p className="muted">{t('receive.notReady')}</p>
+                <div className="receive-actions">
+                  <button type="button" className="secondary" onClick={() => setVisit({})}>
+                    {t('receive.retry')}
+                  </button>
+                </div>
+              </div>
             )}
             {transparent && <Notice tone="warn">{transparentHelp}</Notice>}
           </div>

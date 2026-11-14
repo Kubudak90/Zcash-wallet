@@ -214,6 +214,8 @@ export const tr: Record<MessageKey, string> = {
   'receive.showUnified': 'Gizli adrese dön',
   'receive.noTransparent': 'Bu anahtarın şeffaf adresi yok.',
   'receive.preparing': 'Yeni bir adres hazırlanıyor…',
+  'receive.notReady': 'Celari henüz gizli bir adres hazırlayamadı. Cüzdan büyük olasılıkla eşitleniyor; biraz sonra tekrar dene.',
+  'receive.retry': 'Tekrar dene',
   'receive.freshNote':
     'Gizliliğin için Celari bu ekranı her açtığında yeni bir adres gösterir. Önceki adreslerin de çalışmaya devam eder.',
   'receive.previousNote':

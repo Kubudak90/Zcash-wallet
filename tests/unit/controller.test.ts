@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  ENGINE_FRESH_UA,
+  ENGINE_FULL_UA,
   PASSWORD,
   memory,
   setupController,
@@ -58,5 +60,29 @@ describe('controller harness', () => {
     await expect(controller.unlock('wrong horse battery')).rejects.toBeInstanceOf(WrongPasswordError);
     expect(h.locks.held).toBe(false);
     expect(writes).toEqual([]);
+  });
+});
+
+describe('Receive (audit 2026-11-14, L7)', () => {
+  it('never falls back to the full address, which carries a transparent receiver', async () => {
+    // No fresh address within RECEIVE_WAIT_MS (a pass holds the database), none shown before,
+    // and the engine's current address keeps its P2PKH receiver.
+    h.engine.nextShieldedAddress.mockImplementation(() => new Promise<string>(() => {}));
+    h.engine.addresses.mockResolvedValue({ unified: ENGINE_FULL_UA, transparent: null });
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await expect(controller.receiveAddress({})).rejects.toThrow(/no private address/);
+  });
+
+  it('falls back to the last fresh address it showed', async () => {
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(await controller.receiveAddress({})).toEqual({ address: ENGINE_FRESH_UA, fresh: true });
+    h.engine.nextShieldedAddress.mockImplementation(() => new Promise<string>(() => {}));
+    // The one asked for after it may have been handed out already; drop it so the next waits.
+    (controller as unknown as { nextAddress: unknown }).nextAddress = null;
+    expect(await controller.receiveAddress({})).toEqual({ address: ENGINE_FRESH_UA, fresh: false });
   });
 });
