@@ -137,6 +137,22 @@ describe('settings read from storage (audit 2026-11-14, L4.1)', () => {
     }
   });
 
+  it('reads what an older build stored, with fewer keys, as it reads today', async () => {
+    const sanitize = await load();
+    // The first release stored lang, serverUrl and autoLockMinutes only (1ffb0a1).
+    expect(sanitize({ lang: 'tr', serverUrl: 'https://lightd.example.com/', autoLockMinutes: 30 })).toEqual({
+      settings: {
+        lang: 'tr',
+        serverUrl: 'https://lightd.example.com',
+        autoLockMinutes: 30,
+        hideBalances: false,
+        historyEnhancement: true,
+      },
+      fixed: ['serverUrl'],
+      invalid: [],
+    });
+  });
+
   it('passes every value the UI can save unchanged', async () => {
     const { sanitizeSettings, AUTO_LOCK_CHOICES } = await import('../../src/lib/settings');
     for (const lang of ['en', 'tr'] as const)
