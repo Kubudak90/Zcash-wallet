@@ -149,7 +149,75 @@ find_push_run() {
 # download_release <run id> <dir>: the run's celari-release artifact, into <dir> (made here).
 download_release() {
   "$GH" run download "$1" -R "$REPO" -n celari-release -D "$2" ||
-    die "could not download celari-release of run $1 (artifacts expire after 90 days: re-run it with gh run rerun $1 -R $REPO, then try again)"
+    die "could not download celari-release of run $1. GitHub keeps an artifact for 90 days (and re-runs a run, gh run rerun $1 -R $REPO, for 30); after that the GitHub Release of the release's tag is the copy that lasts (deploy/release.sh makes it)"
+}
+
+# The copy of a release that lasts (review of the release pipeline, item 5). CI's artifact is
+# gone after 90 days, so deploy/release.sh attaches the two things scripts/verify-live.sh needs
+# to a GitHub Release of the release's signed tag:
+RELEASE_LIST=celari-dist.sha256       # release/celari-dist.sha256 of the artifact, byte for byte
+RELEASE_ARCHIVE=celari-dist.tar.gz    # its dist/
+# Whoever can write to the repository can replace a release's assets, so neither is trusted as
+# it comes: the signed tag's message records the list's SHA-256 (tag_list_sha) and the list
+# must hash to it; the list must carry CI's attestation (verify_attestation), which GitHub
+# keeps without a time limit; and the archive's dist/ must be exactly what the list says
+# (check_release_tree).
+
+# tag_list_sha <tag>: the SHA-256 of release/celari-dist.sha256 that the tag's message records,
+# once and only once. Check the tag first (tag_signed).
+tag_list_sha() {
+  local sums
+  sums="$(git -C "$ROOT" cat-file tag "refs/tags/$1" | sed -n 's/^release\/celari-dist\.sha256: \([0-9a-f]\{64\}\)$/\1/p')"
+  [ "${#sums}" = 64 ] || return 1
+  printf '%s\n' "$sums"
+}
+
+# pack_release <artifact dir> <assets dir>: the two assets, made from a checked artifact, and
+# unpacked again to see that they give the same dist/.
+pack_release() {
+  local a="$1" out="$2"
+  mkdir -p "$out"
+  cp "$a/release/celari-dist.sha256" "$out/$RELEASE_LIST"
+  # ustar and no AppleDouble entries: the same members whichever tar reads it.
+  COPYFILE_DISABLE=1 tar --format=ustar -czf "$out/$RELEASE_ARCHIVE" -C "$a" dist || die "could not pack dist/"
+  unpack_release "$out" "$out.check"
+  hash_list "$out.check/dist" | cmp -s - "$out/$RELEASE_LIST" || die "$RELEASE_ARCHIVE does not unpack to the dist/ of the list"
+  rm -rf "$out.check"
+}
+
+# publish_release <tag> <assets dir> <notes file>: pushes the tag and makes its GitHub Release
+# with the two assets. --verify-tag: without it gh would make a missing tag itself, unsigned.
+publish_release() {
+  git -C "$ROOT" push --quiet origin "refs/tags/$1" || { say "git push origin $1 failed"; return 1; }
+  "$GH" release create "$1" -R "$REPO" --verify-tag --title "$1" --notes-file "$3" "$2/$RELEASE_LIST" "$2/$RELEASE_ARCHIVE" >&2 ||
+    { say "gh release create $1 failed"; return 1; }
+}
+
+# fetch_release <tag> <assets dir>: the two assets of the tag's GitHub Release; fails if there
+# is no such release or it lacks one of them.
+fetch_release() {
+  "$GH" release download "$1" -R "$REPO" -p "$RELEASE_LIST" -p "$RELEASE_ARCHIVE" -D "$2" >/dev/null 2>&1 || return 1
+  local f
+  for f in "$2/$RELEASE_LIST" "$2/$RELEASE_ARCHIVE"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  done
+}
+
+# unpack_release <assets dir> <artifact dir>: lays the assets out as CI's artifact is (dist/ and
+# release/celari-dist.sha256), for check_release_tree. The archive is judged by its listing
+# before anything is unpacked: regular files and directories under dist/ only, so nothing can
+# land outside <artifact dir>, by a path or through a link.
+unpack_release() {
+  local assets="$1" a="$2" names kinds outside
+  names="$(tar -tzf "$assets/$RELEASE_ARCHIVE" 2>/dev/null)" &&
+    kinds="$(tar -tvzf "$assets/$RELEASE_ARCHIVE" 2>/dev/null | cut -c 1 | LC_ALL=C sort -u | tr -d '\n')" ||
+    die "$RELEASE_ARCHIVE of the release cannot be read"
+  outside="$(awk '$0 !~ /^dist(\/|$)/ || $0 ~ /(^|\/)\.\.(\/|$)/' <<<"$names")"
+  [ -n "$names" ] && [ -z "$outside" ] && [[ "$kinds" =~ ^[d-]+$ ]] ||
+    die "$RELEASE_ARCHIVE of the release may hold only regular files and directories under dist/; it holds entry types '$kinds'$(printf '%s' "${outside:+ and: $outside}" | tr '\n' ' ' | cat -v)"
+  mkdir -p "$a/release"
+  tar -xzf "$assets/$RELEASE_ARCHIVE" -C "$a" || die "$RELEASE_ARCHIVE of the release could not be unpacked"
+  cp "$assets/$RELEASE_LIST" "$a/release/celari-dist.sha256"
 }
 
 # verify_attestation <list file> <commit>: the list was signed by this repository's CI workflow,

@@ -147,7 +147,7 @@ printf '#!/bin/sh\necho "$0 $*" >>"$FAKE/old-name-used"\nexit 96\n' >"$tmp/bin/o
 chmod +x "$tmp/bin/"*
 export CELARI_TEST_STANDINS=1 CELARI_TEST_GH="$tmp/bin/fake-gh" CELARI_TEST_CF_API="$tmp/bin/fake-cf-api" \
   CELARI_TEST_R2="$tmp/bin/fake-r2" CELARI_TEST_CURL="$tmp/bin/fake-curl" CELARI_TEST_NPM="$tmp/bin/fake-npm" \
-  CELARI_TEST_WRANGLER="$tmp/bin/fake-wrangler" CLOUDFLARE_ACCOUNT_ID=acct FAKE="$tmp/fake"
+  CELARI_TEST_WRANGLER="$tmp/bin/fake-wrangler" CLOUDFLARE_ACCOUNT_ID=acct FAKE="$tmp/fake" FAKE_ORIGIN="$tmp/origin.git"
 export GH="$tmp/bin/old-name" CURL="$tmp/bin/old-name" CF_API="$tmp/bin/old-name" R2="$tmp/bin/old-name" \
   NPM="$tmp/bin/old-name" WRANGLER="$tmp/bin/old-name"
 
@@ -223,6 +223,12 @@ C="$(git -C "$R" rev-parse HEAD)"
 PREV="$(git -C "$R" rev-parse HEAD^)"
 git clone -q --bare "$R" "$tmp/origin.git"
 git -C "$R" remote add origin "$tmp/origin.git"
+# origin refuses pushes while $FAKE/push_fail exists (a protected tag, no permission).
+cat >"$tmp/origin.git/hooks/pre-receive" <<'EOF'
+#!/bin/sh
+[ ! -e "$FAKE/push_fail" ] || { echo "push declined: protected tag" >&2; exit 1; }
+EOF
+chmod +x "$tmp/origin.git/hooks/pre-receive"
 git -C "$R" fetch -q origin
 git -C "$R" config gpg.format ssh
 git -C "$R" config user.signingkey "$tmp/key"
@@ -354,6 +360,20 @@ check "(k) ... and names the run, the list's hash and the versions" bash -c '
     grep -q "Worker version: 22222222" <<<"$m" && grep -q "Previous version: 11111111" <<<"$m"' _ "$R" "$TAG" "$FAKE/gh/signed_list"
 check "(k) ... it points at the released commit" test "$(git -C "$R" rev-parse "$TAG^{commit}")" = "$C"
 check "(k) ... no test tag left behind" test -z "$(git -C "$R" tag --list 'celari-release-signing-test-*')"
+# Review item 5: the copy of the release that outlasts CI's artifact.
+released="$FAKE/gh/releases/$TAG"
+check "(5) the signed tag was pushed to origin" test "$(git -C "$tmp/origin.git" rev-parse "refs/tags/$TAG")" = "$(git -C "$R" rev-parse "refs/tags/$TAG")"
+check "(5) a GitHub Release of the tag, only if the tag is on origin (--verify-tag), with the list and the archive" \
+  grep -q -x -E -- "gh release create $TAG -R Kubudak90/Zcash-wallet --verify-tag --title $TAG --notes-file [^ ]+ [^ ]+/celari-dist\.sha256 [^ ]+/celari-dist\.tar\.gz" "$FAKE/calls"
+check "(5) ... GitHub made no tag of its own" test ! -e "$FAKE/gh/tags-made-by-github"
+check "(5) ... after the deploy" bash -c '[ "$(grep -n -E "^(wrangler deploy --message|gh release create) " "$1" | cut -d : -f 2 | cut -d " " -f 1 | tr "\n" " ")" = "wrangler gh " ]' _ "$FAKE/calls"
+check "(5) ... its celari-dist.sha256 is the signed list, whose SHA-256 the tag records" bash -c '
+  cmp -s "$1/celari-dist.sha256" "$2" && git -C "$3" tag -l --format="%(contents)" "$4" | grep -q -x "release/celari-dist.sha256: $(sha256sum "$1/celari-dist.sha256" | cut -c 1-64)"' _ "$released" "$FAKE/gh/signed_list" "$R" "$TAG"
+check "(5) ... its celari-dist.tar.gz unpacks to dist/ exactly as the list says" bash -c '
+  mkdir "$2" && tar -xzf "$1/celari-dist.tar.gz" -C "$2" && [ "$(ls -A "$2")" = dist ] &&
+    (cd "$2/dist" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | cmp -s - "$1/celari-dist.sha256"' _ "$released" "$tmp/unpacked-j"
+check "(5) ... the notes name the commit, the run and the list's SHA-256" bash -c 'grep -q "Commit: $2" "$1" && grep -q "actions/runs/901" "$1" && grep -q "$(sha256sum "$3" | cut -c 1-64)" "$1"' _ "$released.notes" "$C" "$FAKE/gh/signed_list"
+check "(5) ... the summary gives the release, not a push left to do" bash -c 'grep -q -E "Signed tag: +$2; pushed; GitHub Release https://github.com/Kubudak90/Zcash-wallet/releases/tag/$2" "$1" && ! grep -q "git push" "$1"' _ "$tmp/last-output" "$TAG"
 check "(7) ... the release tag is the only tag ref the run ever made" test "$(grep '^refs/tags/' "$FAKE/ref-updates" | LC_ALL=C sort -u)" = "refs/tags/$TAG"
 
 check "(j) ... GH, CURL, CF_API, R2, NPM and WRANGLER in the environment were not used" test ! -e "$FAKE/old-name-used"
@@ -434,6 +454,7 @@ check "(l) ... the two requests to the live site have a time limit" test "$(grep
 check "(i3) --dry-run: ... no upload" no_put
 check "(i3) --dry-run: ... no deploy, but a bundle" bash -c 'grep -q "^wrangler deploy --dry-run" "$1" && ! grep -q "^wrangler deploy --message" "$1"' _ "$FAKE/calls"
 check "(i3) --dry-run: ... no tag" test -z "$(git -C "$R" tag --list "$TAG")"
+check "(5) --dry-run: ... nothing pushed, no GitHub Release" bash -c '! grep -q "^gh release" "$1" && [ -z "$(git -C "$2" tag --list "$3")" ] && [ ! -e "$4" ]' _ "$FAKE/calls" "$tmp/origin.git" "$TAG" "$FAKE/gh/releases"
 
 fresh
 expect 1 "(a) a commit that is not on main" "not on origin/main" release "$SIDE"
@@ -458,6 +479,7 @@ check "(3) ... it gives the rollback command" grep -q -x -E " +roll back: +deplo
 check "(3) ... and how to finish instead" grep -q -E "or finish: .*deploy/release\.sh $C again" "$tmp/last-output"
 check "(3) ... not tagged, and it says so" bash -c 'grep -q "NOT tagged, and must not be tagged by hand" "$1"' _ "$tmp/last-output"
 check "(3) ... no tag" no_tag
+check "(5) ... and no GitHub Release" bash -c '! grep -q "^gh release" "$1" && [ ! -e "$2" ]' _ "$FAKE/calls" "$FAKE/gh/releases"
 fresh
 echo fail-unreadable >"$FAKE/wrangler-mode"
 expect 1 "(3) wrangler deploy fails and the live version cannot be read: it says that, not a guess" "what is live now could not be read" release "$C"
@@ -470,6 +492,42 @@ fresh
 echo other-version >"$FAKE/wrangler-mode"
 expect 1 "(3) wrangler reports one version and Cloudflare serves another: stopped" "wrangler reported version $V2, but Cloudflare says the live version is '33333333-" release "$C"
 check "(3) ... no tag" no_tag
+
+# Review item 5: publishing fails after the deploy and the tag. The release stands; the step
+# is run again by itself, with every check of the build again.
+fresh
+touch "$FAKE/gh/release_fail"
+expect 1 "(5) the GitHub Release cannot be made: the deploy and the tag stand, and it says how to publish" "NOT PUBLISHED .*deploy/release\.sh --publish $TAG" release "$C"
+check "(5) ... the summary was printed: version, rollback" grep -q -E "^ +Roll back: +deploy/release\.sh --rollback $V1" "$tmp/last-output"
+check "(5) ... the tag exists and is on origin" bash -c '[ "$(git -C "$1" rev-parse "refs/tags/$3")" = "$(git -C "$2" rev-parse "refs/tags/$3")" ]' _ "$R" "$tmp/origin.git" "$TAG"
+rm "$FAKE/gh/release_fail"
+expect 0 "(5) --publish <tag>: the release is made" "^Published $TAG: https://github.com/Kubudak90/Zcash-wallet/releases/tag/$TAG" release --publish "$TAG"
+check "(5) ... with the signed list and the archive" bash -c 'cmp -s "$1/celari-dist.sha256" "$2" && [ -s "$1/celari-dist.tar.gz" ]' _ "$FAKE/gh/releases/$TAG" "$FAKE/gh/signed_list"
+check "(5) ... after the attestation was verified again" test "$(grep -c "^gh attestation verify .*--source-digest $C " "$FAKE/calls")" = 2
+check "(5) ... one deploy in all, no second tag" bash -c '[ "$(grep -c "^wrangler deploy --message" "$1")" = 1 ] && [ "$(git -C "$2" tag --list "$3*")" = "$3" ]' _ "$FAKE/calls" "$R" "$TAG"
+expect 1 "(5) --publish again: GitHub has the release already, and it says to look at it" "was not published .*gh release view $TAG" release --publish "$TAG"
+
+fresh
+touch "$FAKE/push_fail"
+expect 1 "(5) the tag cannot be pushed: the deploy and the tag stand, and it says how to publish" "NOT PUBLISHED .*deploy/release\.sh --publish $TAG" release "$C"
+check "(5) ... no GitHub Release was asked for (gh would have made the tag itself)" bash -c '! grep -q "^gh release" "$1"' _ "$FAKE/calls"
+check "(5) ... the tag is not on origin" test -z "$(git -C "$tmp/origin.git" tag --list "$TAG")"
+rm "$FAKE/push_fail"
+expect 0 "(5) --publish <tag> --dry-run: checks, pushes nothing" "a real run would push $TAG and make its GitHub Release" release --publish "$TAG" --dry-run
+check "(5) ... nothing pushed, no GitHub Release" bash -c '! grep -q "^gh release" "$1" && [ -z "$(git -C "$2" tag --list "$3")" ]' _ "$FAKE/calls" "$tmp/origin.git" "$TAG"
+# The build CI holds now is not the one the tag records.
+printf 'console.log("another build")\n' >"$FAKE/gh/artifact/dist/assets/index-AAAAAAAA.js"
+relist
+expect 1 "(5) --publish: CI's list is not the one whose SHA-256 the tag records" "the signed tag $TAG records [0-9a-f]{64}\. This is not the build that was released" release --publish "$TAG"
+check "(5) ... nothing pushed, no GitHub Release" bash -c '! grep -q "^gh release" "$1" && [ -z "$(git -C "$2" tag --list "$3")" ]' _ "$FAKE/calls" "$tmp/origin.git" "$TAG"
+
+fresh
+expect 1 "(5) --publish of a tag that is not a signed release tag" "not a release tag signed, under this name" release --publish no-such-tag
+tag_at 2026-11-12 -a -m "unsigned" app-2026-11-12-unsigned "$C"
+expect 1 "(5) --publish of an unsigned app-* tag" "app-2026-11-12-unsigned is not a release tag signed" release --publish app-2026-11-12-unsigned
+check "(5) ... nothing pushed, no GitHub Release" bash -c '! grep -q "^gh release" "$1" 2>/dev/null && [ -z "$(git -C "$2" tag --list app-2026-11-12-unsigned)" ]' _ "$FAKE/calls" "$tmp/origin.git"
+expect 1 "(5) --publish of the last release's tag, whose message records no list" "does not record the SHA-256 of release/celari-dist.sha256" release --publish "$BASE"
+expect 2 "(5) --publish together with a commit: usage" "deploy/release.sh --publish <tag>" release "$C" --publish "$BASE"
 
 # Review item 12: rolling back with the pinned wrangler (the documented way was npx wrangler).
 version_known() { cfput "accounts/acct/workers/scripts/celari-app/versions/$1" "{\"success\": true, \"result\": {\"id\": \"$1\"}}"; }

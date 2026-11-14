@@ -10,10 +10,15 @@
 #                       commit the attestation was made for ($FAKE/gh/attest_commit) does not verify
 #   run download        only `<run> -R <repository> -n celari-release -D <dir>`
 #   api .../jobs        without filter=latest, the jobs of every attempt ($FAKE/gh/jobs.all)
+#   release create      as GitHub does it: without --verify-tag a tag that origin ($FAKE_ORIGIN,
+#                       a bare repository) lacks is made there, unsigned, and noted in
+#                       $FAKE/gh/tags-made-by-github; with it, the call fails
+#   release download    only `<tag> -R <repository> -p <name> -p <name> -D <dir>`
 #
 # $FAKE/gh holds: runs (the run list, as the --jq of find_push_run prints it), jobs and
 # jobs.<run id> (name, conclusion), jobs.all, artifact/ (the celari-release artifact; absent
-# once it expired), signed_list (the bytes CI attested), attest_commit, attest_fail.
+# once it expired), signed_list (the bytes CI attested), attest_commit, attest_fail,
+# releases/<tag>/ (the assets of a GitHub Release; <tag>.notes its text), release_fail.
 set -u
 REPO=Kubudak90/Zcash-wallet
 G="$FAKE/gh"
@@ -62,6 +67,42 @@ case "${1:-} ${2:-}" in
       echo "verification failed" >&2
       exit 1
     }
+    ;;
+  "release create")
+    tag="${3:-}"
+    [ "${4:-} ${5:-}" = "-R $REPO" ] || unexpected "$@"
+    all=("$@")
+    verify=0 notes="" assets=()
+    i=5
+    while [ "$i" -lt "$#" ]; do
+      case "${all[i]}" in
+        --verify-tag) verify=1 ;;
+        --title) i=$((i + 1)) ;;
+        --notes-file) i=$((i + 1)); notes="${all[i]}" ;;
+        -*) unexpected "$@" ;;
+        *) assets+=("${all[i]}") ;;
+      esac
+      i=$((i + 1))
+    done
+    [ ! -e "$G/releases/$tag" ] || { echo "a release with the same tag name already exists: $tag" >&2; exit 1; }
+    if ! git -C "$FAKE_ORIGIN" rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+      [ "$verify" = 0 ] || { echo "tag $tag doesn't exist in the repo $REPO, aborting due to --verify-tag flag" >&2; exit 1; }
+      git -C "$FAKE_ORIGIN" tag "$tag" main
+      echo "$tag" >>"$G/tags-made-by-github"
+    fi
+    [ ! -f "$G/release_fail" ] || { echo "HTTP 403: Resource not accessible by personal access token" >&2; exit 1; }
+    mkdir -p "$G/releases/$tag"
+    for f in ${assets[@]+"${assets[@]}"}; do cp "$f" "$G/releases/$tag/" || exit 1; done
+    [ -z "$notes" ] || cp "$notes" "$G/releases/$tag.notes"
+    echo "https://github.com/$REPO/releases/tag/$tag"
+    ;;
+  "release download")
+    [ "$#" = 11 ] && [ "$4 $5 $6 $8 ${10}" = "-R $REPO -p -p -D" ] || unexpected "$@"
+    [ -d "$G/releases/$3" ] || { echo "release not found" >&2; exit 1; }
+    mkdir -p "${11}"
+    for n in "$7" "$9"; do
+      cp "$G/releases/$3/$n" "${11}/" 2>/dev/null || { echo "no assets match the file pattern $n" >&2; exit 1; }
+    done
     ;;
   *) unexpected "$@" ;;
 esac

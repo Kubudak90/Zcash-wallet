@@ -4,6 +4,7 @@
 #
 #   deploy/release.sh <commit> [--dry-run] [--accept-config-change]
 #   deploy/release.sh --rollback <version id> [--dry-run]    back to an earlier version of the Worker
+#   deploy/release.sh --publish <tag> [--dry-run]            step 8 again, for a release whose step 8 failed
 #   deploy/release.sh --show-live            the live Worker's settings (read-only), for wrangler.toml
 #
 # In order, stopping at the first refusal:
@@ -30,7 +31,11 @@
 #     Worker of <commit> with site/ (dist/ without the files over 25 MiB) and deploys it; it
 #     prints the new version, the previous one and the rollback command; then the signed tag
 #     app-<date>-<short sha> (with -2, -3, ... for another release of the commit on the same
-#     day; pushing it is yours).
+#     day), whose message records the SHA-256 of release/celari-dist.sha256.
+#  8. The copy that lasts: the tag is pushed, and a GitHub Release of it gets the hash list and
+#     dist/ (celari-dist.sha256, celari-dist.tar.gz). CI's artifact expires after 90 days;
+#     scripts/verify-live.sh then checks the site against these, and trusts them only as far
+#     as the signed tag's hash, the attestation and the list go (deploy/lib.sh).
 #     If wrangler fails, it asks Cloudflare which version is live and says so: a deploy that
 #     fails after its upload has changed the live version, and such a release gets no tag.
 # --rollback runs `wrangler rollback <version id>` with the same pinned wrangler (the lockfile of
@@ -54,7 +59,7 @@ usage() {
   exit 2
 }
 
-commit_arg="" dry=0 accept=0 show=0 rollback=""
+commit_arg="" dry=0 accept=0 show=0 rollback="" publish=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1 ;;
@@ -63,6 +68,11 @@ while [ "$#" -gt 0 ]; do
     --rollback)
       [ "$#" -ge 2 ] || usage
       rollback="$2"
+      shift
+      ;;
+    --publish)
+      [ "$#" -ge 2 ] || usage
+      publish="$2"
       shift
       ;;
     -*) usage ;;
@@ -127,10 +137,56 @@ release_of() {
   done < <(release_tags)
 }
 
+# release_notes <tag> <commit> <run id> <SHA-256 of the list>: the text of the GitHub Release.
+release_notes() {
+  cat <<NOTES
+Release of $2 to https://app.celariwallet.com.
+
+- Commit: $2
+- CI run: https://github.com/$REPO/actions/runs/$3
+- \`$RELEASE_LIST\`: the SHA-256 of every file of the build (\`release/celari-dist.sha256\` of the run's \`celari-release\` artifact). CI signed it with a build provenance attestation, and the signed tag \`$1\` records its SHA-256: \`$4\`
+- \`$RELEASE_ARCHIVE\`: that build (\`dist/\`).
+
+\`scripts/verify-live.sh\` checks the live site against these, after checking them: the tag's signature, the list's hash against the tag, the attestation, and \`dist/\` against the list.
+NOTES
+}
+
+## --publish <tag>: step 8 by itself, for a release that was deployed and tagged but whose tag
+## could not be pushed or whose GitHub Release could not be made. Everything is checked again.
+if [ -n "$publish" ]; then
+  [ -z "$commit_arg" ] && [ "$accept" = 0 ] && [ -z "$rollback" ] || usage
+  need_tools tar
+  git -C "$ROOT" fetch --quiet --tags origin main || die "git fetch --tags origin main failed"
+  same_as origin/main deploy/release.sh deploy/lib.sh ||
+    refuse "deploy/release.sh or deploy/lib.sh of this checkout is not origin/main's: run it from a clean checkout of origin/main (git diff origin/main -- deploy/)"
+  main_signers "$work/main_signers"
+  tag_signed "$publish" "$work/main_signers" ||
+    die "$publish is not a release tag signed, under this name, by a key in .github/allowed_signers of origin/main"
+  commit="$(git -C "$ROOT" rev-parse "$publish^{commit}")"
+  git -C "$ROOT" merge-base --is-ancestor "$commit" origin/main || die "$publish is at $commit, which is not on origin/main"
+  list_sha="$(tag_list_sha "$publish")" || die "the message of $publish does not record the SHA-256 of release/celari-dist.sha256 (one line)"
+  need_gh_attestation
+  run="$(find_push_run "$commit")"
+  download_release "$run" "$work/a"
+  list="$work/a/release/celari-dist.sha256"
+  [ -f "$list" ] && [ ! -L "$list" ] || die "the artifact has no release/celari-dist.sha256"
+  [ "$(sha256_of "$list")" = "$list_sha" ] ||
+    die "release/celari-dist.sha256 of CI run $run hashes to $(sha256_of "$list"); the signed tag $publish records $list_sha. This is not the build that was released"
+  verify_attestation "$list" "$commit"
+  check_release_tree "$work/a" "$commit"
+  [ "$dry" = 0 ] || dry_run_ends "a real run would push $publish and make its GitHub Release"
+  pack_release "$work/a" "$work/assets"
+  release_notes "$publish" "$commit" "$run" "$list_sha" >"$work/notes"
+  publish_release "$publish" "$work/assets" "$work/notes" ||
+    die "$publish was not published (above). If GitHub already has a release or a draft of that name, look at it (gh release view $publish -R $REPO), delete it if it is incomplete, and run this again"
+  echo "Published $publish: https://github.com/$REPO/releases/tag/$publish ($RELEASE_LIST, $RELEASE_ARCHIVE)"
+  exit 0
+fi
+
 ## --rollback: an earlier version of the Worker, with the pinned wrangler (review item 12; the
 ## documented way was an unpinned `npx wrangler`).
 if [ -n "$rollback" ]; then
-  [ -z "$commit_arg" ] && [ "$accept" = 0 ] || usage
+  [ -z "$commit_arg" ] && [ "$accept" = 0 ] && [ -z "$publish" ] || usage
   [[ "$rollback" =~ $VERSION_ID ]] || die "$rollback is not a Worker version id (a release prints it as 'Previous version', and its tag names it)"
   need_tools npm
   git -C "$ROOT" fetch --quiet --tags origin main || die "git fetch --tags origin main failed"
@@ -345,6 +401,7 @@ while IFS=$'\t' read -r path size sum; do
 done <<<"$engines_tsv"
 
 ## 7. Bundle, deploy, tag.
+need_tools tar
 pinned_wrangler "$d"
 (cd "$d" && "$WRANGLER" deploy --dry-run --outdir "$work/bundle" >&2) || die "wrangler could not bundle the Worker"
 
@@ -383,7 +440,9 @@ elif [ "$now" != "$version" ]; then
   die "wrangler reported version $version, but Cloudflare says the live version is '$now' (it was $previous). $not_tagged Look at deploy/release.sh --show-live; to go back: deploy/release.sh --rollback $previous"
 fi
 
-git -C "$ROOT" tag -s "$tag" "$commit" -F - <<MSG || die "deployed $version, but the tag could not be made (make it by hand)"
+# The tag's message is what scripts/verify-live.sh later trusts: the SHA-256 of the hash list
+# (review item 5), next to the run and the versions.
+cat >"$work/tag-message" <<MSG
 Release $short to app.celariwallet.com
 
 Commit: $commit
@@ -392,6 +451,23 @@ release/celari-dist.sha256: $list_sha
 Worker version: $version
 Previous version: $previous
 MSG
+if ! git -C "$ROOT" tag -s "$tag" "$commit" -F "$work/tag-message"; then
+  say "Version $version of $commit is deployed, but git could not make the signed tag $tag."
+  say "Make it yourself (git tag -s $tag $commit) with exactly this message, then run deploy/release.sh --publish $tag:"
+  cat "$work/tag-message" >&2
+  exit 1
+fi
+
+## 8. The copy that lasts: the tag on origin, and a GitHub Release of it with the list and dist/.
+pack_release "$work/a" "$work/assets"
+release_notes "$tag" "$commit" "$run" "$list_sha" >"$work/notes"
+if publish_release "$tag" "$work/assets" "$work/notes"; then
+  published="pushed; GitHub Release https://github.com/$REPO/releases/tag/$tag
+                    ($RELEASE_LIST and $RELEASE_ARCHIVE: what verify-live checks the site
+                    against once CI's artifact has expired, after 90 days)"
+else
+  published="NOT PUBLISHED (the error is above); run: deploy/release.sh --publish $tag"
+fi
 
 cat <<DONE
 Deployed $commit (CI run $run) to $origin.
@@ -402,6 +478,9 @@ Deployed $commit (CI run $run) to $origin.
                     custom domains, workers_dev, preview_urls, logpush or observability (unchanged
                     here unless --accept-config-change was given). R2 objects stay, so the
                     previous version still finds its engine.
-  Signed tag:       $tag; publish it with: git push origin $tag
-  Then check:       the verify-live workflow (Run workflow), or scripts/verify-live.sh --commit $commit
+  Signed tag:       $tag; $published
+  Then check:       the verify-live workflow (Run workflow), or scripts/verify-live.sh
 DONE
+case "$published" in
+  NOT*) die "the release is deployed and tagged, but its tag is not pushed or has no GitHub Release yet: deploy/release.sh --publish $tag" ;;
+esac

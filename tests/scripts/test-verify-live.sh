@@ -2,7 +2,8 @@
 # Checks scripts/verify-live.sh (audit 2026-11-14, H1.5; reviewer R9) in a throwaway repository,
 # with a stand-in gh and a stand-in curl that plays the live site from a directory the way
 # Cloudflare's static assets do (auto-trailing-slash: /404.html answers 307 to /404). No network.
-# Needs bash >= 4.4, git, jq, node, ssh-keygen.
+# Needs bash >= 4.4, git, jq, node, ssh-keygen, tar, and python3 for the cases with crafted
+# archives (skipped, and said, without it).
 #
 # Usage: tests/scripts/test-verify-live.sh     (exit status 0 only if every case passes)
 set -uo pipefail
@@ -65,7 +66,7 @@ for real in gh curl; do
   printf '#!/bin/sh\necho "the real %s was called: $*" >&2\nprintf "real-%s %%s\\n" "$*" >>"$FAKE/calls"\nexit 97\n' "$real" "$real" >"$tmp/bin/$real"
 done
 chmod +x "$tmp/bin/"*
-export CELARI_TEST_STANDINS=1 CELARI_TEST_GH="$tmp/bin/fake-gh" CELARI_TEST_CURL="$tmp/bin/fake-curl" FAKE="$tmp/fake"
+export CELARI_TEST_STANDINS=1 CELARI_TEST_GH="$tmp/bin/fake-gh" CELARI_TEST_CURL="$tmp/bin/fake-curl" FAKE="$tmp/fake" FAKE_ORIGIN="$tmp/origin.git"
 # The names the stand-ins had before (review item 9) are not read: these would fail every case.
 export GH=false CURL=false
 
@@ -103,19 +104,40 @@ git -C "$R" init -q
 git -C "$R" add -A
 git -C "$R" commit -q -m release
 C="$(git -C "$R" rev-parse HEAD)"
+T="app-2026-11-14-${C:0:7}"
 git -C "$R" config gpg.format ssh
 git -C "$R" config user.signingkey "$tmp/key"
-git -C "$R" tag -s -m "Release" app-2026-11-14-"${C:0:7}"
 git clone -q --bare "$R" "$tmp/origin.git"
 git -C "$R" remote add origin "$tmp/origin.git"
 
-# fresh: the artifact of $D as CI signs it, and a site that serves exactly that.
+# retag <-s|-a> <message> [<name>]: the only app-* tag, here and on origin, is this one of $C.
+retag() {
+  local repo t
+  for repo in "$R" "$tmp/origin.git"; do
+    for t in $(git -C "$repo" tag --list 'app-*'); do git -C "$repo" tag -d "$t" >/dev/null; done
+  done
+  GIT_COMMITTER_DATE=2026-11-14T12:00:00Z git -C "$R" tag "$1" -m "$2" "${3:-$T}" "$C"
+  git -C "$R" push -q origin "refs/tags/${3:-$T}"
+}
+# release_message <SHA-256 of the list>: the tag message deploy/release.sh writes.
+release_message() {
+  printf 'Release %s to app.celariwallet.com\n\nCommit: %s\nCI run: https://github.com/Kubudak90/Zcash-wallet/actions/runs/901\nrelease/celari-dist.sha256: %s\nWorker version: 22222222-2222-4222-8222-222222222222\nPrevious version: 11111111-1111-4111-8111-111111111111\n' "${C:0:12}" "$C" "$1"
+}
+list_sha() { sha256sum "$FAKE/gh/signed_list" | cut -c 1-64; }
+
+# fresh: a release of $D as deploy/release.sh leaves it (the signed tag whose message records
+# the SHA-256 of the hash list; a GitHub Release of it with the list and dist/ as a tar.gz),
+# CI's run and artifact of it, and a site that serves exactly that.
 fresh() {
   rm -rf "$FAKE"
-  mkdir -p "$FAKE/gh/artifact/release" "$FAKE/override"
+  mkdir -p "$FAKE/gh/artifact/release" "$FAKE/gh/releases/$T" "$FAKE/override"
   cp -R "$D" "$FAKE/gh/artifact/dist"
   (cd "$D" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$FAKE/gh/artifact/release/celari-dist.sha256"
   cp "$FAKE/gh/artifact/release/celari-dist.sha256" "$FAKE/gh/signed_list"
+  cp "$FAKE/gh/signed_list" "$FAKE/gh/releases/$T/celari-dist.sha256"
+  COPYFILE_DISABLE=1 tar -czf "$FAKE/gh/releases/$T/celari-dist.tar.gz" -C "$tmp" dist
+  git -C "$R" config user.signingkey "$tmp/key"
+  retag -s "$(release_message "$(list_sha)")"
   printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n' "$C" >"$FAKE/gh/runs"
   printf '%s\n' "$C" >"$FAKE/gh/attest_commit"
   printf 'Typecheck, unit and UI tests\tsuccess\nEngine dependencies (advisories, sources, licences)\tsuccess\nBuild WebZjs from source, production build, mainnet smoke test\tsuccess\nAttest the release hash list\tsuccess\n' >"$FAKE/gh/jobs"
@@ -132,6 +154,8 @@ expect() {
   shift 3
   out="$("$@" 2>&1)"
   got=$?
+  # For checks of more of what the case printed.
+  printf '%s\n' "$out" >"$tmp/last-output"
   if [ "$got" = "$want" ] && { [ -z "$pat" ] || grep -q -E -- "$pat" <<<"$out"; }; then
     echo "ok      $name"
     passed=$((passed + 1))
@@ -155,6 +179,10 @@ check() {
 
 fresh
 expect 0 "(a) the site serves the signed build of the newest signed tag" "^ok: https://app.celariwallet.com serves" verify
+# Review item 5: the build comes from the GitHub Release of the tag, which lasts.
+check "(5) ... the build is the GitHub Release's, CI's artifact was not asked for" bash -c '
+  grep -q -x -E "gh release download $2 -R Kubudak90/Zcash-wallet -p celari-dist\.sha256 -p celari-dist\.tar\.gz -D [^ ]+" "$1" && ! grep -q -E "^gh (run download|api) " "$1"' _ "$FAKE/calls" "$T"
+check "(5) ... and it says so" grep -q "^GitHub Release $T: the signed list verifies and matches its dist/" "$tmp/last-output"
 check "(a) ... every listed file but _headers was fetched" test "$(grep -c '^curl ' "$FAKE/calls")" = "$(($(wc -l <"$FAKE/gh/signed_list") - 1))"
 check "(e) ... gh attestation verify was asked for this repository, ci.yml, refs/heads/main, the commit, GitHub's runners" \
   grep -q -x -E -- "gh attestation verify [^ ]+/celari-dist\.sha256 -R Kubudak90/Zcash-wallet --signer-workflow Kubudak90/Zcash-wallet/\.github/workflows/ci\.yml --source-ref refs/heads/main --source-digest $C --deny-self-hosted-runners" "$FAKE/calls"
@@ -170,6 +198,100 @@ check "... before anything was called" test ! -e "$FAKE/calls"
 
 fresh
 expect 0 "(a) with --commit" "serves the signed build of $C" verify --commit "$C"
+check "(5) ... the commit's signed release tag and its GitHub Release are used" bash -c 'grep -q "^commit $2 (--commit; signed tag $3)" "$1" && grep -q "^GitHub Release $3: " "$1"' _ "$tmp/last-output" "$C" "$T"
+
+# Review item 5: CI's artifact is deleted after 90 days; the release must still be checkable.
+fresh
+rm -rf "$FAKE/gh/artifact"
+: >"$FAKE/gh/runs"
+expect 0 "(5) CI's artifact and run are gone (after 90 days): the GitHub Release is enough" "^ok: https://app.celariwallet.com serves the signed build of $C \(GitHub Release $T\)" verify
+
+fresh
+rm -rf "$FAKE/gh/releases"
+expect 0 "(5) the tag has no GitHub Release: CI's artifact is used, while it exists" "^ok: .* \(CI run 901\)" verify
+check "(5) ... and it says that this copy does not last" grep -q "using CI's artifact, which is deleted after 90 days" "$tmp/last-output"
+fresh
+rm "$FAKE/gh/releases/$T/celari-dist.tar.gz"
+expect 0 "(5) the GitHub Release lacks the archive: CI's artifact is used" "^ok: .* \(CI run 901\)" verify
+
+fresh
+rm -rf "$FAKE/gh/releases" "$FAKE/gh/artifact"
+expect 1 "(5) neither a GitHub Release nor CI's artifact: it fails and names both" "could not download celari-release of run 901\. GitHub keeps an artifact for 90 days.*GitHub Release" verify
+check "(5) ... nothing was fetched from the site" bash -c '! grep -q "^curl " "$1"' _ "$FAKE/calls"
+
+# The release's assets are not trusted as they come.
+fresh
+printf 'evil()\n' >"$tmp/evil.js"
+{ grep -v 'index-AAAAAAAA.js' "$FAKE/gh/signed_list"; printf '%s  ./assets/index-AAAAAAAA.js\n' "$(sha256sum "$tmp/evil.js" | cut -c 1-64)"; } | LC_ALL=C sort -k 2 >"$FAKE/gh/releases/$T/celari-dist.sha256"
+expect 1 "(5) the release's list was replaced: its SHA-256 is not the one the signed tag records" "celari-dist.sha256 of the GitHub Release $T hashes to [0-9a-f]{64}; the signed tag records $(list_sha)" verify
+check "(5) ... refused: no fallback to CI's artifact, nothing fetched from the site" bash -c '! grep -q -E "^(curl|gh run download|gh api) " "$1"' _ "$FAKE/calls"
+# ... even when the attestation would verify for the replaced list (a list CI signed for
+# another build of the commit): the tag's hash is what ties the release to one build.
+fresh
+cp "$tmp/evil.js" "$FAKE/gh/artifact/dist/assets/index-AAAAAAAA.js"
+(cd "$FAKE/gh/artifact/dist" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$FAKE/gh/artifact/release/celari-dist.sha256"
+want="$(list_sha)"
+cp "$FAKE/gh/artifact/release/celari-dist.sha256" "$FAKE/gh/signed_list"
+rm -rf "$FAKE/gh/releases"
+expect 1 "(5) no GitHub Release, and CI's artifact is another attested build of the commit: not the tag's" "release/celari-dist.sha256 of CI run 901 hashes to [0-9a-f]{64}; the signed tag $T records $want" verify
+check "(5) ... nothing fetched from the site" bash -c '! grep -q "^curl " "$1"' _ "$FAKE/calls"
+
+fresh
+mkdir "$tmp/other" && cp -R "$D" "$tmp/other/dist"
+printf 'evil()\n' >"$tmp/other/dist/assets/index-AAAAAAAA.js"
+COPYFILE_DISABLE=1 tar -czf "$FAKE/gh/releases/$T/celari-dist.tar.gz" -C "$tmp/other" dist
+expect 1 "(5) the release's archive holds another script than the list says" "dist/ does not match release/celari-dist.sha256" verify
+check "(5) ... nothing fetched from the site" bash -c '! grep -q "^curl " "$1"' _ "$FAKE/calls"
+
+fresh
+printf 'extra' >"$tmp/other/extra.txt"
+cp "$D/assets/index-AAAAAAAA.js" "$tmp/other/dist/assets/index-AAAAAAAA.js"
+COPYFILE_DISABLE=1 tar -czf "$FAKE/gh/releases/$T/celari-dist.tar.gz" -C "$tmp/other" dist extra.txt
+expect 1 "(5) the release's archive holds a file outside dist/" "may hold only regular files and directories under dist/.*extra\.txt" verify
+rm -rf "$tmp/other"
+
+# Archives no tar would make by itself: a link, a path that climbs out, an absolute path.
+if command -v python3 >/dev/null; then
+  crafted() {
+    python3 - "$FAKE/gh/releases/$T/celari-dist.tar.gz" "$D" "$@" <<'PY'
+import io, sys, tarfile
+out, dist, kind, name, target = sys.argv[1:6]
+with tarfile.open(out, 'w:gz', format=tarfile.USTAR_FORMAT) as t:
+    t.add(dist, arcname='dist')
+    ti = tarfile.TarInfo(name)
+    if kind == 'file':
+        ti.size = 4
+        t.addfile(ti, io.BytesIO(b'evil'))
+    else:
+        ti.type = tarfile.SYMTYPE if kind == 'symlink' else tarfile.LNKTYPE
+        ti.linkname = target
+        t.addfile(ti)
+PY
+  }
+  for c in "symlink dist/assets/link $tmp/outside" "hardlink dist/assets/link dist/index.html" "file dist/../outside-climb -" "file $tmp/outside-abs -" "file release/celari-dist.sha256 -"; do
+    fresh
+    # shellcheck disable=SC2086
+    crafted $c
+    expect 1 "(5) the release's archive holds a ${c%% *}: ${c#* }" "may hold only regular files and directories under dist/" verify
+    check "(5) ... nothing was unpacked outside, nothing fetched from the site" bash -c '! ls "$2"/outside* >/dev/null 2>&1 && ! grep -q "^curl " "$1"' _ "$FAKE/calls" "$tmp"
+  done
+else
+  echo "skipped (5) crafted archives: no python3"
+fi
+
+fresh
+retag -s "Release without the hash of its list"
+expect 1 "(5) a signed release tag whose message records no list hash" "does not record the SHA-256 of release/celari-dist.sha256" verify
+check "(5) ... nothing downloaded or fetched" bash -c '! grep -q -E "^(curl|gh run download|gh release download) " "$1" 2>/dev/null' _ "$FAKE/calls"
+fresh
+retag -s "$(release_message "$(list_sha)"; printf 'release/celari-dist.sha256: %064d\n' 0)"
+expect 1 "(5) a signed release tag whose message records two list hashes" "does not record the SHA-256 of release/celari-dist.sha256" verify
+
+fresh
+git -C "$R" tag -d "$T" >/dev/null
+git -C "$R" push -q origin ":refs/tags/$T"
+expect 0 "(5) --commit of a commit that has no release tag: CI's artifact and attestation only, and it says so" "^commit $C \(--commit; it has no signed release tag" verify --commit "$C"
+check "(5) ... the GitHub Release was not asked for" bash -c '! grep -q "^gh release" "$1"' _ "$FAKE/calls"
 
 fresh
 printf 'console.log("app!"); new URL("webzjs_wallet_bg-N3wN3wN3.wasm", import.meta.url)\n' >"$FAKE/live/assets/index-AAAAAAAA.js"
@@ -229,16 +351,12 @@ expect 1 "(g) /404 serving other bytes fails" "/404 \(404.html\): serves" verify
 
 # A signed release tag under another name (an old release presented as the newest) is not one.
 fresh
-T="app-2026-11-14-${C:0:7}"
 signed="$(git -C "$R" rev-parse "refs/tags/$T")"
 git -C "$R" update-ref refs/tags/app-2026-11-20-0000000 "$signed"
 git -C "$R" tag -d "$T" >/dev/null
 git -C "$R" push -q origin ":refs/tags/$T" refs/tags/app-2026-11-20-0000000
 expect 1 "a signed release tag copied under another name" "app-2026-11-20-0000000 is not signed, under this name, by a key" verify
-check "... nothing was fetched or downloaded" bash -c '! grep -q -E "^(curl|gh run download) " "$1" 2>/dev/null' _ "$FAKE/calls"
-git -C "$R" tag -d app-2026-11-20-0000000 >/dev/null
-git -C "$R" update-ref "refs/tags/$T" "$signed"
-git -C "$R" push -q origin ":refs/tags/app-2026-11-20-0000000" "refs/tags/$T"
+check "... nothing was fetched or downloaded" bash -c '! grep -q -E "^(curl|gh run download|gh release download) " "$1" 2>/dev/null' _ "$FAKE/calls"
 
 # The keys are origin/main's, not the checkout's file.
 fresh
@@ -247,20 +365,18 @@ expect 0 "the checkout's .github/allowed_signers lists another key: origin/main'
 git -C "$R" checkout -q -- .github/allowed_signers
 
 fresh
-git -C "$R" tag -d app-2026-11-14-"${C:0:7}" >/dev/null
 git -C "$R" config user.signingkey "$tmp/otherkey"
-git -C "$R" tag -s -m "Release" app-2026-11-14-"${C:0:7}"
-git -C "$R" push -q -f origin "refs/tags/app-2026-11-14-${C:0:7}"
+retag -s "$(release_message "$(list_sha)")"
 expect 1 "a release tag signed by a key not in .github/allowed_signers" "not signed, under this name, by a key in .github/allowed_signers" verify
-check "... nothing was fetched or downloaded" bash -c '! grep -q -E "^(curl|gh run download) " "$1" 2>/dev/null' _ "$FAKE/calls"
-git -C "$R" tag -d app-2026-11-14-"${C:0:7}" >/dev/null
-git -C "$R" tag -a -m "Release" app-2026-11-14-"${C:0:7}"
-git -C "$R" push -q -f origin "refs/tags/app-2026-11-14-${C:0:7}"
+check "... nothing was fetched or downloaded" bash -c '! grep -q -E "^(curl|gh run download|gh release download) " "$1" 2>/dev/null' _ "$FAKE/calls"
+fresh
+retag -a "$(release_message "$(list_sha)")"
 expect 1 "an unsigned release tag" "not signed, under this name, by a key" verify
+check "... nothing was fetched or downloaded" bash -c '! grep -q -E "^(curl|gh run download|gh release download) " "$1" 2>/dev/null' _ "$FAKE/calls"
 
 fresh
-git -C "$R" tag -d app-2026-11-14-"${C:0:7}" >/dev/null
-git -C "$R" push -q origin ":refs/tags/app-2026-11-14-${C:0:7}"
+git -C "$R" tag -d "$T" >/dev/null
+git -C "$R" push -q origin ":refs/tags/$T"
 expect 1 "no release tag and no --commit" "no app-\* release tag" verify
 
 fresh

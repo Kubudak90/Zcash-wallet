@@ -6,10 +6,18 @@
 #
 # Without --commit it checks the newest app-* tag reachable from origin/main, which must be
 # signed, under its own name, by a key in origin/main's .github/allowed_signers
-# (deploy/release.sh makes these tags). Then, like
-# deploy/release.sh (deploy/lib.sh): CI's push run of that commit, its celari-release artifact,
-# the attestation of release/celari-dist.sha256 (nothing is fetched from the site unless it
-# verifies), and the tree check. Then every listed file is fetched with no redirect followed (a
+# (deploy/release.sh makes these tags). With --commit it checks that commit of main, against
+# its newest signed release tag if it has one.
+#
+# The build it compares the site with (deploy/lib.sh; review of the release pipeline, item 5):
+# the hash list and dist/ attached to the GitHub Release of the tag, which last; or, when the
+# tag has no such release (or the commit no tag), the celari-release artifact of CI's push run
+# of the commit, which GitHub deletes after 90 days. Either way the list must hash to the
+# SHA-256 the signed tag's message records, carry CI's attestation for the commit (nothing is
+# fetched from the site unless it verifies), and describe dist/ exactly (the tree check).
+# A release whose list does not hash to the tag's value is refused, not passed over.
+#
+# Then every listed file is fetched with no redirect followed (a
 # 3xx is a failure, never content), at the URL Cloudflare's html_handling serves it under
 # (wrangler.toml of the commit: 404.html is /404), and hashed; _headers is not served and is
 # skipped. The headers of /, of one script and of each engine wasm must carry every header
@@ -50,14 +58,26 @@ warn() {
 }
 
 git -C "$ROOT" fetch --quiet --tags origin main || die "git fetch origin main failed"
+main_signers "$work/signers"
+tag=""
 if [ -n "$commit_arg" ]; then
   commit="$(git -C "$ROOT" rev-parse --verify --quiet "$commit_arg^{commit}")" || die "$commit_arg is not a commit"
   git -C "$ROOT" merge-base --is-ancestor "$commit" origin/main || die "$commit is not on origin/main"
-  echo "commit $commit (--commit)"
+  # Its newest signed release tag, if it was released.
+  while IFS= read -r t; do
+    if [ "$(git -C "$ROOT" rev-parse "$t^{commit}")" = "$commit" ] && tag_signed "$t" "$work/signers"; then
+      tag="$t"
+      break
+    fi
+  done < <(release_tags)
+  if [ -n "$tag" ]; then
+    echo "commit $commit (--commit; signed tag $tag)"
+  else
+    echo "commit $commit (--commit; it has no signed release tag, so only CI's artifact and attestation speak for the build)"
+  fi
 else
   tag="$(newest_release_tag)"
   [ -n "$tag" ] || die "no app-* release tag on origin/main yet; name the live commit with --commit"
-  main_signers "$work/signers"
   tag_signed "$tag" "$work/signers" ||
     die "release tag $tag is not signed, under this name, by a key in .github/allowed_signers of origin/main"
   commit="$(git -C "$ROOT" rev-parse "$tag^{commit}")"
@@ -65,13 +85,32 @@ else
 fi
 
 need_gh_attestation
-run="$(find_push_run "$commit")"
-download_release "$run" "$work/a"
 list="$work/a/release/celari-dist.sha256"
-[ -f "$list" ] && [ ! -L "$list" ] || die "the artifact has no release/celari-dist.sha256"
+list_sha=""
+if [ -n "$tag" ]; then
+  list_sha="$(tag_list_sha "$tag")" ||
+    die "the message of the signed tag $tag does not record the SHA-256 of release/celari-dist.sha256 (one line), so no list can be checked against it"
+fi
+if [ -n "$tag" ] && fetch_release "$tag" "$work/assets"; then
+  build="GitHub Release $tag"
+  got="$(sha256_of "$work/assets/$RELEASE_LIST")"
+  [ "$got" = "$list_sha" ] ||
+    die "$RELEASE_LIST of the $build hashes to $got; the signed tag records $list_sha. The release's assets are not the ones that were released"
+  need_tools tar
+  unpack_release "$work/assets" "$work/a"
+else
+  [ -z "$tag" ] || echo "the GitHub Release of $tag has no $RELEASE_LIST and $RELEASE_ARCHIVE: using CI's artifact, which is deleted after 90 days (deploy/release.sh --publish $tag makes the release)"
+  run="$(find_push_run "$commit")"
+  build="CI run $run"
+  download_release "$run" "$work/a"
+  [ -f "$list" ] && [ ! -L "$list" ] || die "the artifact has no release/celari-dist.sha256"
+  got="$(sha256_of "$list")"
+  [ -z "$list_sha" ] || [ "$got" = "$list_sha" ] ||
+    die "release/celari-dist.sha256 of $build hashes to $got; the signed tag $tag records $list_sha. This is not the build that was released"
+fi
 verify_attestation "$list" "$commit"
 check_release_tree "$work/a" "$commit"
-echo "CI run $run: the signed list verifies and matches its dist/ ($(wc -l <"$list" | tr -d ' ') files)"
+echo "$build: the signed list verifies and matches its dist/ ($(wc -l <"$list" | tr -d ' ') files)"
 
 html_handling=auto-trailing-slash
 if git -C "$ROOT" show "$commit:deploy/cloudflare/wrangler.toml" >"$work/wrangler.toml" 2>/dev/null; then
@@ -165,4 +204,4 @@ if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed: $origin does not serve the signed build of $commit"
   exit 1
 fi
-echo "ok: $origin serves the signed build of $commit (CI run $run), headers included"
+echo "ok: $origin serves the signed build of $commit ($build), headers included"
