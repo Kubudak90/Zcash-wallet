@@ -9,7 +9,7 @@
 // which implements NU6.2, NU6.3 (Ironwood) and NU7. Add an upgrade here only
 // once the vendored engine really implements it.
 
-import { CHAIN_ANCHOR, NU7_ACTIVATION_HEIGHT } from '../lib/birthday';
+import { BLOCK_TIME_SECONDS, CHAIN_ANCHOR, NU7_ACTIVATION_HEIGHT, NU7_BLOCK_TIME_SECONDS } from '../lib/birthday';
 
 import { localStatus, networkStatusFor, type EngineRules, type KnownUpgrade, type LightdInfo } from './lightd';
 import type { NetworkStatus } from './types';
@@ -68,9 +68,63 @@ export function chainFloor(now: Date): number {
   return CHAIN_ANCHOR.height + slow + fast;
 }
 
+/** A device clock this far behind still does not lower the tip ceiling under the real chain. */
+const CEILING_CLOCK_SLACK_MS = 86_400_000;
+/**
+ * How much faster than its target spacing the tip ceiling lets the chain run: 5%. Mainnet has
+ * averaged a little slower than its target since Blossom (about 75.4 s against 75 s); the
+ * difficulty adjustment holds it there.
+ */
+const CEILING_SPEEDUP = 1.05;
+/** A CHAIN_ANCHOR older than this deserves a new one (anchorAgeWarning). */
+export const ANCHOR_MAX_AGE_DAYS = 120;
+
+/**
+ * The highest mainnet height the chain can have reached at `now`: the blocks since
+ * CHAIN_ANCHOR at 5% under the target spacing of each height (75 s up to NU7's activation
+ * height, 25 s from it on), on a clock set forward by a day (audit 2026-11-14, M2). The
+ * counterpart of chainFloor.
+ *
+ * The engine does not raise the wallet's chain tip above it (WebWallet.set_tip_ceiling), builds
+ * and sends nothing while a tip is above it, and a server whose tip is above it is not believed
+ * (NetworkStatus.tipAboveClock): a wallet's tip is what a server says, and a tip far ahead of
+ * the real chain made an unsent payment look expired. An honest server with a right device
+ * clock never reaches it: the chain would have to run 5% fast since the anchor, or the clock
+ * be a day behind. With a clock further behind, sync stops at the ceiling and spending is
+ * refused with a message to check the clock; nothing is lost.
+ *
+ * Not lib/birthday.ts chainCeiling, which caps a new wallet's birthday and may lie under the
+ * honest tip (no speed-up, a 400-block margin); this one must never do that.
+ *
+ * It loosens as the anchor ages (5% of the blocks since), so the anchor is moved forward with
+ * releases; see anchorAgeWarning.
+ */
+export function tipCeiling(now: Date): number {
+  const seconds = (Math.max(0, now.getTime() - CHAIN_ANCHOR.time + CEILING_CLOCK_SLACK_MS) / 1000) * CEILING_SPEEDUP;
+  const slowBlocks = Math.max(0, NU7_ACTIVATION_HEIGHT - 1 - CHAIN_ANCHOR.height);
+  const slowSeconds = slowBlocks * BLOCK_TIME_SECONDS;
+  if (seconds <= slowSeconds) return CHAIN_ANCHOR.height + Math.ceil(seconds / BLOCK_TIME_SECONDS);
+  return CHAIN_ANCHOR.height + slowBlocks + Math.ceil((seconds - slowSeconds) / NU7_BLOCK_TIME_SECONDS);
+}
+
+/**
+ * What to say about CHAIN_ANCHOR's age at `now`, or null while it is fresh enough: the tip
+ * ceiling runs 5% ahead of the chain for every day since the anchor, so an old anchor protects
+ * less. A warning for the release checklist and the test log, never a failure (reviewer R9: a
+ * check that turns red with time would block an urgent fix behind an anchor refresh).
+ */
+export function anchorAgeWarning(now: Date): string | null {
+  const days = Math.floor((now.getTime() - CHAIN_ANCHOR.time) / 86_400_000);
+  if (days <= ANCHOR_MAX_AGE_DAYS) return null;
+  return `CHAIN_ANCHOR (src/lib/birthday.ts) is ${days} days old: the tip ceiling (tipCeiling) now runs about ${Math.round(
+    days * 0.05,
+  )} days of blocks ahead of the chain. Move the anchor to a recent block (height and time from a block explorer) with the next release.`;
+}
+
 /** WebzjsEngine.networkStatus(): a server's answer judged against this engine's rules. */
 export function webzjsNetworkStatus(info: LightdInfo, now: Date): NetworkStatus {
-  return networkStatusFor(info, WEBZJS_RULES, 'main', chainFloor(now));
+  const ceiling = tipCeiling(now);
+  return { ...networkStatusFor(info, WEBZJS_RULES, 'main', chainFloor(now), ceiling), ceiling };
 }
 
 /** WebzjsEngine.localNetworkStatus(): what this engine knows without a server. */

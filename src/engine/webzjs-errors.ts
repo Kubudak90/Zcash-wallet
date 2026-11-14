@@ -36,11 +36,12 @@ export function openError(e: unknown): unknown {
 
 /**
  * The send refusals of the vendored WebZjs (webzjs-wallet error.rs, patches/webzjs/0004, round 6;
- * docs/engine-port.md, Decision 23): an Error whose message starts with "<code>: " and that
- * carries `code` and the error's numbers as properties. All three are raised before anything
- * is stored or broadcast.
+ * docs/engine-port.md, Decision 23; and patches/webzjs/0006, audit 2026-11-14, M2): an Error
+ * whose message starts with "<code>: " and that carries `code` and the error's numbers as
+ * properties. All are raised before anything is stored or broadcast.
  */
-const REFUSAL = /^(UpgradePending|PcztWrongBranch|PcztExpired): /;
+const REFUSAL =
+  /^(UpgradePending|PcztWrongBranch|PcztExpired|WalletTipAhead|TipAboveClock|TipTimeImplausible|PcztExpiryTooFar|TipReadTimeout): /;
 /** The numbers of UpgradePending in its text, for an Error that lost its properties on the way. */
 const UPGRADE_PENDING = /^UpgradePending: Network upgrade at height (\d+) in (\d+) blocks/;
 /**
@@ -88,6 +89,18 @@ function refusal(e: unknown, message: string, trustText: boolean): SpendRefusedE
       return new SpendRefusedError({ reason: 'wrongBranch' }, { cause: e });
     case 'PcztExpired':
       return new SpendRefusedError({ reason: 'expired' }, { cause: e });
+    // Audit 2026-11-14, M2 (patches/webzjs/0006): raised before anything is built, stored or broadcast.
+    case 'WalletTipAhead':
+      return new SpendRefusedError({ reason: 'walletTipAhead' }, { cause: e });
+    case 'TipAboveClock':
+      return new SpendRefusedError({ reason: 'tipAboveClock' }, { cause: e });
+    case 'TipTimeImplausible':
+      return new SpendRefusedError({ reason: 'tipTimeImplausible' }, { cause: e });
+    case 'PcztExpiryTooFar':
+      return new SpendRefusedError({ reason: 'expiryTooFar' }, { cause: e });
+    // Audit 2026-11-14, INFO-1: the server did not report its tip while pczt_send held the database.
+    case 'TipReadTimeout':
+      return new SpendRefusedError({ reason: 'serverNotAnswering' }, { cause: e });
     default:
       return null;
   }
@@ -113,7 +126,7 @@ export function buildError(e: unknown): unknown {
 }
 
 /**
- * What an error from pczt_send means: a SpendRefusedError only for the three refusals raised
+ * What an error from pczt_send means: a SpendRefusedError only for the refusals raised
  * before the transaction is stored or broadcast; any other error comes back unchanged, since
  * the transaction may have reached the network.
  *

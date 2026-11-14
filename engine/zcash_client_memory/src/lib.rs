@@ -30,9 +30,10 @@ pub use serialization::FORMAT_VERSION;
 pub use error::{Error, is_tree_conflict};
 pub use wallet_write::RescanReset;
 pub use types::{
-    Account, AccountId, MemoryWalletDb, ReceivedNote, ReceivedNoteTable, ReceivedTransparentOutput,
-    ScanQueueObserver, ScanQueueSize, SentNoteTable, SentOutput, SentOutputId, TransactionEntry,
-    TransactionTable, TransparentOutputs,
+    Account, AccountId, EXPIRY_TIP_SPAN_BLOCKS, ImplausibleTipTime, MemoryWalletDb, ReceivedNote,
+    ReceivedNoteTable, ReceivedTransparentOutput, ScanQueueObserver, ScanQueueSize, SentNoteTable,
+    SentOutput, SentOutputId, TIP_SPAN_MIN_BLOCKS, TIP_TIME_AHEAD_SECS, TransactionEntry,
+    TransactionTable, TransparentOutputs, WallClock,
 };
 pub(crate) use types::*;
 

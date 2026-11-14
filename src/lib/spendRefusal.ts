@@ -47,6 +47,16 @@ export function refusalText(refusal: SpendRefusal, t: Translate, lang: Lang): st
       return t('send.refused.wrongBranch');
     case 'expired':
       return t('send.refused.expired');
+    case 'walletTipAhead':
+      return t('send.refused.walletTipAhead');
+    case 'tipAboveClock':
+      return t('send.refused.tipAboveClock');
+    case 'tipTimeImplausible':
+      return t('send.refused.tipTimeImplausible');
+    case 'expiryTooFar':
+      return t('send.refused.expiryTooFar');
+    case 'serverNotAnswering':
+      return t('send.refused.serverNotAnswering');
   }
 }
 

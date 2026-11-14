@@ -191,7 +191,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             let Some(tx) = self.tx_table.get(&rn.txid()) else {
                 continue;
             };
-            if !tx.is_mined_or_unexpired_for(&self.params, target)
+            if !self.tx_mined_or_unexpired(tx, target)
                 || self.is_note_spent(&rn.note_id(), target)
             {
                 continue;

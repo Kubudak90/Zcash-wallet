@@ -38,6 +38,35 @@ const EXPIRED = refusal(
   { code: 'PcztExpired', expiry_height: 3_000_000, network_tip: 3_534_577 },
 );
 
+// Audit 2026-11-14, M2 and INFO-1 (patches/webzjs/0006): the texts of webzjs-wallet error.rs.
+const WALLET_TIP_AHEAD = refusal(
+  "WalletTipAhead: Refusing to build: the wallet's chain tip (3600500) is above the tip the server reports (3600000). The wallet holds blocks this server does not have. Nothing was built or sent; try another server, or repair the wallet if this stays.",
+  { code: 'WalletTipAhead', wallet_tip: 3_600_500, network_tip: 3_600_000 },
+);
+const TIP_ABOVE_CLOCK = refusal(
+  "TipAboveClock: Refusing to build or send: the chain tip (the server reports 499000000, the wallet is at 3600000) is above 3604000, the highest block the chain can have reached by this device's clock. Check the device's date and time; if they are right, the server reports blocks that cannot exist yet. Nothing was sent.",
+  { code: 'TipAboveClock', network_tip: 499_000_000, wallet_tip: 3_600_000, ceiling: 3_604_000 },
+);
+const TIP_TIME_IMPLAUSIBLE = refusal(
+  "TipTimeImplausible: Refusing to build: the newest blocks the wallet scanned (up to 3600500, time 1800000500; the device's clock says 1800000600) cannot be the real chain's: 100 blocks within 99 seconds, or a block time more than two hours ahead of the clock. Check the device's date and time, or try another server. Nothing was built or sent.",
+  { code: 'TipTimeImplausible', tip: 3_600_500, tip_time: 1_800_000_500, now: 1_800_000_600, blocks: 100, span_secs: 99 },
+);
+const EXPIRY_TOO_FAR = refusal(
+  'PcztExpiryTooFar: Refusing to send: the transaction expires at height 3600621, above 3600143, the latest a transaction built now would. It was built on a chain tip far above the network\'s. Nothing was sent; create the transaction again.',
+  { code: 'PcztExpiryTooFar', expiry_height: 3_600_621, max_expiry: 3_600_143 },
+);
+const TIP_READ_TIMEOUT = refusal(
+  'TipReadTimeout: Refusing to send: the server did not report its chain tip within 15 seconds. Nothing was sent; try again, or choose another server.',
+  { code: 'TipReadTimeout', seconds: 15 },
+);
+const M2_REFUSALS: [Error, SpendRefusal['reason']][] = [
+  [WALLET_TIP_AHEAD, 'walletTipAhead'],
+  [TIP_ABOVE_CLOCK, 'tipAboveClock'],
+  [TIP_TIME_IMPLAUSIBLE, 'tipTimeImplausible'],
+  [EXPIRY_TOO_FAR, 'expiryTooFar'],
+  [TIP_READ_TIMEOUT, 'serverNotAnswering'],
+];
+
 const refusalOf = (e: unknown): SpendRefusal => {
   expect(e).toBeInstanceOf(SpendRefusedError);
   return (e as SpendRefusedError).refusal;
@@ -75,6 +104,42 @@ describe('buildError (pczt_create, pczt_shield)', () => {
       42,
     ]) {
       expect(buildError(e)).toBe(e);
+    }
+  });
+});
+
+// Audit 2026-11-14, M2 and INFO-1: the engine refuses to build on, or send for, a chain tip
+// that the server could have run ahead of the real chain (and gives up on a server that stops
+// answering). Each is raised before anything is stored or broadcast.
+describe('the refusals of audit 2026-11-14, M2 and INFO-1', () => {
+  it('reads each by its code, from the build and from the send', () => {
+    for (const [error, reason] of M2_REFUSALS) {
+      expect(refusalOf(buildError(error)), reason).toEqual({ reason });
+      expect(refusalOf(sendError(error)), reason).toEqual({ reason });
+      expect((buildError(error) as Error).cause).toBe(error);
+      // While building nothing is broadcast: the text of a stringified error still counts.
+      expect(refusalOf(buildError(new Error(error.message))), reason).toEqual({ reason });
+      // After pczt_send only the code does (INFO-2).
+      const textOnly = new Error(error.message);
+      expect(sendError(textOnly)).toBe(textOnly);
+    }
+  });
+
+  it('says in both languages that nothing was sent, and what to do', () => {
+    for (const lang of ['en', 'tr'] as Lang[]) {
+      const t = (key: Parameters<typeof translate>[1], vars?: Parameters<typeof translate>[2]) => translate(lang, key, vars);
+      const text = (reason: SpendRefusal['reason']) => refusalText({ reason } as SpendRefusal, t, lang);
+      const nothingSent = lang === 'tr' ? /^Hiçbir şey gönderilmedi/ : /^Nothing was sent/;
+      const texts = M2_REFUSALS.map(([, reason]) => text(reason));
+      for (const line of texts) expect(line).toMatch(nothingSent);
+      expect(new Set(texts).size).toBe(texts.length);
+      // The two that a wrong device clock causes say to check it.
+      const clock = lang === 'tr' ? /Cihazının saatini kontrol et/ : /Check your device clock/;
+      expect(text('tipAboveClock')).toMatch(clock);
+      expect(text('tipTimeImplausible')).toMatch(clock);
+      // The banner for a server ahead of the clock says it too, and that nothing is lost.
+      expect(t('network.serverAhead')).toMatch(lang === 'tr' ? /cihazının saatini kontrol et/ : /check your device clock/);
+      expect(t('network.serverAhead')).toMatch(lang === 'tr' ? /Hiçbir şey kaybolmaz/ : /Nothing is lost/);
     }
   });
 });

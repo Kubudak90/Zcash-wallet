@@ -37,6 +37,18 @@ WebZjs uses.
   no longer stays the wallet's tip for good; and a tip below the birthday of a
   wallet that has scanned nothing queues nothing instead of panicking in
   `ScanRange::from_parts`. `Cargo.toml` sets `build = false` (DRIFT-2).
+- Three more departures from zcash_client_sqlite 0.23, for a server that lies
+  about the chain tip (security audit of 2026-11-14, M2; none changes what is
+  stored). With a clock (`set_wall_clock`), a transaction the wallet built
+  counts as expired only once the tip has passed its expiry height and the time
+  a real chain needs has passed since it was built
+  (`TransactionEntry::is_mined_or_unexpired_at` in place of sqlite's
+  `tx_unexpired_condition` alone; without a clock, and for every other
+  transaction, the height rule as upstream). With a tip ceiling
+  (`set_tip_ceiling`), `update_chain_tip` takes a tip above it as the ceiling,
+  and the range `scan_complete` extends for a subtree ends there at most.
+  `implausible_tip_time` has no upstream counterpart: the block times a caller
+  checks before it builds a transaction on the wallet's tip.
 - Code adapted from upstream zcash_client_backend or zcash_client_sqlite
   (MIT OR Apache-2.0, Electric Coin Company) says so in a comment naming the
   source file and version.

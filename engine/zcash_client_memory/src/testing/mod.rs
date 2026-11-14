@@ -56,6 +56,18 @@ use crate::{
 #[cfg(feature = "transparent-inputs")]
 use crate::{transparent_ops::epoch_seconds_to_time, types::address::KeyScope};
 
+impl<P: consensus::Parameters> MemoryWalletDb<P> {
+    /// For test fixtures: gives every scanned block the time `time(height)` (seconds since the
+    /// Unix epoch). The test framework's compact blocks all carry time 0, which no chain does;
+    /// a fixture whose wallet builds transactions gives its blocks a real chain's times, since
+    /// [`MemoryWalletDb::implausible_tip_time`] is checked before a build.
+    pub fn set_block_times(&mut self, time: impl Fn(BlockHeight) -> u32) {
+        for (height, block) in self.blocks.iter_mut() {
+            block.block_time = time(*height);
+        }
+    }
+}
+
 #[cfg(all(test, feature = "orchard", feature = "transparent-inputs"))]
 mod hardening;
 /// The golden v1 blobs, for the serialization tests (audit 2026-11-14, L18).
@@ -531,7 +543,7 @@ impl<P: consensus::Parameters> WalletTest for MemoryWalletDb<P> {
         }
         if let Some(target) = spendable_as_of {
             let target = BlockHeight::from(target);
-            if !tx.is_mined_or_unexpired_for(&self.params, target)
+            if !self.tx_mined_or_unexpired(tx, target)
                 || self.is_utxo_spent(outpoint, target)
                 || !self.ephemeral_output_eligible(o)?
             {

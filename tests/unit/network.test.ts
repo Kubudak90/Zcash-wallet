@@ -91,6 +91,21 @@ describe('network view', () => {
     );
   });
 
+  // Audit 2026-11-14, M2: a server whose tip is above what the device's clock allows.
+  it('turns spending off for a server ahead of the clock, and says which it is', () => {
+    const ahead: NetworkStatus = { ...OLD_SERVER, branchId: '77190ad9', height: 499_000_000, tipAboveClock: true, ceiling: 3_600_000 };
+    expect(networkView({ status: ahead, error: null })).toEqual({ kind: 'serverAhead' });
+    expect(canSpend({ status: ahead, error: null })).toBe(false);
+    // A failed check after it is only unverified, as for a server behind.
+    expect(networkView({ status: ahead, error: 'timeout' })).toEqual({ kind: 'unverified' });
+    // Without a ceiling in the answer (an engine that has none) a tip seen counts as before.
+    const tip = SUPPORTED.height + LAG_BLOCKS + 1;
+    expect(canSpend(nextCheck({ status: null, error: null }, SUPPORTED, tip))).toBe(false);
+    // With one, a tip seen above it does not count.
+    expect(canSpend(nextCheck({ status: ahead, error: null }, { ...SUPPORTED, ceiling: SUPPORTED.height + 5 }, 499_000_000))).toBe(true);
+    expect(canSpend(nextCheck({ status: null, error: null }, { ...SUPPORTED, ceiling: tip + 100 }, tip))).toBe(false);
+  });
+
   it('tells a server behind the network apart from an engine behind it', () => {
     expect(networkView({ status: OLD_SERVER, error: null })).toEqual({ kind: 'serverBehind' });
     expect(canSpend({ status: OLD_SERVER, error: null })).toBe(false);

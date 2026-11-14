@@ -351,6 +351,19 @@ export const tr: Record<MessageKey, string> = {
     'Hiçbir şey gönderilmedi: işlem hazırlanırken bir ağ yükseltmesi etkinleşti, bu yüzden bu işlem hiçbir bloğa giremezdi. Tekrar dene; yeni kurallarla yeni bir işlem oluşturulur.',
   'send.refused.expired':
     'Hiçbir şey gönderilmedi: işlemin süresi bir bloğa giremeden dolacaktı. Tekrar dene; yeni bir işlem oluşturulur.',
+  // Denetim 2026-11-14, M2: tek blok; saatin ilerisindeki sunucu için başlık da burada.
+  'send.refused.walletTipAhead':
+    'Hiçbir şey gönderilmedi: bu cüzdan, sunucuda bulunmayan blokları eşitlemiş; şimdi hazırlanan bir ödemenin süresinin zamanında dolacağına güvenilemez. Ayarlar’dan güvendiğin başka bir sunucu seç; durum sürerse cüzdanı onar.',
+  'send.refused.tipAboveClock':
+    'Hiçbir şey gönderilmedi: sunucunun bildirdiği zincir, bu cihazın tarih ve saatinin izin verdiğinden ileride. Cihazının saatini kontrol et (tarih, saat ve saat dilimi). Saat doğruysa sunucu henüz var olmayan bloklar bildiriyor: Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  'send.refused.tipTimeImplausible':
+    'Hiçbir şey gönderilmedi: bu cüzdanın eşitlediği en yeni bloklar bu cihazın tarih ve saatiyle uyuşmuyor. Cihazının saatini kontrol et (tarih, saat ve saat dilimi) ya da Ayarlar’dan güvendiğin başka bir sunucu seç; sonra tekrar dene.',
+  'send.refused.expiryTooFar':
+    'Hiçbir şey gönderilmedi: işlem, ağın ilerisindeki bir zincire göre hazırlanmıştı; bu yüzden olması gerekenden çok daha uzun süre geçerli kalacaktı. Tekrar dene; yeni bir işlem oluşturulur.',
+  'send.refused.serverNotAnswering':
+    'Hiçbir şey gönderilmedi: sunucu, işlem gönderilmeden hemen önce yanıt vermeyi bıraktı. Tekrar dene; yine olursa Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  'network.serverAhead':
+    'Celari’nin kullandığı sunucu, bu cihazın tarih ve saatine göre henüz var olamayacak bloklar bildiriyor. Ya bu cihazın saati geride (cihazının saatini kontrol et: tarih, saat ve saat dilimi) ya da sunucu gerçek zinciri bildirmiyor (Ayarlar’dan güvendiğin başka bir sunucu seç). Celari saatin izin verdiğinden ötesini eşitlemez; o zamana kadar gönderme ve gizliye aktarma kapalı kalır. Hiçbir şey kaybolmaz.',
   'send.unsaved':
     'Bu tarayıcı, bu işlemden sonra cüzdanı kaydedemedi. İşlem yine de gönderilmiş olabilir: yeniden ödeme yapma. Bu sayfayı açık tut; Celari bir sonraki eşitlemede yeniden dener. Kayıt başarılı olana kadar sayfa yenilenirse işlem, Geçmiş’te ancak madenlendiğinde görünür.',
   'send.maybeSent':

@@ -210,7 +210,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         self.received_notes.spends_of(note_id).any(|txid| {
             self.tx_table
                 .get(txid)
-                .is_some_and(|tx| tx.is_mined_or_unexpired_for(&self.params, target_height))
+                .is_some_and(|tx| self.tx_mined_or_unexpired(tx, target_height))
         })
     }
 
@@ -223,7 +223,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         self.transparent.spends_of(outpoint).any(|txid| {
             self.tx_table
                 .get(txid)
-                .is_some_and(|tx| tx.is_mined_or_unexpired_for(&self.params, target_height))
+                .is_some_and(|tx| self.tx_mined_or_unexpired(tx, target_height))
         })
     }
 

@@ -17,6 +17,12 @@ declare module '@chainsafe/webzjs-wallet' {
     free(): void;
   }
 
+  /** The wallet module's own copy of the class (objects do not cross wasm modules). */
+  export class SeedFingerprint {
+    free(): void;
+    static from_bytes(bytes: Uint8Array): SeedFingerprint;
+  }
+
   export class WalletSummary {
     free(): void;
     readonly account_balances: any;
@@ -51,6 +57,8 @@ declare module '@chainsafe/webzjs-wallet' {
     data_requests_failed: number;
     data_requests_skipped: number;
     batch_blocks: number;
+    /** patches/webzjs/0006 (audit 2026-11-14, M2): blocks of the server's tip left out above the tip ceiling. */
+    tip_deferred: number;
   }
 
   export class TransactionHistoryResponse {
@@ -69,9 +77,15 @@ declare module '@chainsafe/webzjs-wallet' {
       min_confirmations_untrusted: number,
       db_bytes?: Uint8Array | null,
     );
-    create_account(
+    /**
+     * A seed's account from its viewing key and the seed's fingerprint (audit 2026-11-14, L11.1):
+     * what `create_account(name, seed_phrase, …)` stores, without the phrase entering this
+     * module. Takes the fingerprint object over.
+     */
+    create_account_ufvk(
       account_name: string,
-      seed_phrase: string,
+      encoded_ufvk: string,
+      seed_fingerprint: SeedFingerprint,
       account_hd_index: number,
       birthday_height?: number | null,
     ): Promise<number>;
@@ -87,6 +101,12 @@ declare module '@chainsafe/webzjs-wallet' {
     set_history_enhancement(enabled: boolean): void;
     /** patches/webzjs/0004 (round 6): seconds between status checks of one pending transaction (default 300). Not saved. */
     set_status_check_seconds(seconds: number): void;
+    /**
+     * patches/webzjs/0006 (audit 2026-11-14, M2): the height the wallet's chain tip is not raised
+     * above (what the device's clock allows); nothing is built or sent while a tip is above it
+     * (`code` "TipAboveClock"). undefined, null or 0 removes it. Not saved.
+     */
+    set_tip_ceiling(height?: number | null): void;
     get_wallet_summary(): Promise<WalletSummary | undefined>;
     /**
      * patches/webzjs/0005 (audit 2026-11-14, M1.2): every account id with its UFVK, encoded for
@@ -140,6 +160,7 @@ declare module '@chainsafe/webzjs-keys' {
   export class SeedFingerprint {
     free(): void;
     constructor(seed: Uint8Array);
+    to_bytes(): Uint8Array;
   }
 
   export class UnifiedFullViewingKey {

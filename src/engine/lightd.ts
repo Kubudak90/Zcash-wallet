@@ -267,10 +267,21 @@ export function localStatus(rules: EngineRules, floorHeight: number): NetworkSta
  *   under the floor or no word of the upgrade the engine expects next means
  *   the server is behind (behind: 'server'); another server may do.
  *
+ * - `ceilingHeight` is a height the chain cannot have reached yet, by the device's clock. A
+ *   server whose tip is above it is not believed about anything (behind: 'server',
+ *   tipAboveClock): either it reports blocks that do not exist, or the device's clock is far
+ *   behind (audit 2026-11-14, M2).
+ *
  * Upgrades are matched by activation height, not by name: servers name them
  * differently ('NU6.3', 'Ironwood').
  */
-export function networkStatusFor(info: LightdInfo, rules: EngineRules, chain: string, floorHeight = 0): NetworkStatus {
+export function networkStatusFor(
+  info: LightdInfo,
+  rules: EngineRules,
+  chain: string,
+  floorHeight = 0,
+  ceilingHeight = Infinity,
+): NetworkStatus {
   if (info.chainName !== chain) throw new Error(`the server is on chain "${info.chainName}", not "${chain}"`);
   if (!/^[0-9a-f]{8}$/.test(info.consensusBranchId)) throw new Error('the server sent no consensus branch id');
   if (!Number.isSafeInteger(info.blockHeight) || info.blockHeight <= 0) throw new Error('the server sent no block height');
@@ -287,6 +298,8 @@ export function networkStatusFor(info: LightdInfo, rules: EngineRules, chain: st
 
   const engine = { ...status, behind: 'engine' as const };
   const server = { ...status, behind: 'server' as const };
+  // Before anything else: nothing such a server says about upgrades counts either.
+  if (info.blockHeight > ceilingHeight) return { ...server, tipAboveClock: true };
   // The last height a spend built now might be mined at.
   const target = Math.max(info.blockHeight, floorHeight) + 1 + MINING_MARGIN_BLOCKS;
   const lacking = rules.missing.filter((u) => u.activation <= target);

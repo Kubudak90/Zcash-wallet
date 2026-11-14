@@ -2216,3 +2216,178 @@ pub(super) mod repair {
             .expect("the send is built");
     }
 }
+
+/// Audit 2026-11-14, M2: the expiry rule of a transaction the wallet built also waits for the
+/// wall clock, over data a build before this one stored (the funded golden fixture: its
+/// unmined send was stored by the live build, with its creation time and target height).
+mod expiry_clock {
+    use std::sync::Arc;
+
+    use time::{Duration, OffsetDateTime};
+    use zcash_client_backend::data_api::{WalletRead, WalletWrite, wallet::ConfirmationsPolicy};
+    use zcash_primitives::transaction::TxId;
+    use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
+
+    use super::*;
+    use crate::{AccountId, TransactionEntry, types::data_requests::TxQueryType};
+
+    fn golden() -> (Vec<u8>, MemoryWalletDb<LocalNetwork>) {
+        let bytes = std::fs::read(golden_path(GOLDEN_FUNDED)).expect("the funded golden blob");
+        let db = MemoryWalletDb::decode_new(&bytes, funded_network(), PRUNING_DEPTH as usize).unwrap();
+        (bytes, db)
+    }
+
+    /// The fixture's unmined send: built by the wallet, waiting for its status.
+    fn pending(db: &MemoryWalletDb<LocalNetwork>) -> TransactionEntry {
+        let mut unmined = db.tx_table.iter().filter(|(_, tx)| tx.mined_height().is_none() && tx.created().is_some());
+        let (_, tx) = unmined.next().expect("the fixture's unmined send");
+        assert!(unmined.next().is_none());
+        tx.clone()
+    }
+
+    fn account(db: &MemoryWalletDb<LocalNetwork>) -> AccountId {
+        db.get_account_ids().unwrap()[0]
+    }
+
+    /// (spendable value, change pending confirmation, total) of the account, over every pool.
+    fn balance(db: &MemoryWalletDb<LocalNetwork>) -> (u64, u64, u64) {
+        let summary = db.get_wallet_summary(ConfirmationsPolicy::MIN).unwrap().unwrap();
+        let b = summary.account_balances().get(&account(db)).unwrap();
+        (u64::from(b.spendable_value()), u64::from(b.change_pending_confirmation()), u64::from(b.total()))
+    }
+
+    /// Whether every note the transaction spends still counts as spent at chain tip `tip`.
+    fn inputs_spent(db: &MemoryWalletDb<LocalNetwork>, txid: &TxId, tip: BlockHeight) -> bool {
+        let spent: Vec<_> = db.received_notes.spent_by(txid).cloned().collect();
+        assert!(!spent.is_empty(), "the send spends a note");
+        spent.iter().all(|note| db.is_note_spent(note, tip + 1))
+    }
+
+    fn status_requested(db: &MemoryWalletDb<LocalNetwork>, txid: TxId) -> bool {
+        use zcash_client_backend::data_api::TransactionDataRequest;
+        db.transaction_data_requests().unwrap().iter().any(|r| matches!(r, TransactionDataRequest::GetStatus(t) if *t == txid))
+    }
+
+    fn clock_at(db: &mut MemoryWalletDb<LocalNetwork>, now: OffsetDateTime) {
+        db.set_wall_clock(Some(Arc::new(move || now)));
+    }
+
+    /// What every stored transaction row carries: a transaction the wallet built has its
+    /// creation time, target height and expiry height (so the wall-clock wait needs nothing
+    /// new in the blob); one it did not build has no creation time, and keeps the height rule.
+    #[test]
+    fn golden_rows_built_by_the_wallet_carry_their_creation_time() {
+        let (_, db) = golden();
+        let built: Vec<_> = db.tx_table.iter().filter(|(_, tx)| tx.created().is_some()).collect();
+        assert_eq!(built.len(), 3, "the send, the shielding and the unmined send");
+        for (txid, tx) in &built {
+            assert!(tx.target_height().is_some(), "{txid}: a target height");
+            assert!(tx.expiry_height().is_some_and(|e| u32::from(e) != 0), "{txid}: an expiry height");
+            assert!(tx.raw().is_some());
+            assert!(tx.expiry_wait(&funded_network()).is_some());
+        }
+        let observed: Vec<_> = db.tx_table.iter().filter(|(_, tx)| tx.created().is_none()).collect();
+        assert!(!observed.is_empty());
+        for (_, tx) in observed {
+            assert!(tx.target_height().is_none());
+            assert!(!tx.waits_for_wall_clock());
+        }
+    }
+
+    /// The audit's scenario on the engine: the server reports a tip above the expiry height of
+    /// a send it never relayed. Without a clock (every build before, and this one until the
+    /// glue sets one) the send expires at once: its input is spendable again. With a clock it
+    /// stays pending, its input spent and its status request alive, until the wait is over.
+    #[test]
+    fn inflated_tip_releases_the_inputs_of_a_built_send_only_after_the_wait() {
+        let (bytes, mut db) = golden();
+        let tx = pending(&db);
+        let txid = tx.txid();
+        let created = tx.created().unwrap();
+        let expiry = tx.expiry_height().unwrap();
+        let wait = tx.expiry_wait(&funded_network()).unwrap();
+        let honest_tip = db.chain_height().unwrap().unwrap();
+        assert!(honest_tip < expiry);
+        let before = balance(&db);
+        assert!(!db.is_expired_for_history(&txid, honest_tip));
+        assert!(status_requested(&db, txid));
+
+        // The inflated tip: 121 blocks above the tip the send was built on.
+        let inflated = BlockHeight::from(tx.target_height().unwrap()) + 121;
+        assert!(inflated > expiry);
+
+        // No clock: today's rule. The send's inputs come back and its change goes (the
+        // vulnerability, and what the live build does with this very blob).
+        db.update_chain_tip(inflated).unwrap();
+        assert!(db.is_expired_for_history(&txid, inflated));
+        let released = balance(&db);
+        assert_ne!(released, before, "without a clock the height alone expires the send");
+        assert!(released.2 > before.2, "its input counts again: {released:?} against {before:?}");
+        assert!(!inputs_spent(&db, &txid, inflated));
+
+        // Ten minutes after the build, by the device's clock: nothing has changed for the
+        // wallet. (The notes' confirmations moved with the tip; the totals did not.)
+        clock_at(&mut db, created + Duration::minutes(10));
+        assert!(!db.is_expired_for_history(&txid, inflated), "still pending");
+        let held = balance(&db);
+        assert_eq!(held.2, before.2, "the balance is the one before the inflated tip");
+        assert_eq!(held.1, before.1, "the send's change is still waiting for it");
+        assert!(inputs_spent(&db, &txid, inflated), "the input stays spent");
+        assert!(status_requested(&db, txid));
+        // The server also says it does not know the transaction, at its inflated tip: the
+        // status request stays while the wait runs (before: dropped, never asked again).
+        use zcash_client_backend::data_api::TransactionStatus;
+        db.set_transaction_status(txid, TransactionStatus::TxidNotRecognized).unwrap();
+        assert!(status_requested(&db, txid));
+        assert!(db.tx_retrieval_queue.iter().any(|(t, q, _)| *t == txid && matches!(q, TxQueryType::Status)));
+
+        // One second before the wait ends, and at its end.
+        clock_at(&mut db, created + wait - Duration::seconds(1));
+        assert!(!db.is_expired_for_history(&txid, inflated));
+        assert_eq!(balance(&db).2, before.2);
+        assert!(inputs_spent(&db, &txid, inflated));
+        clock_at(&mut db, created + wait);
+        assert!(db.is_expired_for_history(&txid, inflated), "expired once the real chain has had its time");
+        assert_eq!(balance(&db), released, "and its input is spendable again, as today");
+        assert!(!status_requested(&db, txid));
+
+        // Below the expiry height the clock changes nothing, however late it is.
+        let (_, mut db) = golden();
+        clock_at(&mut db, created + wait * 100);
+        assert!(!db.is_expired_for_history(&txid, honest_tip));
+        assert_eq!(balance(&db), before);
+
+        // A clock that jumped far back (the creation time more than a day ahead of it): the
+        // height rule, so that the inputs are not held for good.
+        let (_, mut db) = golden();
+        db.update_chain_tip(inflated).unwrap();
+        clock_at(&mut db, created - Duration::days(2));
+        assert!(db.is_expired_for_history(&txid, inflated));
+        assert_eq!(balance(&db), released);
+
+        // Nothing of this is stored: a wallet with a clock and a ceiling writes the bytes it
+        // read.
+        let (_, mut db) = golden();
+        clock_at(&mut db, created + Duration::minutes(10));
+        db.set_tip_ceiling(Some(inflated));
+        let mut again = vec![];
+        db.encode(&mut again).unwrap();
+        assert!(again == bytes, "the golden blob re-encodes byte for byte with a clock and a ceiling set");
+    }
+
+    /// A transaction the wallet did not build keeps today's rule with a clock too: the
+    /// fixture's unmined send with its creation time removed (as a rescan, or another device
+    /// with the same seed, knows it) expires by height alone.
+    #[test]
+    fn a_send_the_wallet_did_not_build_keeps_the_height_rule() {
+        let (_, mut db) = golden();
+        let tx = pending(&db);
+        let txid = tx.txid();
+        let inflated = BlockHeight::from(tx.target_height().unwrap()) + 121;
+        db.tx_table.get_mut(&txid).unwrap().created = None;
+        clock_at(&mut db, tx.created().unwrap() + Duration::minutes(10));
+        db.update_chain_tip(inflated).unwrap();
+        assert!(db.is_expired_for_history(&txid, inflated));
+        assert!(!inputs_spent(&db, &txid, inflated), "its inputs are released by the height, as before");
+    }
+}
