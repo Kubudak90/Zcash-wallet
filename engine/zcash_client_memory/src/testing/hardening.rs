@@ -25,16 +25,16 @@ use zcash_protocol::{
 use crate::{FORMAT_VERSION, MemoryWalletDb, PRUNING_DEPTH};
 
 /// The path of a golden fixture.
-pub(super) fn golden_path(name: &str) -> PathBuf {
+pub(crate) fn golden_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/golden").join(name)
 }
 
-pub(super) const GOLDEN_MAINNET: &str = "wallet-v1-mainnet-0ac25a7.bin";
-pub(super) const GOLDEN_FUNDED: &str = "wallet-v1-funded-0ac25a7.bin";
+pub(crate) const GOLDEN_MAINNET: &str = "wallet-v1-mainnet-0ac25a7.bin";
+pub(crate) const GOLDEN_FUNDED: &str = "wallet-v1-funded-0ac25a7.bin";
 
 /// The network of the funded fixture: upstream's test network with NU6 through NU6.3 active
 /// from Sapling activation, so that the wallet can hold Ironwood notes.
-pub(super) fn funded_network() -> LocalNetwork {
+pub(crate) fn funded_network() -> LocalNetwork {
     let activation = BlockHeight::from_u32(100_000);
     LocalNetwork {
         nu6: Some(activation),
