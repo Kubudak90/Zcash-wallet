@@ -44,7 +44,7 @@ hash_list() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -
 
 file_size() { wc -c <"$1" | tr -d ' '; }
 
-hex_to_base64() { printf '%s' "$1" | xxd -r -p | base64 | tr -d '\n'; }
+hex_to_base64() { node -e 'process.stdout.write(Buffer.from(process.argv[1], "hex").toString("base64"))' -- "$1"; }
 
 # gh must know `attestation verify --source-digest` (gh 2.6x and later).
 need_gh_attestation() {

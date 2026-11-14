@@ -3,7 +3,7 @@
 # throwaway repository, with stand-ins for gh, wrangler, npm, the Cloudflare API, R2 and the live
 # site: nothing goes to the network, nothing is deployed. Each case changes one thing of a
 # release that passes, and checks what the script refused and which outside calls it made.
-# Needs bash >= 4.4, git, jq, node, xxd, ssh-keygen.
+# Needs bash >= 4.4, git, jq, node, ssh-keygen.
 #
 # Usage: tests/scripts/test-release.sh     (exit status 0 only if every case passes)
 set -uo pipefail
@@ -74,7 +74,7 @@ case "$1" in
   put)
     [ ! -f "$k.bytes" ] || { echo "precondition failed" >&2; exit 1; }
     cp "$3" "$k.bytes"
-    printf '%s' "$4" | xxd -r -p | base64 | tr -d '\n' >"$k.sum"
+    node -e 'process.stdout.write(Buffer.from(process.argv[1], "hex").toString("base64"))' -- "$4" >"$k.sum"
     ;;
 esac
 EOF
@@ -216,7 +216,7 @@ runs() { printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak
 r2store() {
   local k="$FAKE/r2/$(san "${1#/}")"
   cp "$2" "$k.bytes"
-  if [ "$3" = none ]; then : >"$k.sum"; else printf '%s' "$3" | xxd -r -p | base64 | tr -d '\n' >"$k.sum"; fi
+  if [ "$3" = none ]; then : >"$k.sum"; else node -e 'process.stdout.write(Buffer.from(process.argv[1], "hex").toString("base64"))' -- "$3" >"$k.sum"; fi
 }
 relist() { (cd "$FAKE/gh/artifact/dist" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$FAKE/gh/artifact/release/celari-dist.sha256"; cp "$FAKE/gh/artifact/release/celari-dist.sha256" "$FAKE/gh/signed_list"; }
 
@@ -267,7 +267,7 @@ check "(j) ... site/ held no file over 25 MiB" test ! -s "$FAKE/wrangler-big"
 check "(j) ... with the commit's engines.json, both engines" cmp -s "$FAKE/wrangler-engines.json" <(git -C "$R" show "$C:deploy/cloudflare/engines.json")
 check "(i3) ... the absent engine was uploaded once, with its SHA-256" test "$(grep -c "^r2 put assets/webzjs_wallet_bg-N3wN3wN3.wasm .* $NEW_SHA\$" "$FAKE/calls")" = 1
 check "(i3) ... and checked again after the upload" test "$(grep -c '^r2 head assets/webzjs_wallet_bg-N3wN3wN3.wasm' "$FAKE/calls")" = 2
-check "(i3) ... the R2 object now carries the checksum" test "$(cat "$FAKE/r2/$(san assets/webzjs_wallet_bg-N3wN3wN3.wasm).sum")" = "$(printf '%s' "$NEW_SHA" | xxd -r -p | base64)"
+check "(i3) ... the R2 object now carries the checksum" test "$(cat "$FAKE/r2/$(san assets/webzjs_wallet_bg-N3wN3wN3.wasm).sum")" = "$(node -e 'process.stdout.write(Buffer.from(process.argv[1], "hex").toString("base64"))' -- "$NEW_SHA")"
 check "(i) ... the engine of the last release was checked, not uploaded" bash -c '! grep -q "^r2 put assets/webzjs_wallet_bg-0ld0ld00" "$1"' _ "$FAKE/calls"
 printf '# test signers\nrelease@example.invalid namespaces="git" %s\n' "$(cut -d ' ' -f 1,2 "$tmp/key.pub")" >"$tmp/signers"
 check "(k) the signed tag verifies with .github/allowed_signers" git -C "$R" -c gpg.ssh.allowedSignersFile="$tmp/signers" tag -v "$TAG"

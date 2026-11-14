@@ -2,7 +2,7 @@
 # Checks scripts/verify-live.sh (audit 2026-11-14, H1.5; reviewer R9) in a throwaway repository,
 # with a stand-in gh and a stand-in curl that plays the live site from a directory the way
 # Cloudflare's static assets do (auto-trailing-slash: /404.html answers 307 to /404). No network.
-# Needs bash >= 4.4, git, jq, node, xxd, ssh-keygen.
+# Needs bash >= 4.4, git, jq, node, ssh-keygen.
 #
 # Usage: tests/scripts/test-verify-live.sh     (exit status 0 only if every case passes)
 set -uo pipefail

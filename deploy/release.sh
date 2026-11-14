@@ -27,7 +27,7 @@
 #     prints the new version, the previous one and the rollback command; then the signed tag
 #     app-<date>-<short sha> (pushing it is yours).
 # --dry-run does all the checks and the bundle, uploads and deploys nothing, and lists every
-# refusal a real run would make. Needs bash 4.4+, git, gh, jq, node, npm, curl, xxd, and the
+# refusal a real run would make. Needs bash 4.4+, git, gh, jq, node, npm, curl, and the
 # Cloudflare credentials of deploy/README.md. GH, CURL, CF_API, R2, NPM and WRANGLER replace the
 # outside programs (tests/scripts/test-release.sh).
 set -euo pipefail
@@ -36,7 +36,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=deploy/lib.sh
 . "$ROOT/deploy/lib.sh"
 need_bash44
-need_tools git jq node xxd
+need_tools git jq node
 export WRANGLER_SEND_METRICS=false
 
 usage() {

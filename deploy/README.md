@@ -50,7 +50,7 @@ then deploy without these checks, and release.sh refuses while one is.
     Read (the Builds API takes user tokens only). wrangler uses it too.
   - `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`: an R2 API token with Object Read & Write on
     the bucket `celari-app-wasm` only.
-- Tools: bash 4.4 or later, git, gh (logged in), jq, node and npm, curl, xxd (on macOS:
+- Tools: bash 4.4 or later, git, gh (logged in), jq, node and npm, curl (on macOS:
   `brew install bash`).
 - `deploy/cloudflare/wrangler.toml` still marks the settings nobody has read from the live
   Worker yet `# UNCONFIRMED` (compatibility date and flags, preview URLs, logpush,
