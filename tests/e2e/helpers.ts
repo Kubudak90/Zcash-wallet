@@ -1,9 +1,60 @@
 import { generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english';
-import { expect, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
 
 import type { FakeKnobs } from '../../src/engine/fake';
 import { currentMonth } from '../../src/lib/birthday';
+
+export { expect };
+export type { Page };
+
+/** A style attribute that style-src 'self' would refuse, as the probe below records it. */
+export interface StyleAttrReport {
+  /** The element that got the attribute, as `tag.class`. */
+  element: string;
+  source: string;
+  page: string;
+}
+
+/**
+ * Every spec's `test` (import it from here, not from @playwright/test). It measures what
+ * style-src 'self' without 'unsafe-inline' would refuse (audit 2026-11-14, L16b): the dev
+ * server sends that policy as Report-Only (CELARI_CSP_PROBE=1, playwright.config.ts), the
+ * browser fires a securitypolicyviolation event for each violation, and a test fails when it
+ * set a style attribute, which is what dropping 'unsafe-inline' breaks in production. Only
+ * style-src-attr counts: the dev server injects CSS as <style> elements, which the
+ * production build never does, and Chrome does not reliably name @vite/client as their source
+ * (reviewer R10); stylesheets are measured by the real-engine smoke test against `vite
+ * preview`. React's style props go through the CSSOM and are not reported.
+ */
+export const test = base.extend<{ cspStyleAttrProbe: void }>({
+  cspStyleAttrProbe: [
+    async ({ context }, use) => {
+      const reports: StyleAttrReport[] = [];
+      // A binding, not a window array, so reports from every page of the context and from
+      // before a reload or navigation all arrive.
+      await context.exposeBinding('__celariStyleAttrReport', (_source, report: StyleAttrReport) => {
+        reports.push(report);
+      });
+      await context.addInitScript(() => {
+        document.addEventListener('securitypolicyviolation', (e) => {
+          if (e.effectiveDirective !== 'style-src-attr') return;
+          const el = e.target instanceof Element ? e.target : null;
+          const report = {
+            element: el ? `${el.tagName.toLowerCase()}${el.classList.length ? `.${[...el.classList].join('.')}` : ''}` : String(e.target),
+            source: `${e.sourceFile}:${e.lineNumber}:${e.columnNumber}`,
+            page: location.pathname,
+          };
+          const send = (window as unknown as { __celariStyleAttrReport?: (r: typeof report) => Promise<void> }).__celariStyleAttrReport;
+          void send?.(report);
+        });
+      });
+      await use();
+      expect(reports, "style attributes that style-src 'self' would refuse (audit L16b)").toEqual([]);
+    },
+    { auto: true },
+  ],
+});
 
 export const PASSWORD = 'Gizli-Parola-2026';
 // The fake engine's chain tip (src/engine/fake.ts), under NU6.3 (Ironwood) rules.

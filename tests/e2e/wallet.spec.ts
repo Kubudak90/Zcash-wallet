@@ -1,7 +1,7 @@
 import { bech32m } from '@scure/base';
 import { generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english';
-import { expect, test } from '@playwright/test';
+import { expect, test } from './helpers';
 
 import { PASSWORD, UA, createWallet, fillVerification, nav, saveServer, setHidden, storedEntry } from './helpers';
 

@@ -10,6 +10,8 @@ No token, no points, no airdrop promises. Just a private ZEC wallet that works.
 > [!WARNING]
 > Celari is early software and **has not had an independent security audit**. The WebZjs library it is built on also says in its README that it is not audited yet. Do not use it for amounts you cannot afford to lose.
 
+To report a vulnerability, use GitHub's [private vulnerability reporting](https://github.com/Kubudak90/Zcash-wallet/security/advisories/new); see [`SECURITY.md`](SECURITY.md).
+
 > [!IMPORTANT]
 > **This release runs on Zcash's NU6.3 (Ironwood) rules and knows NU7; real-funds tests on mainnet cover receiving, sending and shielding in Ironwood, not yet NU7 or spending from Orchard.** Mainnet moved to Ironwood on 28 July 2026 at block 3,428,143; NU7 activates at block 3,543,405 (early November 2026). Celari's engine is built with the librustzcash releases that implement these upgrades.
 >
@@ -89,7 +91,9 @@ npm run build          # dist/ (fails unless vendor/ matches scripts/webzjs-vend
 npm run test:e2e:real  # mainnet smoke test of the production build
 ```
 
-The fake engine (`src/engine/fake.ts`) is enabled only on the dev server with `VITE_FAKE_ENGINE=1` and never reaches the production bundle.
+The fake engine (`src/engine/fake.ts`) is enabled only on the dev server with `VITE_FAKE_ENGINE=1` and never reaches the production bundle. `npm run build` takes no settings from the environment: it fails in any mode other than `production`, with `NODE_ENV` set to anything else, with any `VITE_` variable in the environment or in an `.env` file, and when an output file carries the fake engine (`buildEnvGuard` in `vite.security.ts`). `.env*` files are ignored by git, and CI fails on a tracked one.
+
+Both Playwright suites measure what a stricter style policy, `style-src 'self'` without `'unsafe-inline'`, would refuse, before production enforces it: the test servers send it as `Content-Security-Policy-Report-Only` (`STYLE_PROBE_CSP` in `vite.security.ts`; the dev server only with `CELARI_CSP_PROBE=1`, which `npm run test:e2e` sets). A UI test fails when it sets a style attribute (import `test` from `tests/e2e/helpers.ts`), and the smoke test lists what the policy reports as CI warnings; production headers do not change until both stay empty.
 
 `build:webzjs` applies the patches in `patches/webzjs/` to the pinned commit in order (scan progress counters, a lock fix, memo support, the librustzcash 2026-10 releases with Ironwood and NU7), copies `engine/webzjs.Cargo.lock` as the lockfile and builds with `--locked`. A patch that does not apply, or an uncommitted, untracked or index-hidden file under `patches/webzjs/` or `engine/`, stops the build. Details: [`patches/webzjs/README.md`](patches/webzjs/README.md).
 
@@ -110,7 +114,7 @@ CI builds WebZjs from source and compares the SHA-256 of every file in `vendor/`
 
 ## Deployment
 
-The wallet runs at **https://app.celariwallet.com** and the website at **https://celariwallet.com**, on Vercel: two projects on two origins, so nothing of the website runs next to the wallet's keys. Vercel does not build the wallet. What it serves is the `celari-dist` artifact of CI's from-source build of `main`; `deploy/make-branch.sh` puts it on a temporary `deploy/app` branch only if its wasm files are in `scripts/webzjs-vendor.sha256`, and the branch is deleted after the release, so `main` is the repository's only branch. The steps are in [`deploy/README.md`](deploy/README.md); the website is in [`landing/`](landing/README.md).
+The wallet runs at **https://app.celariwallet.com** and the website at **https://celariwallet.com**, on Cloudflare Workers: two Workers on two origins, so nothing of the website runs next to the wallet's keys. Cloudflare does not build the wallet. `deploy/release.sh <commit>` deploys CI's build of a commit of `main` and nothing else: it requires the push run's build, smoke-test and attestation jobs to have passed, verifies the build provenance attestation CI signed for the build's hash list, checks every file against it, compares the live Worker's settings with `deploy/cloudflare/wrangler.toml`, uploads the engine wasm (over Cloudflare's 25 MiB static-asset limit) to R2 with its SHA-256 checksum and never overwrites one, deploys with a pinned wrangler, makes a signed release tag that records the hash list's SHA-256, pushes it and attaches the build and its hash list to a GitHub Release of that tag. A weekly CI workflow (`scripts/verify-live.sh`) checks that the live site still serves those exact bytes and headers. The Worker's code and configuration are in [`deploy/cloudflare/`](deploy/cloudflare/), the steps and the rollback in [`deploy/README.md`](deploy/README.md); the website is in [`landing/`](landing/README.md). Both sites publish the security contact as `/.well-known/security.txt` (RFC 9116; [`SECURITY.md`](SECURITY.md) says when to renew it). `deploy/vercel.json` and `deploy/make-branch.sh` are left from the earlier Vercel hosting and are no longer used.
 
 To host it yourself: WebZjs uses `SharedArrayBuffer`, so the page must be **cross-origin isolated**. The server must send:
 
@@ -119,7 +123,7 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-`public/_headers` does this for Netlify and Cloudflare Pages, together with a strict Content-Security-Policy header (for Vercel, the same is in `deploy/vercel.json`). GitHub Pages cannot send custom headers, so it does not work. The production build also carries the policy as a `<meta>` tag, and the build fails if it cannot add it.
+`public/_headers` does this for Cloudflare Workers static assets (and Netlify), together with a strict Content-Security-Policy header and the other headers app.celariwallet.com sends. The engine wasm is about 60 MB, over the 25 MiB file limit of Cloudflare's static assets; `deploy/cloudflare/handler.js` shows one way to serve it from R2 with the same headers. GitHub Pages cannot send custom headers, so it does not work. The production build also carries the policy as a `<meta>` tag, and the build fails if it cannot add it.
 
 ## Roadmap
 

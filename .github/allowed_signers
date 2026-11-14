@@ -1,0 +1,22 @@
+# SSH keys that sign Celari's release tags (app-<date>-<short sha>; audit 2026-11-14, H1.6).
+#
+# deploy/release.sh refuses to deploy until this file lists a key, and until git signs with one
+# of the keys listed here (it signs a scratch object and verifies it against this file of the
+# commit it releases; no tag is made for that). scripts/verify-live.sh, and release.sh when it
+# looks for the last release, trust only release tags signed by the keys this file lists on
+# main.
+#
+# One key per line, in ssh-keygen's allowed signers format (no e-mail address needed; the first
+# field is just a name):
+#
+#   celari-release namespaces="git" ssh-ed25519 AAAA...
+#
+# To add the release key (only the public key ever goes here):
+#   1. ssh-keygen -t ed25519 -C "celari release" -f ~/.ssh/celari_release
+#      (or use an existing SSH key; a hardware-backed ed25519-sk key is better)
+#   2. In your checkout:
+#        git config gpg.format ssh
+#        git config user.signingkey ~/.ssh/celari_release.pub
+#   3. printf 'celari-release namespaces="git" %s\n' "$(cut -d ' ' -f 1,2 ~/.ssh/celari_release.pub)" >> .github/allowed_signers
+#   4. Commit this file in a reviewed pull request. A key is removed the same way; tags it signed
+#      then no longer verify, which is what removing it means.

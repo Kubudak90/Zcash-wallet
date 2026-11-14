@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './helpers';
 
 import type { FakeKnobs } from '../../src/engine/fake';
 import { PASSWORD, TIP, UA, createWallet, en, fakeEngine, nav, restoreFromThisMonth, setKnobs } from './helpers';

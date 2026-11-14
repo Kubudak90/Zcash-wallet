@@ -8,6 +8,7 @@ import { blake2b } from '@noble/hashes/blake2';
 import { sha256 } from '@noble/hashes/sha256';
 
 import { acceptsMemo, checkAddress } from '../lib/address';
+import { FAKE_ENGINE_MARKER } from './fake-marker';
 import { CrashWatch } from './webzjs-crash';
 import { buildError, sendError, walletError } from './webzjs-errors';
 import type {
@@ -303,7 +304,11 @@ function sentPool(to: string, change: bigint, ironwood: boolean): string {
   return change > 0n && recipient !== shielded ? 'mixed' : recipient;
 }
 
+export { FAKE_ENGINE_MARKER };
+
 export class FakeEngine implements ZcashEngine {
+  /** Kept in every bundle that holds this class, for buildEnvGuard's output scan (audit 2026-11-14, M6). */
+  readonly marker: string = FAKE_ENGINE_MARKER;
   private accounts: FakeAccount[] = [];
   private opened = false;
   /** The running pass; summary() waits for it, as WebZjs waits for its database lock. */

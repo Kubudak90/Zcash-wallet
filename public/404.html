@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- The page Cloudflare's static assets answer for a path that is not a file of the site, when
+     wrangler.toml's not_found_handling is "404-page". No script and no inline style: the CSP
+     header (public/_headers) allows neither. -->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg" />
+    <title>Not found · Celari</title>
+  </head>
+  <body>
+    <main>
+      <h1>Page not found</h1>
+      <p>There is nothing at this address. <a href="/">Open Celari</a></p>
+      <p lang="tr">Bu adreste bir sayfa yok. <a href="/">Celari'yi aç</a></p>
+    </main>
+  </body>
+</html>
