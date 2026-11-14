@@ -440,3 +440,24 @@ test('the dormant version 3 upgrade stores the vault and its blobs in one transa
   expect(await idb(page, 'db')).toEqual({ iv: 'cmVzZWFsZWQ=', ct: 'BBBB' });
   expect(await idb(page, 'db-legacy')).toEqual(leftover);
 });
+
+// The live build (8de9946) saves in browsers without Array.prototype.at (Safari before 15.4, the
+// ones the controller already allows for where it finds no Web Locks). Every write of the vault
+// and the database goes through storage.ts's one read-then-write transaction, so that code must
+// not need a newer built-in than the live build's did.
+test('a wallet is stored and saved in a browser without Array.prototype.at', async ({ page }) => {
+  await page.addInitScript(() => {
+    delete (Array.prototype as { at?: unknown }).at;
+  });
+  await createWallet(page);
+  expect(await page.evaluate(() => 'at' in Array.prototype)).toBe(false);
+  expect(await idb(page, 'vault')).toMatchObject({ v: 2 });
+  const db = await idb(page, 'db');
+  expect(db).toBeDefined();
+  // A save after the first one: the fresh address Receive shows is recorded in the database.
+  await nav(page, 'Receive');
+  await expect.poll(() => idb(page, 'db')).not.toEqual(db);
+  await lock(page);
+  await unlock(page);
+  await expect(page.getByTestId('balance-total')).toContainText('1.75');
+});

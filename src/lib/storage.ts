@@ -80,7 +80,9 @@ function readThenWrite<T>(decide: (stored: Stored, s: IDBObjectStore) => T, extr
         const settings = s.get('settings');
         const extra = extraKeys.map((key) => [key, s.get(key)] as const);
         // The requests of one transaction complete in order: the others are done by the last.
-        (extra.at(-1)?.[1] ?? settings).onsuccess = () => {
+        // Indexed, not .at(-1): every save goes through here, also in browsers without it
+        // (Safari before 15.4), where the live build saves.
+        (extra[extra.length - 1]?.[1] ?? settings).onsuccess = () => {
           try {
             const read = { vault: vault.result, meta: meta.result, settings: settings.result };
             const more = Object.fromEntries(extra.map(([key, request]) => [key, request.result as unknown]));
