@@ -192,7 +192,8 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     ///
     /// During the rescan the balance drops and rebuilds: every transaction is unmined, one
     /// the wallet did not create does not count until its block is scanned again, and one
-    /// it created counts only while its expiry height has not passed. A note can look unspent
+    /// it created counts only while its expiry height has not passed (with a clock, also
+    /// while the wall-clock wait of its expiry runs, `set_wall_clock`). A note can look unspent
     /// until the block of the transaction spending it is scanned again, and nothing is
     /// spendable until the notes have their positions back: spend only once the rescan has
     /// completed. A sync pass puts the subtree roots again (honest roots insert into the

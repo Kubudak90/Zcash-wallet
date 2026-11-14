@@ -377,9 +377,15 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     ///   from NU7, 37.5 s before). A real chain keeps its target spacing on average: the
     ///   difficulty follows within a few dozen blocks.
     ///
+    /// A block's time here is the median of its own and the ten blocks' below it (as the
+    /// consensus rules' median time past), not the single value: a miner may stamp a block up
+    /// to two hours ahead of its clock, and one such block on the real chain must not stop
+    /// every wallet from building for hours. Made-up blocks gain nothing by it: their median
+    /// is made up too, five blocks back.
+    ///
     /// Together: blocks appended to a real tip (whose time is about `now`) must each add
     /// half the target spacing to the time, and may reach two hours past `now` at most, so
-    /// there are about 600 of them at most after NU7.
+    /// there are fewer than 600 of them after NU7.
     ///
     /// What it does not bound (the residual of M2): the block times are the server's word
     /// too. A server that also gave false, earlier times for the real blocks the wallet
@@ -387,30 +393,71 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// server) gains one more block for each such block; only the tip ceiling
     /// ([`Self::set_tip_ceiling`]) bounds that. `None` for a wallet that has scanned nothing.
     pub fn implausible_tip_time(&self, now: time::OffsetDateTime) -> Option<ImplausibleTipTime> {
+        /// The blocks a block's time is the median of.
+        const MEDIAN_SPAN: usize = 11;
+        fn median(times: &std::collections::VecDeque<u32>) -> u32 {
+            let mut sorted = [0u32; MEDIAN_SPAN];
+            for (slot, time) in sorted.iter_mut().zip(times) {
+                *slot = *time;
+            }
+            sorted.sort_unstable();
+            sorted[MEDIAN_SPAN / 2]
+        }
+
         let (&tip, tip_block) = self.blocks.iter().next_back()?;
         let tip_time = tip_block.block_time;
         let now = u64::try_from(now.unix_timestamp()).unwrap_or(0);
         let refusal = |blocks: u32, span_secs: u32| ImplausibleTipTime { tip, tip_time, now, blocks, span_secs };
-        if u64::from(tip_time) > now.saturating_add(TIP_TIME_AHEAD_SECS) {
-            return Some(refusal(0, 0));
-        }
-        // Twice the least seconds the blocks above the one being looked at must span (twice:
-        // half of 25 s is not a whole number).
+
+        // Walking down from the tip while the blocks are in a row. `times` holds the times of
+        // the last blocks visited (at most MEDIAN_SPAN, the lowest in front), and `least`, for
+        // each of them, twice the least seconds the blocks above it up to the tip must span
+        // (twice: half of 25 s is not a whole number).
+        let mut times = std::collections::VecDeque::with_capacity(MEDIAN_SPAN);
+        let mut least = std::collections::VecDeque::with_capacity(MEDIAN_SPAN);
         let mut least_doubled = 0u64;
-        let mut above = tip;
-        for (k, (&height, block)) in (1u32..).zip(self.blocks.range(..tip).rev()) {
+        let mut above = tip + 1;
+        // The tip's median time, once the walk has the blocks for it.
+        let mut tip_median = None;
+        for (visited, (&height, block)) in (1u32..).zip(self.blocks.range(..=tip).rev()) {
             if height + 1 != above {
                 break;
             }
-            least_doubled += consensus::pow_target_spacing(&self.params, above).as_secs();
+            if height != tip {
+                least_doubled += consensus::pow_target_spacing(&self.params, above).as_secs();
+            }
             above = height;
-            // k + 1 blocks, from `height` to the tip.
-            if k + 1 >= TIP_SPAN_MIN_BLOCKS {
-                let span = u64::from(tip_time.saturating_sub(block.block_time));
-                if 2 * span < least_doubled {
-                    return Some(refusal(k + 1, u32::try_from(span).unwrap_or(u32::MAX)));
+            if times.len() == MEDIAN_SPAN {
+                times.pop_back();
+                least.pop_back();
+            }
+            times.push_front(block.block_time);
+            least.push_front(least_doubled);
+            if times.len() < MEDIAN_SPAN {
+                continue;
+            }
+            // The median of `height ..= height + 10` is the time of the block at `height + 10`.
+            let Some(tip_median) = tip_median else {
+                let median = median(&times);
+                if u64::from(median) > now.saturating_add(TIP_TIME_AHEAD_SECS) {
+                    return Some(refusal(0, 0));
+                }
+                tip_median = Some(median);
+                continue;
+            };
+            // The blocks from `height + 10` to the tip.
+            let blocks = visited - (MEDIAN_SPAN as u32 - 1);
+            if blocks >= TIP_SPAN_MIN_BLOCKS {
+                let span = u64::from(tip_median.saturating_sub(median(&times)));
+                if 2 * span < *least.back().expect("as long as `times`") {
+                    return Some(refusal(blocks, u32::try_from(span).unwrap_or(u32::MAX)));
                 }
             }
+        }
+        // Fewer than eleven blocks in a row: the tip's own time is all there is to hold
+        // against the clock.
+        if tip_median.is_none() && u64::from(tip_time) > now.saturating_add(TIP_TIME_AHEAD_SECS) {
+            return Some(refusal(0, 0));
         }
         None
     }
@@ -770,18 +817,31 @@ mod tests {
         let honest = wallet(&|i| t0 + 25 * i, 2_000);
         let tip_time = t0 + 25 * 1_999;
         assert_eq!(honest.implausible_tip_time(at(u64::from(tip_time) + 300)), None);
-        // A clock up to two hours behind the tip's time is still fine; further behind is not.
-        assert_eq!(honest.implausible_tip_time(at(u64::from(tip_time) - TIP_TIME_AHEAD_SECS)), None);
+        // A clock up to two hours behind the tip's time (the median of the last eleven blocks,
+        // which is the sixth from the top's here) is still fine; further behind is not.
+        let median = u64::from(tip_time) - 5 * 25;
+        assert_eq!(honest.implausible_tip_time(at(median - TIP_TIME_AHEAD_SECS)), None);
         assert_eq!(
-            honest.implausible_tip_time(at(u64::from(tip_time) - TIP_TIME_AHEAD_SECS - 1)),
+            honest.implausible_tip_time(at(median - TIP_TIME_AHEAD_SECS - 1)),
             Some(ImplausibleTipTime {
                 tip: h(first + 1_999),
                 tip_time,
-                now: u64::from(tip_time) - TIP_TIME_AHEAD_SECS - 1,
+                now: median - TIP_TIME_AHEAD_SECS - 1,
                 blocks: 0,
                 span_secs: 0
             })
         );
+        // Blocks stamped far off the real time, as a miner may (up to two hours ahead of its
+        // clock, or back to just after the median of the eleven before): single ones do not
+        // stop a wallet from building on a real chain.
+        for (at_block, off) in [(1_999u32, 7_000i64), (1_999, -150), (1_900, 7_000), (1_700, 7_000), (1_500, -7_000), (1_994, 7_000)] {
+            let stamped = wallet(&|i| (i64::from(t0 + 25 * i) + if i == at_block { off } else { 0 }) as u32, 2_000);
+            assert_eq!(
+                stamped.implausible_tip_time(at(u64::from(tip_time) + 30)),
+                None,
+                "one block at {at_block} stamped {off} s off"
+            );
+        }
 
         // 500 blocks one second apart appended to an honest chain: refused for the shortest
         // run that is too fast, however long the honest chain below.
@@ -789,15 +849,17 @@ mod tests {
         let refused = inflated.implausible_tip_time(at(u64::from(t0) + 25 * 1_499 + 600)).expect("refused");
         assert_eq!((refused.blocks, refused.span_secs), (TIP_SPAN_MIN_BLOCKS, TIP_SPAN_MIN_BLOCKS - 1));
 
-        // More than 600 blocks at just over half the target spacing reach past the clock's two
-        // hours; at exactly half the spacing 576 fit and no more: the bound on what a server
-        // can append to a chain whose times were true.
+        // Blocks appended at 13 s each, just over half the target spacing, reach past the
+        // clock's two hours after 558 (13 s x 553 for the median, five blocks under the top):
+        // the bound on what a server can append to a chain whose times were true. At exactly
+        // half the spacing it is 581, under the 600 the expiry rule's wait counts from.
         let appended = |n: u32| {
-            let db = wallet(&|i| if i < 1_000 { t0 + 25 * i } else { t0 + 25 * 999 + (25 * (i - 999)) / 2 }, 1_000 + n);
+            let db = wallet(&|i| if i < 1_000 { t0 + 25 * i } else { t0 + 25 * 999 + 13 * (i - 999) }, 1_000 + n);
             db.implausible_tip_time(at(u64::from(t0) + 25 * 999))
         };
-        assert_eq!(appended(576), None);
-        assert!(appended(577).is_some_and(|r| r.blocks == 0), "{:?}", appended(577));
+        assert_eq!(appended(558), None);
+        assert!(appended(559).is_some_and(|r| r.blocks == 0), "{:?}", appended(559));
+        assert!(TIP_TIME_AHEAD_SECS * 2 / 25 + 5 < u64::from(crate::EXPIRY_TIP_SPAN_BLOCKS));
         // The same blocks packed closer to stay under the clock's limit: too fast.
         let packed = wallet(&|i| if i < 1_000 { t0 + 25 * i } else { t0 + 25 * 999 + 10 * (i - 999) }, 1_700);
         assert!(packed.implausible_tip_time(at(u64::from(t0) + 25 * 999)).is_some_and(|r| r.blocks > 0));
@@ -806,10 +868,16 @@ mod tests {
         let hidden = wallet(&|i| if i < 100 { t0 + 100_000 * i } else { t0 + 100_000 * 99 + (i - 99) }, 800);
         assert!(hidden.implausible_tip_time(at(u64::from(t0) + 100_000 * 99 + 700)).is_some());
 
-        // Fewer than TIP_SPAN_MIN_BLOCKS in a row (a new wallet, or a gap below the newest
-        // range): too few to judge, whatever their times.
-        let few = wallet(&|i| t0 + i, TIP_SPAN_MIN_BLOCKS - 1);
+        // Fewer than TIP_SPAN_MIN_BLOCKS in a row, counted where the medians can be taken (a
+        // new wallet, or a gap below the newest range): too few to judge, whatever their times.
+        let few = wallet(&|i| t0 + i, TIP_SPAN_MIN_BLOCKS - 1 + 10);
         assert_eq!(few.implausible_tip_time(at(u64::from(t0) + 1_000)), None);
+        let enough = wallet(&|i| t0 + i, TIP_SPAN_MIN_BLOCKS + 10);
+        assert!(enough.implausible_tip_time(at(u64::from(t0) + 1_000)).is_some());
+        // A handful of blocks: only the tip's own time can be held against the clock.
+        let handful = wallet(&|i| t0 + i, 5);
+        assert_eq!(handful.implausible_tip_time(at(u64::from(t0))), None);
+        assert!(handful.implausible_tip_time(at(u64::from(t0) - TIP_TIME_AHEAD_SECS)).is_some_and(|r| r.blocks == 0));
         let mut gap = wallet(&|i| t0 + i, 500);
         gap.blocks.remove(&h(first + 499 - 50));
         assert_eq!(gap.implausible_tip_time(at(u64::from(t0) + 1_000)), None);
