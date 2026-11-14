@@ -34,7 +34,13 @@ cat >"$tmp/bin/fake-gh" <<'EOF'
 #!/usr/bin/env bash
 printf 'gh %s\n' "$*" >>"$FAKE/calls"
 case "$1 $2" in
-  "api -X") cat "$FAKE/gh/runs" ;;
+  "api -X")
+    # The run list, or the jobs of one run (jobs.<run id> if the case wrote one).
+    case "$4" in
+      */jobs) id="${4%/jobs}"; id="${id##*/}"; cat "$FAKE/gh/jobs.$id" 2>/dev/null || cat "$FAKE/gh/jobs" ;;
+      *) cat "$FAKE/gh/runs" ;;
+    esac
+    ;;
   "run download")
     dir=""
     while [ "$#" -gt 0 ]; do [ "$1" = -D ] && dir="$2"; shift; done
@@ -187,6 +193,7 @@ fresh() {
   (cd "$FAKE/gh/artifact/dist" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$FAKE/gh/artifact/release/celari-dist.sha256"
   cp "$FAKE/gh/artifact/release/celari-dist.sha256" "$FAKE/gh/signed_list"
   runs "$C"
+  printf 'Typecheck, unit and UI tests\tsuccess\nEngine dependencies (advisories, sources, licences)\tsuccess\nBuild WebZjs from source, production build, mainnet smoke test\tsuccess\nAttest the release hash list\tsuccess\n' >"$FAKE/gh/jobs"
   cfput accounts/acct/workers/scripts/celari-app/settings "$LIVE_SETTINGS"
   cfput accounts/acct/workers/scripts/celari-app/subdomain '{"success": true, "result": {"enabled": true, "previews_enabled": true}}'
   cfput 'accounts/acct/workers/domains?service=celari-app' '{"success": true, "result": [{"hostname": "app.celariwallet.com", "service": "celari-app"}, {"hostname": "celariwallet.com", "service": "celari-site"}]}'
@@ -298,13 +305,32 @@ expect 1 "(n) a GPG signing setup (tags are checked against SSH allowed_signers)
 
 fresh
 printf '901\tpull_request\tfeature\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n902\tpush\tother\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n903\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tsomeone/fork\t2026-11-14T10:00:00Z\n' "$C" "$C" "$C" >"$FAKE/gh/runs"
-expect 1 "(b) only a pull request run, a push of another branch and a fork's run" "no successful push run" release "$C"
+expect 1 "(b) only a pull request run, a push of another branch and a fork's run" "no push run of .* whose jobs" release "$C"
 check "(b) ... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
 
 fresh
 printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n905\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T12:00:00Z\n' "$C" "$C" >"$FAKE/gh/runs"
-expect 0 "several push runs (re-runs): the newest is used, all are printed" "several successful push runs" release "$C" --dry-run
+expect 0 "several push runs (re-runs): the newest is used, all are printed" "several push runs of .* passed" release "$C" --dry-run
 check "... run 905 was downloaded" grep -q '^gh run download 905 ' "$FAKE/calls"
+
+# Release gating names the jobs that build, test and attest; the advisory job is not one of
+# them (DECISIONS, D1-R16): a new RustSec advisory must not block an urgent fix.
+fresh
+printf '901\tpush\tmain\t%s\tfailure\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n' "$C" >"$FAKE/gh/runs"
+sed -i.bak 's/^\(Engine dependencies.*\)	success$/\1	failure/' "$FAKE/gh/jobs"
+expect 0 "a push run whose advisory job failed, all release jobs passed" "CI run 901" release "$C" --dry-run
+fresh
+printf '901\tpush\tmain\t%s\tfailure\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n' "$C" >"$FAKE/gh/runs"
+sed -i.bak 's/^\(Build WebZjs.*\)	success$/\1	failure/' "$FAKE/gh/jobs"
+expect 1 "a push run whose build and smoke test job failed" "no push run of .* whose jobs" release "$C"
+check "... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
+fresh
+grep -v '^Attest' "$FAKE/gh/jobs" >"$FAKE/gh/jobs.new" && mv "$FAKE/gh/jobs.new" "$FAKE/gh/jobs"
+expect 1 "a push run without the attest job" "no push run of .* whose jobs" release "$C"
+fresh
+printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n905\tpush\tmain\t%s\tfailure\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T12:00:00Z\n' "$C" "$C" >"$FAKE/gh/runs"
+printf 'Build WebZjs from source, production build, mainnet smoke test\tcancelled\n' >"$FAKE/gh/jobs.905"
+expect 0 "a newer re-run that was cancelled: the older passing run is used" "CI run 901" release "$C" --dry-run
 
 fresh
 touch "$FAKE/gh/attest_fail"

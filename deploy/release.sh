@@ -8,7 +8,8 @@
 # In order, stopping at the first refusal:
 #  1. <commit> is on origin/main; git can make an SSH-signed tag with a key that
 #     .github/allowed_signers (at <commit>) trusts (checked before anything remote is changed).
-#  2. CI's successful push run of <commit> on main; its celari-release artifact, downloaded into
+#  2. CI's push run of <commit> on main whose release jobs passed (tests, build and smoke test,
+#     attestation; not the advisory audit, deploy/lib.sh); its celari-release artifact, downloaded into
 #     a temporary directory; the build provenance attestation of release/celari-dist.sha256
 #     (this repository's ci.yml, refs/heads/main, <commit>, GitHub's runners).
 #  3. The whole tree: dist/ and the list only, regular files only, dist/ equal to the list, its

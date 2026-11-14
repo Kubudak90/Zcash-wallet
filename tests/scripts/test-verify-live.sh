@@ -27,7 +27,13 @@ cat >"$tmp/bin/fake-gh" <<'EOF'
 #!/usr/bin/env bash
 printf 'gh %s\n' "$*" >>"$FAKE/calls"
 case "$1 $2" in
-  "api -X") cat "$FAKE/runs" ;;
+  "api -X")
+    # The run list, or the jobs of one run (jobs.<run id> if the case wrote one).
+    case "$4" in
+      */jobs) id="${4%/jobs}"; id="${id##*/}"; cat "$FAKE/jobs.$id" 2>/dev/null || cat "$FAKE/jobs" ;;
+      *) cat "$FAKE/runs" ;;
+    esac
+    ;;
   "run download")
     dir=""
     while [ "$#" -gt 0 ]; do [ "$1" = -D ] && dir="$2"; shift; done
@@ -124,6 +130,7 @@ fresh() {
   (cd "$D" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$FAKE/artifact/release/celari-dist.sha256"
   cp "$FAKE/artifact/release/celari-dist.sha256" "$FAKE/signed_list"
   printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n' "$C" >"$FAKE/runs"
+  printf 'Typecheck, unit and UI tests\tsuccess\nEngine dependencies (advisories, sources, licences)\tsuccess\nBuild WebZjs from source, production build, mainnet smoke test\tsuccess\nAttest the release hash list\tsuccess\n' >"$FAKE/jobs"
   cp -R "$D" "$FAKE/live"
   rm "$FAKE/live/_headers"
   sed -n 's/^  //p' "$ROOT/public/_headers" | grep -v '^Cache-Control' >"$FAKE/live.headers"

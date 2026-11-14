@@ -52,27 +52,51 @@ need_gh_attestation() {
     die "this gh cannot check an attestation's source commit (attestation verify --source-digest); update gh"
 }
 
-# find_push_run <commit>: the id of CI's successful push run of <commit> on main in this
-# repository. Several (re-runs): the newest; all are printed.
+# The jobs of ci.yml a release needs, by name: typecheck and tests, the from-source build with
+# the mainnet smoke test, and the attestation. Not the engine dependency audit: a newly published
+# RustSec advisory turns that job red with no change in the repository, and must not block
+# shipping a fix (DECISIONS, D1-R16); it is reviewed on its own. Renaming one of these jobs in
+# ci.yml makes releases refuse until this list follows.
+RELEASE_JOBS=(
+  "Typecheck, unit and UI tests"
+  "Build WebZjs from source, production build, mainnet smoke test"
+  "Attest the release hash list"
+)
+
+# release_jobs_passed <run id>: every job of RELEASE_JOBS concluded success in the run's
+# latest attempt.
+release_jobs_passed() {
+  local jobs j
+  jobs="$("$GH" api -X GET "repos/$REPO/actions/runs/$1/jobs" -f filter=latest -f per_page=100 \
+    --jq '.jobs[] | [.name, .conclusion] | @tsv')" || return 1
+  for j in "${RELEASE_JOBS[@]}"; do
+    grep -q -x -F -- "$j"$'\t'"success" <<<"$jobs" || { say "run $1: job \"$j\" did not pass"; return 1; }
+  done
+}
+
+# find_push_run <commit>: the id of CI's push run of <commit> on main in this repository whose
+# release jobs all passed. Several (re-runs): the newest such run; all are printed.
 find_push_run() {
   local commit="$1" lines line id event branch sha conclusion path repo created
   lines="$("$GH" api -X GET "repos/$REPO/actions/workflows/ci.yml/runs" \
-    -f event=push -f branch=main -f head_sha="$commit" -f status=success -f per_page=100 \
+    -f event=push -f branch=main -f head_sha="$commit" -f status=completed -f per_page=100 \
     --jq '.workflow_runs[] | [.id, .event, .head_branch, .head_sha, .conclusion, .path, .head_repository.full_name, .created_at] | @tsv')" ||
     die "could not list the CI runs of $commit"
   local ok=()
   while IFS=$'\t' read -r id event branch sha conclusion path repo created; do
     [ -n "$id" ] || continue
     if [[ "$id" =~ ^[0-9]+$ ]] && [ "$event" = push ] && [ "$branch" = main ] && [ "$sha" = "$commit" ] &&
-      [ "$conclusion" = success ] && [ "$path" = "$CI_WORKFLOW" ] && [ "$repo" = "$REPO" ]; then
+      [ "$path" = "$CI_WORKFLOW" ] && [ "$repo" = "$REPO" ] && release_jobs_passed "$id"; then
       ok+=("$created"$'\t'"$id")
+      [ "$conclusion" = success ] || say "run $id concluded $conclusion, but its release jobs passed (a job outside them failed, e.g. the advisory audit)"
     else
       say "not used: run $id ($event of $branch at $sha, $conclusion, $path, $repo)"
     fi
   done <<<"$lines"
-  [ "${#ok[@]}" -gt 0 ] || die "no successful push run of $commit on main ($CI_WORKFLOW in $REPO); push it to main and wait for CI"
+  [ "${#ok[@]}" -gt 0 ] ||
+    die "no push run of $commit on main ($CI_WORKFLOW in $REPO) whose jobs $(printf '"%s", ' "${RELEASE_JOBS[@]}" | sed 's/, $//') all passed; push it to main and wait for CI"
   if [ "${#ok[@]}" -gt 1 ]; then
-    say "several successful push runs of $commit; using the newest:"
+    say "several push runs of $commit passed their release jobs; using the newest:"
     printf '  %s\n' "${ok[@]}" >&2
   fi
   printf '%s\n' "${ok[@]}" | LC_ALL=C sort -r | head -n 1 | cut -f 2
