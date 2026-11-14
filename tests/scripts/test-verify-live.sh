@@ -6,6 +6,8 @@
 #
 # Usage: tests/scripts/test-verify-live.sh     (exit status 0 only if every case passes)
 set -uo pipefail
+# No case reads the terminal: a stand-in that waited for input would hang the run.
+exec </dev/null
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 tmp="$(mktemp -d)"
@@ -56,7 +58,7 @@ printf 'curl %s\n' "$*" >>"$FAKE/calls"
 body="" hdrs="" url=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -o) body="$2"; shift ;; -D) hdrs="$2"; shift ;; -w | -H | --proto | --max-redirs) shift ;;
+    -o) body="$2"; shift ;; -D) hdrs="$2"; shift ;; -w | -H | --proto | --max-redirs | --connect-timeout | --max-time) shift ;;
     https://*) url="$1" ;;
   esac
   shift
@@ -79,8 +81,14 @@ elif [ -f "$FAKE/live$p.html" ]; then answer "$FAKE/live$p.html"
 else printf 'content-type: text/plain\n' >"$hdrs"; printf 404
 fi
 EOF
-chmod +x "$tmp/bin/"fake-*
-export GH="$tmp/bin/fake-gh" CURL="$tmp/bin/fake-curl" FAKE="$tmp/fake"
+# On PATH under the real names, so nothing real runs even if a stand-in is not used.
+for real in gh curl; do
+  printf '#!/bin/sh\necho "the real %s was called: $*" >&2\nprintf "real-%s %%s\\n" "$*" >>"$FAKE/calls"\nexit 97\n' "$real" "$real" >"$tmp/bin/$real"
+done
+chmod +x "$tmp/bin/"*
+export CELARI_TEST_STANDINS=1 CELARI_TEST_GH="$tmp/bin/fake-gh" CELARI_TEST_CURL="$tmp/bin/fake-curl" FAKE="$tmp/fake"
+# The names the stand-ins had before (review item 9) are not read: these would fail every case.
+export GH=false CURL=false
 
 ## The repository: one released commit on main with a signed app-* tag.
 ssh-keygen -q -t ed25519 -N '' -C release -f "$tmp/key"
@@ -171,6 +179,12 @@ check "(a) ... every listed file but _headers was fetched" test "$(grep -c '^cur
 check "(g) ... 404.html was fetched as /404 (auto-trailing-slash), not /404.html" bash -c 'grep -q "https://app.celariwallet.com/404 *$" "$1" && ! grep -q "/404.html" "$1"' _ "$FAKE/calls"
 check "(a) ... index.html as /" grep -q 'https://app.celariwallet.com/ *$' "$FAKE/calls"
 check "(a) ... no redirect followed" bash -c '! grep -q -E -- "(^| )(-L|--location)( |$)" "$1"' _ "$FAKE/calls"
+
+check "(a) ... each request with a time limit" bash -c '! grep "^curl " "$1" | grep -q -v -E -- "--connect-timeout [0-9]+ --max-time [0-9]+ "' _ "$FAKE/calls"
+
+fresh
+expect 1 "stand-ins without CELARI_TEST_STANDINS=1: refused" "is set: a stand-in would replace a real tool" env -u CELARI_TEST_STANDINS bash "$R/scripts/verify-live.sh"
+check "... before anything was called" test ! -e "$FAKE/calls"
 
 fresh
 expect 0 "(a) with --commit" "serves the signed build of $C" verify --commit "$C"

@@ -7,6 +7,8 @@
 #
 # Usage: tests/scripts/test-release.sh     (exit status 0 only if every case passes)
 set -uo pipefail
+# No case reads the terminal: a stand-in that waited for input would hang the run.
+exec </dev/null
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 tmp="$(mktemp -d)"
@@ -86,7 +88,7 @@ printf 'curl %s\n' "$*" >>"$FAKE/calls"
 body="" hdrs="" url=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -o) body="$2"; shift ;; -D) hdrs="$2"; shift ;; -w | -H | --proto | --max-redirs) shift ;;
+    -o) body="$2"; shift ;; -D) hdrs="$2"; shift ;; -w | -H | --proto | --max-redirs | --connect-timeout | --max-time) shift ;;
     https://*) url="$1" ;;
   esac
   shift
@@ -114,9 +116,35 @@ if [ "$2" = --dry-run ]; then mkdir -p "$4"; exit 0; fi
 echo "Uploaded celari-app"
 echo "Current Version ID: 22222222-2222-4222-8222-222222222222"
 EOF
-chmod +x "$tmp/bin/"fake-*
-export GH="$tmp/bin/fake-gh" CF_API="$tmp/bin/fake-cf-api" R2="$tmp/bin/fake-r2" CURL="$tmp/bin/fake-curl" \
-  NPM="$tmp/bin/fake-npm" WRANGLER="$tmp/bin/fake-wrangler" CLOUDFLARE_ACCOUNT_ID=acct FAKE="$tmp/fake"
+
+# On PATH under the real names, so that nothing real runs even if a stand-in is not used: gh
+# and npm stop the case; curl (which deploy/lib.sh calls by name for the Cloudflare API and R2
+# when CELARI_TEST_CF_API and CELARI_TEST_R2 are not set) records its arguments and its standard
+# input, and answers from $FAKE/curl-{answer,headers}.
+for real in gh npm; do
+  printf '#!/bin/sh\necho "the real %s was called: $*" >&2\nprintf "real-%s %%s\\n" "$*" >>"$FAKE/calls"\nexit 97\n' "$real" "$real" >"$tmp/bin/$real"
+done
+cat >"$tmp/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE/curl-argv"
+case " $* " in *" --config - "*) cat >>"$FAKE/curl-stdin" ;; esac
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -D) cp "$FAKE/curl-headers" "$2"; shift ;;
+    -o) [ "$2" = /dev/null ] || printf 'object bytes' >"$2"; shift ;;
+  esac
+  shift
+done
+cat "$FAKE/curl-answer"
+EOF
+# The names the stand-ins had before (review item 9): set to this, they must not be used.
+printf '#!/bin/sh\necho "$0 $*" >>"$FAKE/old-name-used"\nexit 96\n' >"$tmp/bin/old-name"
+chmod +x "$tmp/bin/"*
+export CELARI_TEST_STANDINS=1 CELARI_TEST_GH="$tmp/bin/fake-gh" CELARI_TEST_CF_API="$tmp/bin/fake-cf-api" \
+  CELARI_TEST_R2="$tmp/bin/fake-r2" CELARI_TEST_CURL="$tmp/bin/fake-curl" CELARI_TEST_NPM="$tmp/bin/fake-npm" \
+  CELARI_TEST_WRANGLER="$tmp/bin/fake-wrangler" CLOUDFLARE_ACCOUNT_ID=acct FAKE="$tmp/fake"
+export GH="$tmp/bin/old-name" CURL="$tmp/bin/old-name" CF_API="$tmp/bin/old-name" R2="$tmp/bin/old-name" \
+  NPM="$tmp/bin/old-name" WRANGLER="$tmp/bin/old-name"
 
 ## The repository: main with two commits (the last release, tagged, and the one to release).
 
@@ -278,8 +306,75 @@ check "(k) ... and names the run, the list's hash and the versions" bash -c '
 check "(k) ... it points at the released commit" test "$(git -C "$R" rev-parse "$TAG^{commit}")" = "$C"
 check "(k) ... no test tag left behind" test -z "$(git -C "$R" tag --list 'celari-release-signing-test-*')"
 
+check "(j) ... GH, CURL, CF_API, R2, NPM and WRANGLER in the environment were not used" test ! -e "$FAKE/old-name-used"
+
+# Review item 9: a stand-in never replaces a real tool quietly.
+fresh
+expect 0 "stand-ins: the run says in capitals that it is a test" "WARNING: THIS IS A TEST RUN.*CELARI_TEST_GH.*CELARI_TEST_WRANGLER" \
+  bash -c 'bash "$1" "$2" --dry-run 2>&1 | tr "\n" " "' _ "$R/deploy/release.sh" "$C"
+fresh
+expect 1 "stand-ins without CELARI_TEST_STANDINS=1: refused" "CELARI_TEST_GH .*is set: a stand-in would replace a real tool" \
+  env -u CELARI_TEST_STANDINS bash "$R/deploy/release.sh" "$C"
+check "... before anything was called" test ! -e "$FAKE/calls"
+fresh
+expect 1 "one stand-in alone (wrangler) without CELARI_TEST_STANDINS=1: refused" "^error: CELARI_TEST_WRANGLER is set" \
+  env -u CELARI_TEST_STANDINS -u CELARI_TEST_GH -u CELARI_TEST_CF_API -u CELARI_TEST_R2 -u CELARI_TEST_CURL -u CELARI_TEST_NPM bash "$R/deploy/release.sh" "$C"
+check "... before anything was called" test ! -e "$FAKE/calls"
+
+# Without its stand-in a tool is the real one (here the guard of that name on PATH, or the
+# wrangler that npm ci did not install), never the program an old variable names.
+for tool in GH NPM WRANGLER CURL CF_API R2; do
+  fresh
+  : >"$FAKE/curl-answer"
+  : >"$FAKE/curl-headers"
+  expect 1 "without CELARI_TEST_$tool the run fails at the real tool" "" env -u "CELARI_TEST_$tool" bash "$R/deploy/release.sh" "$C" --dry-run
+  check "... and $tool in the environment was not used instead" test ! -e "$FAKE/old-name-used"
+done
+
+# Review items 8, 10 and 11: the real Cloudflare API and R2 requests of deploy/lib.sh (no
+# CELARI_TEST_CF_API or CELARI_TEST_R2), with the recording curl of $tmp/bin. The token and the R2
+# key pair reach curl on its standard input, never as arguments (ps shows those); every request
+# has a time limit; and the functions leave no variable behind in the caller.
+libcall() {
+  env -u CELARI_TEST_CF_API -u CELARI_TEST_R2 CLOUDFLARE_API_TOKEN='tok"en\S3CRET' R2_ACCESS_KEY_ID=K3YID R2_SECRET_ACCESS_KEY=R2S3CRET \
+    bash -c 'set -euo pipefail; ROOT="$1"; . "$1/deploy/lib.sh" 2>/dev/null; shift; v=keep; "$@"; [ "$v" = keep ] || { echo "the caller has v=$v now"; exit 9; }' _ "$R" "$@"
+}
+no_secret_args() { ! grep -q -E 'S3CRET|K3YID|Bearer|Authorization' "$FAKE/curl-argv"; }
+timed() { [ "$(grep -c -E -- '--connect-timeout [0-9]+ --max-time [0-9]+ ' "$FAKE/curl-argv")" = "$(wc -l <"$FAKE/curl-argv" | tr -d ' ')" ]; }
+
+fresh
+printf '{"success": true, "result": []}\n' >"$FAKE/curl-answer"
+expect 0 "Cloudflare API: the answer is passed on" '"success": true' libcall cf_api accounts/acct/workers/scripts
+check "... the token is not among curl's arguments" no_secret_args
+printf 'header = "Authorization: Bearer tok\\"en\\\\S3CRET"\n' >"$tmp/want-stdin"
+check "... it is read from standard input (--config -), quoted" bash -c 'grep -q -- "^--config - " "$1/curl-argv" && cmp -s "$1/curl-stdin" "$2"' _ "$FAKE" "$tmp/want-stdin"
+check "... to api.cloudflare.com, https only" grep -q -- '--proto =https .* https://api.cloudflare.com/client/v4/accounts/acct/workers/scripts$' "$FAKE/curl-argv"
+check "... --connect-timeout and --max-time" timed
+
+fresh
+printf 200 >"$FAKE/curl-answer"
+printf 'Content-Length: 12\r\nx-amz-checksum-sha256: c3Vt\r\n' >"$FAKE/curl-headers"
+expect 0 "R2 head: status, size and stored checksum" "^200 12 c3Vt$" libcall r2_s3 head assets/e.wasm
+check "... the key pair is not among curl's arguments" no_secret_args
+printf 'user = "K3YID:R2S3CRET"\n' >"$tmp/want-stdin"
+check "... it is read from standard input" cmp -s "$FAKE/curl-stdin" "$tmp/want-stdin"
+check "... --connect-timeout and --max-time" timed
+check "... and no variable of the caller was changed (v)" libcall r2_s3 head assets/e.wasm
+fresh
+: >"$FAKE/curl-answer"
+expect 0 "R2 get" "" libcall r2_s3 get assets/e.wasm "$tmp/got.wasm"
+check "... the key pair is not among curl's arguments" no_secret_args
+check "... --connect-timeout and --max-time" timed
+fresh
+: >"$FAKE/curl-answer"
+expect 0 "R2 put" "" libcall r2_s3 put assets/e.wasm "$tmp/old.wasm" "$OLD_SHA"
+check "... the key pair is not among curl's arguments" no_secret_args
+check "... one PUT with the checksum, only if the key is absent" grep -q -- "-X PUT .*If-None-Match: \*.*x-amz-checksum-sha256: .*--upload-file $tmp/old.wasm " "$FAKE/curl-argv"
+check "... --connect-timeout and --max-time" timed
+
 fresh
 expect 0 "(i3) --dry-run: everything checks out" "would upload" release "$C" --dry-run
+check "(l) ... the two requests to the live site have a time limit" test "$(grep -c -E -- '^curl .*--connect-timeout [0-9]+ --max-time [0-9]+ ' "$FAKE/calls")" = 2
 check "(i3) --dry-run: ... no upload" no_put
 check "(i3) --dry-run: ... no deploy, but a bundle" bash -c 'grep -q "^wrangler deploy --dry-run" "$1" && ! grep -q "^wrangler deploy --message" "$1"' _ "$FAKE/calls"
 check "(i3) --dry-run: ... no tag" test -z "$(git -C "$R" tag --list "$TAG")"

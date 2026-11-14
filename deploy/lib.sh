@@ -3,8 +3,10 @@
 # to Cloudflare (API, R2, the live site). Sourced, not run.
 #
 # Every outside program can be replaced, so tests/scripts/ can run both scripts with stand-ins
-# and no network: GH (gh), CURL (curl, for the live site), CF_API (a command that prints the JSON
-# of one Cloudflare API path), R2 (a command that implements r2_s3 below), NPM, WRANGLER.
+# and no network: CELARI_TEST_GH (gh), CELARI_TEST_CURL (curl, for the live site),
+# CELARI_TEST_CF_API (a command that prints the JSON of one Cloudflare API path), CELARI_TEST_R2
+# (a command that implements r2_s3 below), CELARI_TEST_NPM, CELARI_TEST_WRANGLER. See
+# test_standins below: they are refused unless the run says it is a test.
 
 REPO=Kubudak90/Zcash-wallet
 CI_WORKFLOW=.github/workflows/ci.yml
@@ -13,15 +15,55 @@ R2_BUCKET=celari-app-wasm
 STATIC_LIMIT=$((25 * 1024 * 1024))
 EMPTY_SHA256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 
-GH="${GH:-gh}"
-CURL="${CURL:-curl}"
-
 die() {
   echo "error: $*" >&2
   exit 1
 }
 
 say() { printf '%s\n' "$*" >&2; }
+
+# The stand-ins (review of the release pipeline, item 9). A release checked against a stand-in
+# gh or deployed by a stand-in wrangler has checked and deployed nothing, so one that is set in
+# a real run must never pass quietly: the names say what they are for (GH, CURL and NPM are
+# names other tools and shells use), a run that has one set stops unless CELARI_TEST_STANDINS=1
+# says it is a test, and then it says so in capitals. The old names are not read any more.
+test_standins() {
+  local t n set_ones=""
+  for t in GH CURL CF_API R2 NPM WRANGLER; do
+    n="CELARI_TEST_$t"
+    [ -z "${!n:-}" ] || set_ones+=" $n"
+  done
+  [ -n "$set_ones" ] || return 0
+  [ "${CELARI_TEST_STANDINS:-}" = 1 ] ||
+    die "$(printf '%s' "$set_ones" | cut -c 2-) is set: a stand-in would replace a real tool. Unset it; only tests/scripts/ uses these (with CELARI_TEST_STANDINS=1)"
+  say "#######################################################################"
+  say "# WARNING: THIS IS A TEST RUN. Stand-ins replace the real tools:"
+  say "#  $set_ones"
+  say "# Nothing it reports is true of GitHub, Cloudflare or the live site."
+  say "#######################################################################"
+}
+test_standins
+GH="${CELARI_TEST_GH:-gh}"
+CURL="${CELARI_TEST_CURL:-curl}"
+NPM="${CELARI_TEST_NPM:-npm}"
+
+# Limits for every request, so a stalled connection ends the run instead of hanging it (review
+# item 10): seconds to connect, and for the whole transfer of an API answer or of a file (the
+# engine wasm is about 60 MB).
+CONNECT_TIMEOUT=20
+API_MAX_TIME=120
+FILE_MAX_TIME=1800
+
+# curl_cfg <option> <value>: one line of a curl --config file. Secrets reach curl this way, on
+# its standard input, never as arguments: those are readable by every user of the machine (ps)
+# for as long as the request runs (review item 8).
+curl_cfg() {
+  local v="$2"
+  case "$v" in *$'\n'* | *$'\r'*) die "a credential holds a line break" ;; esac
+  v="${v//\\/\\\\}"
+  v="${v//\"/\\\"}"
+  printf '%s = "%s"\n' "$1" "$v"
+}
 
 # mapfile, and "${a[@]}" of an empty array under set -u: bash 4.4 or later (macOS ships 3.2).
 need_bash44() {
@@ -156,12 +198,13 @@ check_release_tree() {
 # Cloudflare answered success.
 cf_api() {
   local out
-  if [ -n "${CF_API:-}" ]; then
-    out="$("$CF_API" "$1")" || return 1
+  if [ -n "${CELARI_TEST_CF_API:-}" ]; then
+    out="$("$CELARI_TEST_CF_API" "$1")" || return 1
   else
     [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || die "set CLOUDFLARE_API_TOKEN (and CLOUDFLARE_ACCOUNT_ID); see deploy/README.md"
-    out="$(curl --proto =https --tlsv1.2 -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-      "https://api.cloudflare.com/client/v4/$1")" || return 1
+    out="$(curl_cfg header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" |
+      curl --config - --proto =https --tlsv1.2 -sS --connect-timeout "$CONNECT_TIMEOUT" --max-time "$API_MAX_TIME" \
+        "https://api.cloudflare.com/client/v4/$1")" || return 1
   fi
   jq -e '.success == true' >/dev/null <<<"$out" || { say "Cloudflare API $1: $(jq -c '.errors // .' <<<"$out" 2>/dev/null)"; return 1; }
   printf '%s\n' "$out"
@@ -173,20 +216,28 @@ cf_api() {
 #   r2 get <key> <file>
 #   r2 put <key> <file> <sha256>  a single-part PUT with x-amz-checksum-sha256, only if the key is absent
 r2() {
-  if [ -n "${R2:-}" ]; then "$R2" "$@"; else r2_s3 "$@"; fi
+  if [ -n "${CELARI_TEST_R2:-}" ]; then "$CELARI_TEST_R2" "$@"; else r2_s3 "$@"; fi
+}
+
+# r2_curl <max seconds> <curl arguments>: a signed request; the key pair goes in on standard input.
+r2_curl() {
+  local max="$1"
+  shift
+  curl_cfg user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY" |
+    curl --config - --proto =https --tlsv1.2 -sS --connect-timeout "$CONNECT_TIMEOUT" --max-time "$max" \
+      --aws-sigv4 "aws:amz:auto:s3" "$@"
 }
 
 r2_s3() {
-  local op="$1" key="$2" url hdr code
+  local op="$1" key="$2" url hdr code v
   for v in CLOUDFLARE_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
     [ -n "${!v:-}" ] || die "set $v (an R2 API token for $R2_BUCKET; see deploy/README.md)"
   done
   url="https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com/$R2_BUCKET/$key"
-  local s3=(--proto =https --tlsv1.2 -sS --aws-sigv4 "aws:amz:auto:s3" --user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY")
   case "$op" in
     head)
       hdr="$(mktemp)"
-      code="$(curl "${s3[@]}" -I -H 'x-amz-checksum-mode: ENABLED' -H "x-amz-content-sha256: $EMPTY_SHA256" \
+      code="$(r2_curl "$API_MAX_TIME" -I -H 'x-amz-checksum-mode: ENABLED' -H "x-amz-content-sha256: $EMPTY_SHA256" \
         -D "$hdr" -o /dev/null -w '%{http_code}' "$url")" || { rm -f "$hdr"; return 1; }
       printf '%s %s %s\n' "$code" \
         "$(tr -d '\r' <"$hdr" | sed -n 's/^[Cc]ontent-[Ll]ength: *//p' | tail -n 1)" \
@@ -194,10 +245,10 @@ r2_s3() {
       rm -f "$hdr"
       ;;
     get)
-      curl "${s3[@]}" -f -H "x-amz-content-sha256: $EMPTY_SHA256" -o "$3" "$url"
+      r2_curl "$FILE_MAX_TIME" -f -H "x-amz-content-sha256: $EMPTY_SHA256" -o "$3" "$url"
       ;;
     put)
-      curl "${s3[@]}" -f -X PUT -H 'Content-Type: application/wasm' -H 'If-None-Match: *' \
+      r2_curl "$FILE_MAX_TIME" -f -X PUT -H 'Content-Type: application/wasm' -H 'If-None-Match: *' \
         -H "x-amz-checksum-sha256: $(hex_to_base64 "$4")" -H "x-amz-content-sha256: $4" \
         --upload-file "$3" "$url" -o /dev/null
       ;;
@@ -231,7 +282,8 @@ http_get() {
   local url="$1" body="$2" hdrs="$3" extra=() h
   shift 3
   for h in "$@"; do extra+=(-H "$h"); done
-  "$CURL" --proto =https --tlsv1.2 -sS --max-redirs 0 "${extra[@]}" -D "$hdrs" -o "$body" -w '%{http_code}' "$url"
+  "$CURL" --proto =https --tlsv1.2 -sS --connect-timeout "$CONNECT_TIMEOUT" --max-time "$FILE_MAX_TIME" --max-redirs 0 \
+    "${extra[@]}" -D "$hdrs" -o "$body" -w '%{http_code}' "$url"
 }
 
 # header_value <headers file> <name>: the last value of a response header (case-insensitive).

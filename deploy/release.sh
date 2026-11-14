@@ -28,8 +28,8 @@
 #     app-<date>-<short sha> (pushing it is yours).
 # --dry-run does all the checks and the bundle, uploads and deploys nothing, and lists every
 # refusal a real run would make. Needs bash 4.4+, git, gh, jq, node, npm, curl, and the
-# Cloudflare credentials of deploy/README.md. GH, CURL, CF_API, R2, NPM and WRANGLER replace the
-# outside programs (tests/scripts/test-release.sh).
+# Cloudflare credentials of deploy/README.md. tests/scripts/test-release.sh runs it with stand-ins
+# for the outside programs (CELARI_TEST_*, deploy/lib.sh).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -209,9 +209,8 @@ while IFS=$'\t' read -r path size sum; do
 done <<<"$engines_tsv"
 
 ## 7. Bundle, deploy, tag.
-NPM="${NPM:-npm}"
 (cd "$d" && "$NPM" ci --ignore-scripts --no-audit --no-fund >&2) || die "npm ci of the pinned wrangler failed"
-WRANGLER="${WRANGLER:-$d/node_modules/.bin/wrangler}"
+WRANGLER="${CELARI_TEST_WRANGLER:-$d/node_modules/.bin/wrangler}"
 (cd "$d" && "$WRANGLER" deploy --dry-run --outdir "$work/bundle" >&2) || die "wrangler could not bundle the Worker"
 
 if [ "$dry" = 1 ]; then
