@@ -2,12 +2,20 @@
 // (./webzjs.ts), which loads the wasm packages, so the rules can be unit-tested.
 //
 // WebZjs hands errors to JavaScript as plain Error objects whose message is the
-// Rust error's Display text (webzjs-wallet error.rs: `js_sys::Error::new(&e.to_string())`),
-// so the message is all there is to match. The texts come from
+// Rust error's Display text (webzjs-wallet error.rs: `js_sys::Error::new(…)`). The errors the
+// app must tell apart also carry a `code` property (the send refusals; since patches/webzjs/0005
+// the wallet database's TreeConflict and ValueOutOfRange, and AddressMismatch): those are
+// matched by the code. For the rest the message is all there is to match. The texts come from
 // engine/zcash_client_memory/src/error.rs (`Error::UnsupportedFormat(Option<u32>)`), and
 // tests/unit/webzjs-errors.test.ts checks that source still says them.
 
-import { NewerDatabaseFormatError, OldDatabaseFormatError, SpendRefusedError } from './types';
+import {
+  AddressMismatchError,
+  NewerDatabaseFormatError,
+  OldDatabaseFormatError,
+  RepairableWalletError,
+  SpendRefusedError,
+} from './types';
 import { WEBZJS_UPGRADES } from './webzjs-upgrades';
 
 /**
@@ -48,11 +56,22 @@ function messageOf(e: unknown): string | null {
   return e instanceof Error ? e.message : typeof e === 'string' ? e : null;
 }
 
-function refusal(e: unknown, message: string): SpendRefusedError | null {
-  const props: Record<string, unknown> = typeof e === 'object' && e !== null ? (e as Record<string, unknown>) : {};
-  const code = typeof props.code === 'string' ? props.code : REFUSAL.exec(message)?.[1];
+/** The properties of a thrown value (an Error's own, such as `code`); none for a string or null. */
+function propsOf(e: unknown): Record<string, unknown> {
+  return typeof e === 'object' && e !== null ? (e as Record<string, unknown>) : {};
+}
+
+/**
+ * The refusal `e` is, if it is one. `trustText`: an error without a `code` property counts by
+ * the start of its message too (one that was stringified on its way). Only where a wrong yes
+ * costs nothing: see buildError and sendError.
+ */
+function refusal(e: unknown, message: string, trustText: boolean): SpendRefusedError | null {
+  const props = propsOf(e);
+  const code = typeof props.code === 'string' ? props.code : trustText ? REFUSAL.exec(message)?.[1] : undefined;
   const num = (name: string, fallback: string | undefined) => {
-    const v = typeof props[name] === 'number' ? (props[name] as number) : fallback === undefined ? NaN : Number(fallback);
+    const v =
+      typeof props[name] === 'number' ? (props[name] as number) : fallback === undefined || !trustText ? NaN : Number(fallback);
     return Number.isSafeInteger(v) ? v : null;
   };
   switch (code) {
@@ -77,11 +96,13 @@ function refusal(e: unknown, message: string): SpendRefusedError | null {
 /**
  * What an error from pczt_create or pczt_shield means: a SpendRefusedError for the refusals and
  * for a balance that does not cover the payment (nothing was built), else the error unchanged.
+ * Neither call broadcasts, so a refusal is also read from the text of an error that lost its
+ * `code` on the way.
  */
 export function buildError(e: unknown): unknown {
   const message = messageOf(e);
   if (message === null) return e;
-  const refused = refusal(e, message);
+  const refused = refusal(e, message, true);
   if (refused) return refused;
   const funds = INSUFFICIENT_FUNDS.exec(message);
   if (!funds) return e;
@@ -95,8 +116,38 @@ export function buildError(e: unknown): unknown {
  * What an error from pczt_send means: a SpendRefusedError only for the three refusals raised
  * before the transaction is stored or broadcast; any other error comes back unchanged, since
  * the transaction may have reached the network.
+ *
+ * Only the `code` property counts here, never the text (audit 2026-11-14, INFO-2): the engine
+ * sets it on every refusal, and the adapter rethrows the engine's own object. A message that
+ * merely starts like a refusal (a node's or a server's words passed on after the broadcast)
+ * would otherwise tell the user that nothing went out when something may have.
  */
 export function sendError(e: unknown): unknown {
   const message = messageOf(e);
-  return (message !== null && refusal(e, message)) || e;
+  return (message !== null && refusal(e, message, false)) || e;
+}
+
+/**
+ * What an error from sync, the summary, opening the database or the address calls means
+ * (audit 2026-11-14, ERR-CODES; the codes of patches/webzjs/0005): a RepairableWalletError for
+ * `TreeConflict` and `ValueOutOfRange`, an AddressMismatchError for `AddressMismatch`, else the
+ * error unchanged. Read from the `code` property only, never from the text: an offer to rescan
+ * the whole wallet must not hang on words a server can put into an error.
+ */
+export function walletError(e: unknown): unknown {
+  if (e instanceof RepairableWalletError || e instanceof AddressMismatchError) return e;
+  const { code, height } = propsOf(e);
+  switch (code) {
+    case 'TreeConflict':
+    case 'ValueOutOfRange':
+      return new RepairableWalletError(
+        code,
+        typeof height === 'number' && Number.isSafeInteger(height) && height >= 0 ? height : null,
+        { cause: e },
+      );
+    case 'AddressMismatch':
+      return new AddressMismatchError({ cause: e });
+    default:
+      return e;
+  }
 }

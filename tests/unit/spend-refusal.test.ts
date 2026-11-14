@@ -83,8 +83,29 @@ describe('sendError (pczt_send)', () => {
   it('reads the three refusals raised before anything is stored or broadcast', () => {
     expect(refusalOf(sendError(WRONG_BRANCH))).toEqual({ reason: 'wrongBranch' });
     expect(refusalOf(sendError(EXPIRED))).toEqual({ reason: 'expired' });
-    expect(refusalOf(sendError(new Error(EXPIRED.message)))).toEqual({ reason: 'expired' });
     expect(refusalOf(sendError(UPGRADE_PENDING))).toMatchObject({ reason: 'upgradePending', blocksLeft: 4 });
+  });
+
+  // Audit 2026-11-14, INFO-2: "nothing was sent" is a promise about a broadcast. The engine sets
+  // `code` on every refusal it raises before it stores the transaction; words that merely start
+  // like one (a node's or a server's message passed on after the broadcast, an error that lost
+  // its properties) must not make that promise.
+  it('reads a refusal by its code property only, never by its text', () => {
+    for (const e of [
+      new Error(EXPIRED.message),
+      new Error(WRONG_BRANCH.message),
+      new Error(UPGRADE_PENDING.message),
+      EXPIRED.message,
+      'PcztExpired: the node says so',
+      refusal(EXPIRED.message, { code: 7 }),
+      refusal(EXPIRED.message, { code: undefined, expiry_height: 3_000_000 }),
+    ]) {
+      expect(sendError(e)).toBe(e);
+    }
+    // The code alone decides, whatever the text says.
+    expect(refusalOf(sendError(refusal('Failed to send', { code: 'PcztExpired' })))).toEqual({ reason: 'expired' });
+    // While building nothing is broadcast, so the text still counts there (a stringified error).
+    expect(refusalOf(buildError(new Error(UPGRADE_PENDING.message)))).toMatchObject({ reason: 'upgradePending' });
   });
 
   it('never reads another error as "nothing was sent", whatever it says', () => {

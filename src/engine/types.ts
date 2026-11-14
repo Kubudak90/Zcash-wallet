@@ -181,6 +181,43 @@ export class EngineStoppedError extends Error {
   }
 }
 
+/**
+ * The wallet database holds what no valid chain can give it, and the engine can repair that
+ * with a rescan (audit 2026-11-14, ERR-CODES, REPAIR): `TreeConflict`, a note commitment tree
+ * that conflicts with what the server reports, which fails every sync pass; `ValueOutOfRange`,
+ * amounts above the money supply, which fails the summary. Thrown by sync(), summary() and
+ * open(). The cure is ZcashEngine.repair(), a full rescan from the wallet's birthday: offered to
+ * the user, never run on its own. `height` is the block height the engine names for the
+ * problem, null when it names none (WebZjs names none today).
+ */
+export class RepairableWalletError extends Error {
+  readonly code: 'TreeConflict' | 'ValueOutOfRange';
+  readonly height: number | null;
+  constructor(code: 'TreeConflict' | 'ValueOutOfRange', height: number | null, options?: { cause?: unknown }) {
+    const message = options?.cause instanceof Error ? options.cause.message : `the wallet database needs a repair rescan: ${code}`;
+    super(message, options);
+    this.name = 'RepairableWalletError';
+    this.code = code;
+    this.height = height;
+  }
+}
+
+/**
+ * The engine refused to hand out a receive address: the one the wallet database holds is not an
+ * address of the account's own viewing key (audit 2026-11-14, M1). Something other than this
+ * wallet wrote the stored data; funds sent to that address would not be the wallet's. Thrown by
+ * addresses() and nextShieldedAddress(). The controller refuses to unlock such a database
+ * (WalletMismatchError).
+ */
+export class AddressMismatchError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    const message =
+      options?.cause instanceof Error ? options.cause.message : "the wallet database holds an address that is not the wallet's own";
+    super(message, options);
+    this.name = 'AddressMismatchError';
+  }
+}
+
 /** Why the engine refused a spend (SpendRefusedError). */
 export type SpendRefusal =
   /** The spendable balance does not cover the payment: `requiredZats` (fee included) against `availableZats`. */
@@ -246,16 +283,28 @@ export interface ZcashEngine {
    */
   open(db: Uint8Array | null): Promise<number | null>;
   /**
+   * The repair rescan for a RepairableWalletError (audit 2026-11-14, REPAIR): the open wallet
+   * forgets what it learned from the chain (and the amounts no chain holds) and queues every
+   * block from `rescanFrom`, its birthday, for scanning again; accounts, addresses, memos and
+   * the wallet's own sends stay. Only ever called because the user accepted it; open() and
+   * sync() never call it. It does not sync: the next sync() pass does the scanning, and until
+   * then summary() answers null. Rejects, changing nothing, while a pass or a spend is using
+   * the database. Optional: engines that cannot repair leave it out.
+   */
+  repair?(): Promise<{ rescanFrom: number }>;
+  /**
    * Every account of the open wallet database with its unified full viewing key, encoded for the
    * wallet's network. Unlocking compares them with the viewing key of the secret the vault
    * opened, so a database another wallet wrote is refused (audit 2026-11-14, M1.2). Optional:
-   * WebZjs answers once its glue has get_account_ufvks; until then nothing is compared.
+   * with an engine that leaves it out nothing is compared. WebZjs answers (patches/webzjs/0005),
+   * also for a database that has not synced yet.
    */
   accountViewingKeys?(): Promise<{ id: number; ufvk: string }[]>;
   addSeedAccount(phrase: string, birthday: number): Promise<number>;
   addViewAccount(ufvk: string, birthday: number): Promise<number>;
   exportDb(): Promise<Uint8Array>;
 
+  /** One sync pass. Throws RepairableWalletError when the wallet's data needs a repair (see repair()). */
   sync(): Promise<void>;
   /**
    * Whether sync passes fetch the wallet's own transactions in full from the server
@@ -277,7 +326,12 @@ export interface ZcashEngine {
    * engines that cannot tell leave it out.
    */
   syncProgress?(): Promise<SyncProgress | null>;
+  /** Null before a pass has set the chain tip (also after repair()). Throws RepairableWalletError for amounts no chain holds. */
   summary(account: number): Promise<Summary | null>;
+  /**
+   * The account's current addresses. Throws AddressMismatchError when the stored address is not
+   * one the account's viewing key derives (audit 2026-11-14, M1); nextShieldedAddress() too.
+   */
   addresses(account: number): Promise<Addresses>;
   /**
    * A unified address with shielded receivers only (Orchard, which also receives

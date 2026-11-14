@@ -2,8 +2,14 @@ import { readFileSync } from 'node:fs';
 
 import { describe, expect, it } from 'vitest';
 
-import { NewerDatabaseFormatError, OldDatabaseFormatError } from '../../src/engine/types';
-import { openError } from '../../src/engine/webzjs-errors';
+import {
+  AddressMismatchError,
+  EngineStoppedError,
+  NewerDatabaseFormatError,
+  OldDatabaseFormatError,
+  RepairableWalletError,
+} from '../../src/engine/types';
+import { openError, walletError } from '../../src/engine/webzjs-errors';
 
 // What `new WebWallet('main', …, db)` of the vendored build threw in Chromium for each kind of
 // blob (measured in the engine port's working repository, see docs/engine-port.md): plain Errors, message only.
@@ -67,5 +73,107 @@ describe('the engine source still says what openError matches', () => {
     expect(s).toContain('pub const FORMAT_VERSION: u32 = 1;');
     expect(s).toMatch(/if &magic != MAGIC \{\s*return Err\(Error::UnsupportedFormat\(None\)\);/);
     expect(s).toMatch(/if version != FORMAT_VERSION \{\s*return Err\(Error::UnsupportedFormat\(Some\(version\)\)\);/);
+  });
+});
+
+// The wallet database's coded errors as webzjs-wallet's From<Error> for JsValue builds them
+// (patches/webzjs/0005; the texts are those of its native tests): the message starts with the
+// code, and the object carries it as `code`.
+const coded = (message: string, props: Record<string, unknown>) => Object.assign(new Error(message), props);
+const TREE_CONFLICT = coded(
+  'TreeConflict: Syncing Error: Error while interacting with wallet commitment trees: Inserted root conflicts with existing root at address Address { level: Level(16), index: 0 }',
+  { code: 'TreeConflict' },
+);
+const VALUE_OUT_OF_RANGE = coded("ValueOutOfRange: the wallet's stored notes and outputs sum above MAX_MONEY", {
+  code: 'ValueOutOfRange',
+});
+const ADDRESS_MISMATCH = coded(
+  "AddressMismatch: the wallet database holds an address for account AccountId(1) that the account's viewing key does not derive at its recorded index; it is not shown. The stored wallet data was changed by something other than this wallet.",
+  { code: 'AddressMismatch' },
+);
+
+describe('walletError (audit 2026-11-14, ERR-CODES)', () => {
+  it('reads TreeConflict and ValueOutOfRange as an error the wallet can offer a repair for', () => {
+    for (const [cause, code] of [
+      [TREE_CONFLICT, 'TreeConflict'],
+      [VALUE_OUT_OF_RANGE, 'ValueOutOfRange'],
+    ] as const) {
+      const e = walletError(cause);
+      expect(e).toBeInstanceOf(RepairableWalletError);
+      const repairable = e as RepairableWalletError;
+      expect(repairable.code).toBe(code);
+      expect(repairable.height).toBeNull();
+      expect(repairable.cause).toBe(cause);
+      expect(repairable.message).toBe(cause.message);
+      expect(repairable.name).toBe('RepairableWalletError');
+    }
+  });
+
+  it('takes the height when the engine names one', () => {
+    const e = walletError(coded('TreeConflict: …', { code: 'TreeConflict', height: 3_533_450 }));
+    expect((e as RepairableWalletError).height).toBe(3_533_450);
+    for (const height of ['3533450', 3.5, -1, NaN, null]) {
+      expect((walletError(coded('TreeConflict: …', { code: 'TreeConflict', height })) as RepairableWalletError).height).toBeNull();
+    }
+  });
+
+  it('reads the code property only, never the text', () => {
+    // The same words without the property: a server's message, a log line, a stringified error.
+    for (const e of [
+      new Error(TREE_CONFLICT.message),
+      new Error(VALUE_OUT_OF_RANGE.message),
+      new Error(ADDRESS_MISMATCH.message),
+      TREE_CONFLICT.message,
+      new Error('Error returned from GRPC server: status: Unknown, message: "TreeConflict: ValueOutOfRange: repair me"'),
+      coded('TreeConflict: …', { code: 7 }),
+      { message: 'TreeConflict: …' },
+    ]) {
+      expect(walletError(e)).toBe(e);
+    }
+  });
+
+  it('reads AddressMismatch as an address that is not the wallet\'s own', () => {
+    const e = walletError(ADDRESS_MISMATCH);
+    expect(e).toBeInstanceOf(AddressMismatchError);
+    expect((e as Error).cause).toBe(ADDRESS_MISMATCH);
+    expect((e as Error).name).toBe('AddressMismatchError');
+  });
+
+  it('leaves every other error as it is', () => {
+    const repairable = walletError(TREE_CONFLICT);
+    for (const e of [
+      // Other codes of the engine: a busy database, the send refusals.
+      coded('WalletBusy: the wallet database is in use', { code: 'WalletBusy' }),
+      coded('PcztExpired: Refusing to send', { code: 'PcztExpired', expiry_height: 1, network_tip: 2 }),
+      new Error('Syncing Error: Error while communicating with lightwalletd server: status: Unavailable'),
+      new Error(MEASURED.truncated),
+      new EngineStoppedError(),
+      // Already read once.
+      repairable,
+      new RangeError('Out of memory'),
+      null,
+      undefined,
+      42,
+    ]) {
+      expect(walletError(e)).toBe(e);
+    }
+  });
+});
+
+// The codes are the engine's and the glue's; both sources ship in this repository.
+describe('the engine and the glue still say the codes walletError matches', () => {
+  const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
+
+  it('the memory backend names TreeConflict and ValueOutOfRange', () => {
+    const s = read('engine/zcash_client_memory/src/error.rs');
+    expect(s).toContain('Error::ValueOutOfRange(_) => Some("ValueOutOfRange"),');
+    expect(s).toContain('Error::TreeConflict { .. } => Some("TreeConflict"),');
+  });
+
+  it('the glue hands them on, and names AddressMismatch', () => {
+    const s = read('patches/webzjs/0005-audit-2026-11.patch');
+    expect(s).toContain('+            Error::Coded { code, .. } => Some(code),');
+    expect(s).toContain('+            Error::AddressMismatch { .. } => Some("AddressMismatch"),');
+    expect(s).toContain('JsValue::from_str("code")');
   });
 });
