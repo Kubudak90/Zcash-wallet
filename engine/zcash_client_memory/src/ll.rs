@@ -65,7 +65,7 @@ use crate::{
     error::Error,
     types::{
         data_requests::TxQueryType,
-        notes::{NewReceivedNote, SentOutput, SentOutputId},
+        notes::{NewReceivedNote, SentOutput, SentOutputId, note_raw_value},
     },
 };
 
@@ -95,10 +95,22 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         if !self.tx_table.contains(&tx_ref) {
             return Err(Error::TransactionNotFound(tx_ref));
         }
+        let note = output.to_wallet_note();
+        // A note above MAX_MONEY exists on no valid chain: only a malicious server can hand
+        // one over (a compact block's or a raw transaction's note decrypts to any value).
+        // zcash_client_backend's `Note::value()` panics on it, which traps the wasm, so it is
+        // refused before anything is written; both callers (put_blocks, store_decrypted_tx)
+        // run inside `transactionally` and call this before upstream reads the note's value,
+        // so the sync pass stores nothing and fails with code ValueOutOfRange (audit
+        // 2026-11-14, M8).
+        if Zatoshis::from_u64(note_raw_value(&note)).is_err() {
+            return Err(Error::ValueOutOfRange(format!(
+                "received {pool:?} note value above MAX_MONEY in transaction {tx_ref}"
+            )));
+        }
         if let Some(spending_tx) = spent_in {
             self.ensure_tx_from_locator(spending_tx)?;
         }
-        let note = output.to_wallet_note();
         let output_index = u16::try_from(output.index())?;
         let address_id = self.ensure_note_address(
             account_id,

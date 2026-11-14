@@ -103,7 +103,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
 
     /// The conditions every selection query shares: the note belongs to `account` in
     /// `pool`, exceeds the marginal fee, has a key scope and a nullifier, is not excluded,
-    /// is unspent as of `target_height`, and is eligible under `lock_filter`.
+    /// is unspent as of `target_height`, and is eligible under `lock_filter`. A note above
+    /// MAX_MONEY is never selectable (audit 2026-11-14, M8): consensus cannot spend it, and
+    /// upstream's `Note::value()` would panic on it.
     fn selectable_base<'a>(
         &'a self,
         account: AccountId,
@@ -116,7 +118,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         self.received_notes.iter().filter(move |rn| {
             rn.account_id() == account
                 && rn.pool() == pool
-                && rn.note().value() > min_value
+                && rn.value().is_some_and(|v| v > min_value)
                 && rn.recipient_key_scope().is_some()
                 && rn.nullifier().is_some()
                 && !exclude.contains(&rn.note_id())
@@ -248,7 +250,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 let mut so_far = 0u64;
                 let mut out = vec![];
                 for (rn, block, _, _) in eligible {
-                    so_far = so_far.saturating_add(u64::from(rn.note().value()));
+                    so_far = so_far.saturating_add(rn.value().map_or(0, u64::from));
                     out.push((rn, block));
                     if so_far >= target_zats {
                         break;
@@ -258,7 +260,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             }
             ValueSelection::SingleCovering => eligible
                 .into_iter()
-                .filter(|(rn, _, _, _)| rn.note().value() >= target_value)
+                .filter(|(rn, _, _, _)| rn.value().is_some_and(|v| v >= target_value))
                 .map(|(rn, block, _, _)| (rn, block))
                 .collect(),
         };
@@ -322,12 +324,16 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                         .tx_table
                         .get(&rn.txid())
                         .is_some_and(|t| t.mined_height().is_some());
-                    if mined && !self.is_note_spent(&rn.note_id(), target) {
-                        balance = Some(
-                            (balance.unwrap_or(Zatoshis::ZERO) + rn.note().value())
-                                .ok_or(BalanceError::Overflow)?,
-                        );
+                    if !mined || self.is_note_spent(&rn.note_id(), target) {
+                        continue;
                     }
+                    // A note above MAX_MONEY is left out (audit 2026-11-14, M8).
+                    let Some(value) = rn.value() else {
+                        continue;
+                    };
+                    balance = Some(
+                        (balance.unwrap_or(Zatoshis::ZERO) + value).ok_or(BalanceError::Overflow)?,
+                    );
                 }
                 Ok(match balance {
                     None => None,
@@ -377,16 +383,20 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 .tx_table
                 .get(&rn.txid())
                 .is_some_and(|t| t.mined_height().is_some());
+            // A note above MAX_MONEY is left out (audit 2026-11-14, M8).
+            let Some(value) = rn.value() else {
+                continue;
+            };
             if rn.account_id() == account
                 && rn.pool() == pool
-                && rn.note().value() > min_value
+                && value > min_value
                 && mined
                 && !exclude.contains(&rn.note_id())
                 && !self.is_note_spent(&rn.note_id(), target)
                 && self.lock_eligible(&Self::note_lock_key(&rn.note_id()), target, lock_filter)
             {
                 count += 1;
-                total = (total + rn.note().value()).ok_or(BalanceError::Overflow)?;
+                total = (total + value).ok_or(BalanceError::Overflow)?;
             }
         }
         Ok(Some(PoolMeta::new(count, total)))
@@ -463,8 +473,10 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
             return Ok(None);
         };
         // `get_spendable_note`: mined in a scanned block, with key scope, nullifier and
-        // position, unspent, and eligible under the lock filter.
+        // position, unspent, and eligible under the lock filter; never a note above
+        // MAX_MONEY (audit 2026-11-14, M8).
         if tx.block().is_none()
+            || rn.value().is_none()
             || rn.recipient_key_scope().is_none()
             || rn.nullifier().is_none()
             || rn.commitment_tree_position().is_none()

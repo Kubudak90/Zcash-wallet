@@ -163,9 +163,13 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             Ok(())
         };
         for rn in self.received_notes.iter() {
+            // A note above MAX_MONEY contributes nothing (audit 2026-11-14, M8).
+            let Some(value) = rn.value() else {
+                continue;
+            };
             if self.received_notes.spends_of(&rn.note_id()).any(|t| t == txid) {
                 let mined = self.tx_table.get(&rn.txid()).and_then(|t| t.mined_height());
-                add(rn.account_id(), rn.note().value(), mined)?;
+                add(rn.account_id(), value, mined)?;
             }
         }
         for o in self.transparent.iter() {

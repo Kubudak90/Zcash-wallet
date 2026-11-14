@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use incrementalmerkletree::Position;
 use zcash_client_backend::wallet::{Note, NoteId};
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::{ShieldedPool, memo::MemoBytes};
+use zcash_protocol::{ShieldedPool, memo::MemoBytes, value::Zatoshis};
 use zip32::Scope;
 
 use crate::{
@@ -62,8 +62,19 @@ impl ReceivedNote {
     pub fn account_id(&self) -> AccountId {
         self.account_id
     }
+    /// The note. Do not call `Note::value()` on it: that panics for a value above MAX_MONEY,
+    /// which a wallet the live build synced against a malicious server may hold (audit
+    /// 2026-11-14, M8). Use [`Self::value`].
     pub fn note(&self) -> &Note {
         &self.note
+    }
+    /// The note's value, or `None` if its raw value is above MAX_MONEY (audit 2026-11-14,
+    /// M8). No valid chain holds such a note and consensus can never spend it, so every read
+    /// skips it: balances, note selection, metadata and history leave it out. New ones are
+    /// refused when stored; this covers the ones an older build already stored, which must
+    /// still open.
+    pub fn value(&self) -> Option<Zatoshis> {
+        Zatoshis::from_u64(note_raw_value(&self.note)).ok()
     }
     pub fn is_change(&self) -> bool {
         self.is_change
@@ -99,6 +110,15 @@ pub(crate) fn note_pool(note: &Note) -> ShieldedPool {
             pool: orchard::ValuePool::Ironwood,
             ..
         } => ShieldedPool::Ironwood,
+    }
+}
+
+/// The raw value of a [`Note`], without `Note::value()`'s range check (and panic).
+pub(crate) fn note_raw_value(note: &Note) -> u64 {
+    match note {
+        Note::Sapling(n) => n.value().inner(),
+        #[cfg(feature = "orchard")]
+        Note::Orchard { note, .. } => note.value().inner(),
     }
 }
 

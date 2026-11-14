@@ -631,3 +631,336 @@ fn audit_info_status_mined_does_not_block_scanned_spend() {
     }
     assert!(decrypt_and_store_transaction(&network, st.wallet_mut(), &b_tx, Some(hb)).is_err());
 }
+
+/// Notes above MAX_MONEY (audit 2026-11-14, M8). A malicious server can hand the wallet a note
+/// whose raw value no valid chain holds; zcash_client_backend's `Note::value()` panics on it,
+/// which traps the wasm. New ones are refused when stored; ones the live build already
+/// stored still decode and are skipped by every read.
+pub(super) mod over_range_notes {
+    use zcash_client_backend::{
+        data_api::{
+            Account as _, InputSource, TargetValue, WalletRead,
+            ll::LowLevelWalletWrite,
+            locking::LockFilter,
+            testing::{AddressType, TestBuilder},
+            wallet::{ConfirmationsPolicy, TargetHeight},
+            NoteFilter,
+        },
+        wallet::{Note, NoteId, WalletOutput},
+    };
+    use incrementalmerkletree::Position;
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::{
+        ShieldedPool,
+        value::{MAX_MONEY, Zatoshis},
+    };
+
+    use super::*;
+    use crate::{Nullifier, types::notes::NewReceivedNote};
+
+    /// `note` with its raw value replaced by `value`, which the value types would refuse.
+    pub(in crate::testing) fn with_raw_value(note: &Note, value: u64) -> Note {
+        match note {
+            Note::Sapling(n) => Note::Sapling(sapling::Note::from_parts(
+                n.recipient(),
+                sapling::value::NoteValue::from_raw(value),
+                *n.rseed(),
+            )),
+            Note::Orchard { note, pool } => {
+                let rho = note.rho();
+                let note = (0u8..)
+                    .find_map(|b| {
+                        let rseed = Option::from(orchard::note::RandomSeed::from_bytes([b; 32], &rho))?;
+                        Option::from(orchard::Note::from_parts(
+                            note.recipient(),
+                            orchard::value::NoteValue::from_raw(value),
+                            rho,
+                            rseed,
+                            note.version(),
+                        ))
+                    })
+                    .expect("a valid note");
+                Note::Orchard { note, pool: *pool }
+            }
+        }
+    }
+
+    /// Stores, bypassing the write check (as the live build stored it), a note of `value`
+    /// next to `template` (same transaction, account, position and key scope), unspent, with
+    /// a fresh nullifier. Returns its id.
+    pub(in crate::testing) fn inject<P: zcash_protocol::consensus::Parameters>(
+        db: &mut MemoryWalletDb<P>,
+        template: NoteId,
+        value: u64,
+        nf_byte: u8,
+    ) -> NoteId {
+        let t = db.received_notes.get(&template).cloned().expect("the template note");
+        let note_id = NoteId::new(t.txid(), t.pool(), 40 + u16::from(nf_byte));
+        let nf = match t.pool() {
+            ShieldedPool::Sapling => Nullifier::Sapling(sapling::Nullifier([nf_byte; 32])),
+            ShieldedPool::Orchard => Nullifier::Orchard(orchard_nf(nf_byte)),
+            ShieldedPool::Ironwood => Nullifier::Ironwood(orchard_nf(nf_byte)),
+        };
+        db.received_notes
+            .put(
+                NewReceivedNote {
+                    note_id,
+                    account_id: t.account_id(),
+                    note: with_raw_value(t.note(), value),
+                    nf: Some(nf),
+                    is_change: false,
+                    memo: None,
+                    commitment_tree_position: t.commitment_tree_position(),
+                    recipient_key_scope: t.recipient_key_scope(),
+                    address_id: t.address_id(),
+                },
+                None,
+            )
+            .expect("the crate-internal insert takes it");
+        note_id
+    }
+
+    /// A valid Orchard-protocol nullifier ([b; 32] is a field element for b < 0x40).
+    fn orchard_nf(b: u8) -> orchard::note::Nullifier {
+        assert!(b < 0x40);
+        Option::from(orchard::note::Nullifier::from_bytes(&[b; 32])).expect("a valid nullifier")
+    }
+
+    /// Everything a read path reports, for comparing a wallet with and without the
+    /// over-range notes.
+    fn reads<P: zcash_protocol::consensus::Parameters>(db: &MemoryWalletDb<P>) -> Vec<String> {
+        let account = db.accounts.ids().next().unwrap();
+        let tip = db.chain_tip_height().unwrap();
+        let target = TargetHeight::from(tip + 1);
+        let pools = [ShieldedPool::Sapling, ShieldedPool::Orchard, ShieldedPool::Ironwood];
+        let mut out = vec![];
+        for policy in [ConfirmationsPolicy::MIN, ConfirmationsPolicy::default()] {
+            out.push(format!("{:?}", db.get_wallet_summary(policy).unwrap()));
+            let notes = db
+                .select_spendable_notes(
+                    account,
+                    TargetValue::AtLeast(Zatoshis::const_from_u64(1)),
+                    &pools,
+                    target,
+                    policy,
+                    &[],
+                    LockFilter::Unfiltered,
+                )
+                .unwrap();
+            out.push(format!("{notes:?}"));
+            let notes = db
+                .select_spendable_notes(
+                    account,
+                    TargetValue::AtLeast(Zatoshis::const_from_u64(MAX_MONEY)),
+                    &pools,
+                    target,
+                    policy,
+                    &[],
+                    LockFilter::Unfiltered,
+                )
+                .unwrap();
+            out.push(format!("{notes:?}"));
+            let note = db
+                .select_single_spendable_note(
+                    account,
+                    Zatoshis::const_from_u64(1),
+                    &pools,
+                    target,
+                    policy,
+                    &[],
+                    LockFilter::Unfiltered,
+                )
+                .unwrap();
+            out.push(format!("{note:?}"));
+        }
+        out.push(format!(
+            "{:?}",
+            db.select_unspent_notes(account, &pools, target, &[], LockFilter::Unfiltered).unwrap()
+        ));
+        for filter in [
+            NoteFilter::ExceedsMinValue(Zatoshis::const_from_u64(1)),
+            NoteFilter::ExceedsBalancePercentage(zcash_client_backend::data_api::BoundedU8::<99>::new_const(10)),
+        ] {
+            let meta = db
+                .get_account_metadata(account, &filter, target, &[], LockFilter::Unfiltered)
+                .unwrap();
+            out.push(format!("{meta:?}"));
+        }
+        for (txid, _) in db.tx_table.iter() {
+            let outputs: Vec<_> = db
+                .get_received_outputs(*txid, target, ConfirmationsPolicy::MIN)
+                .unwrap()
+                .iter()
+                .map(|o| (o.pool_type(), o.output_index(), o.value()))
+                .collect();
+            out.push(format!("{outputs:?}"));
+            out.push(format!("{:?}", db.funding_accounts_of(txid).unwrap()));
+        }
+        for rn in db.received_notes.iter() {
+            let spendable = db
+                .get_spendable_note(
+                    &rn.txid(),
+                    rn.pool(),
+                    u32::from(rn.output_index()),
+                    target,
+                    LockFilter::Unfiltered,
+                )
+                .unwrap();
+            out.push(format!("{:?} {}", rn.note_id(), spendable.is_some()));
+        }
+        out
+    }
+
+    /// Audit 2026-11-14, M8: storing a received note above MAX_MONEY is refused with code
+    /// ValueOutOfRange, before anything is written (a sync pass runs it inside
+    /// `transactionally`, so the pass stores nothing). MAX_MONEY itself is a valid value.
+    #[test]
+    fn audit_m8_put_refuses_note_above_max_money() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(crate::testing::TestMemDbFactory::new())
+            .with_block_cache(crate::MemBlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let account_id = st.test_account().unwrap().id();
+        let dfvk = st.test_account_sapling().cloned().unwrap();
+        let (h, _, _) = st.generate_next_block(&dfvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(50_000));
+        st.scan_cached_blocks(h, 1);
+        let txid = st.wallet().received_notes.iter().next().unwrap().txid();
+
+        let output = |value: u64, index: usize, nf: u8| {
+            WalletOutput::from_parts(
+                index,
+                [0u8; 32].into(),
+                sapling::Note::from_parts(
+                    dfvk.default_address().1,
+                    sapling::value::NoteValue::from_raw(value),
+                    sapling::Rseed::AfterZip212([7; 32]),
+                ),
+                false,
+                Position::from(100),
+                Some(sapling::Nullifier([nf; 32])),
+                account_id,
+                Some(zip32::Scope::External),
+            )
+        };
+        let notes = st.wallet().received_notes.clone();
+        let addresses = format!("{:?}", st.wallet().addresses);
+        for value in [MAX_MONEY + 1, u64::MAX] {
+            let err = st
+                .wallet_mut()
+                .put_received_sapling_note(&output(value, 5, 0x77), txid, Some(h), None)
+                .expect_err("an over-range note is refused");
+            assert_eq!(err.code(), Some("ValueOutOfRange"), "{err}");
+            assert!(err.to_string().starts_with("ValueOutOfRange: "), "{err}");
+            assert_eq!(st.wallet().received_notes, notes, "nothing stored");
+            assert_eq!(format!("{:?}", st.wallet().addresses), addresses, "no address row written");
+        }
+        st.wallet_mut()
+            .put_received_sapling_note(&output(MAX_MONEY, 6, 0x78), txid, Some(h), None)
+            .expect("MAX_MONEY itself is a valid value");
+        let stored = st.wallet().received_notes.get(&NoteId::new(txid, ShieldedPool::Sapling, 6)).unwrap();
+        assert_eq!(stored.value(), Some(Zatoshis::const_from_u64(MAX_MONEY)));
+    }
+
+    /// Audit 2026-11-14, M8: the same for the Orchard and Ironwood pools.
+    #[test]
+    fn audit_m8_orchard_note_above_max_money() {
+        let mut db = MemoryWalletDb::decode_new(
+            &std::fs::read(golden_path(GOLDEN_FUNDED)).unwrap(),
+            funded_network(),
+            PRUNING_DEPTH as usize,
+        )
+        .unwrap();
+        for pool in [ShieldedPool::Orchard, ShieldedPool::Ironwood] {
+            let t = db.received_notes.iter().find(|rn| rn.pool() == pool).cloned().unwrap();
+            let Note::Orchard { note, pool: value_pool } = with_raw_value(t.note(), u64::MAX) else {
+                unreachable!()
+            };
+            let output = WalletOutput::from_parts(
+                60,
+                [0u8; 32].into(),
+                (note, value_pool),
+                false,
+                Position::from(100),
+                Some(orchard_nf(0x31)),
+                t.account_id(),
+                Some(zip32::Scope::External),
+            );
+            let notes = db.received_notes.clone();
+            let height = db.tx_table.get(&t.txid()).unwrap().mined_height();
+            let err = match pool {
+                ShieldedPool::Orchard => db.put_received_orchard_note(&output, t.txid(), height, None),
+                _ => db.put_received_ironwood_note(&output, t.txid(), height, None),
+            }
+            .expect_err("an over-range note is refused");
+            assert_eq!(err.code(), Some("ValueOutOfRange"), "{pool:?}: {err}");
+            assert_eq!(db.received_notes, notes, "{pool:?}: nothing stored");
+        }
+    }
+
+    /// Audit 2026-11-14, M8: a wallet the live build already stored an over-range note in
+    /// (one per pool, here in the funded golden wallet) still opens, writes back as it was,
+    /// and every read (summary, note selection, account metadata, received outputs, funding
+    /// accounts, spendable-note lookup) reports exactly what the wallet without those notes
+    /// reports. Before: `Note::value()` panicked.
+    #[test]
+    fn audit_m8_legacy_poisoned_blob_opens() {
+        let bytes = std::fs::read(golden_path(GOLDEN_FUNDED)).unwrap();
+        let clean = MemoryWalletDb::decode_new(&bytes, funded_network(), PRUNING_DEPTH as usize).unwrap();
+        let mut db = MemoryWalletDb::decode_new(&bytes, funded_network(), PRUNING_DEPTH as usize).unwrap();
+
+        // Next to a note of each pool that counts as spendable, so that every read reaches
+        // the injected one; and one more spent by a transaction, for the funding accounts.
+        let mut injected = vec![];
+        for (i, pool) in [ShieldedPool::Sapling, ShieldedPool::Orchard, ShieldedPool::Ironwood].into_iter().enumerate() {
+            let template = db
+                .received_notes
+                .iter()
+                .find(|rn| {
+                    rn.pool() == pool
+                        && rn.nullifier().is_some()
+                        && db.tx_table.get(&rn.txid()).is_some_and(|t| t.block().is_some())
+                })
+                .map(|rn| rn.note_id())
+                .unwrap_or_else(|| panic!("a mined {pool:?} note"));
+            injected.push(inject(&mut db, template, u64::MAX, 0x10 + i as u8));
+            injected.push(inject(&mut db, template, MAX_MONEY + 1, 0x20 + i as u8));
+        }
+        let (spent_note, spender) = db
+            .received_notes
+            .all_spends()
+            .map(|(id, txs)| (*id, *txs.iter().next().unwrap()))
+            .next()
+            .unwrap();
+        let spent_poisoned = inject(&mut db, spent_note, u64::MAX, 0x30);
+        let nf = *db.received_notes.get(&spent_poisoned).unwrap().nullifier().unwrap();
+        db.received_notes.mark_spent(&nf, spender, &db.tx_table).unwrap();
+        for id in &injected {
+            assert_eq!(db.received_notes.get(id).unwrap().value(), None);
+        }
+
+        let mut poisoned = vec![];
+        db.encode(&mut poisoned).unwrap();
+        let reopened = MemoryWalletDb::decode_new(&poisoned, funded_network(), PRUNING_DEPTH as usize)
+            .expect("a wallet holding over-range notes still opens");
+        let mut again = vec![];
+        reopened.encode(&mut again).unwrap();
+        assert!(again == poisoned, "it writes back as it was");
+        assert_eq!(reopened.received_notes.iter().count(), clean.received_notes.iter().count() + 7);
+
+        let expected = reads(&clean);
+        let got = reads(&reopened);
+        // The per-note lines differ by the injected notes, which are never spendable.
+        let note_line = |l: &String| l.starts_with("NoteId");
+        assert_eq!(
+            got.iter().filter(|l| !note_line(l)).collect::<Vec<_>>(),
+            expected.iter().filter(|l| !note_line(l)).collect::<Vec<_>>()
+        );
+        for id in injected.iter().chain([&spent_poisoned]) {
+            assert!(got.contains(&format!("{id:?} false")), "{id:?} is not spendable");
+        }
+        for l in expected.iter().filter(|l| note_line(l)) {
+            assert!(got.contains(l), "{l}");
+        }
+    }
+}
