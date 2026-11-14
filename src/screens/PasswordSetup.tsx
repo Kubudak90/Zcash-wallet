@@ -4,7 +4,7 @@ import { ErrorDetails, Notice, PasswordField, Screen, Spinner, StrengthMeter } f
 import { useI18n } from '../i18n';
 import { WalletExistsError } from '../lib/storage';
 import { MIN_PASSWORD_LENGTH } from '../lib/vault';
-import { OtherTabError } from '../state/controller';
+import { OtherTabError, ServerNotAnsweringError } from '../state/controller';
 import { Flow } from './AccountLayout';
 
 export function PasswordSetup({
@@ -92,6 +92,8 @@ export function PasswordSetup({
                 <p>{t('common.otherTab')}</p>
               ) : error instanceof WalletExistsError ? (
                 <p>{t('password.walletExists')}</p>
+              ) : error instanceof ServerNotAnsweringError ? (
+                <p>{t('password.serverNotAnswering')}</p>
               ) : (
                 t('common.genericError')
               )}

@@ -68,6 +68,8 @@ export const en = {
   'password.creating': 'Creating wallet…',
   'password.walletExists':
     'Another tab added a wallet to this browser meanwhile, so this one was not saved and nothing was changed. Reload the page to open that wallet. To replace it, remove it first, from its lock screen or in Settings.',
+  'password.serverNotAnswering':
+    'The server did not answer, so Celari cannot tell which block the network is at and has not created the wallet yet. Check your connection and try again.',
 
   'restore.title': 'Restore a wallet',
   'restore.modeSeed': 'Recovery phrase',

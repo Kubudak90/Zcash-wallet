@@ -2,7 +2,6 @@ import { forwardRef, useEffect, useMemo, useRef, useState, type FormEvent } from
 
 import { ClipboardClearNote, Notice, Screen } from '../components/ui';
 import { useI18n } from '../i18n';
-import { newWalletBirthday } from '../lib/birthday';
 import { newSeedPhrase, pickVerificationPositions } from '../lib/seed';
 import { Icon } from '../components/icons';
 import { useController } from '../state/wallet';
@@ -145,7 +144,8 @@ export function CreateWallet({ onCancel }: { onCancel: () => void }) {
     <PasswordSetup
       onBack={() => setStep('verify')}
       onSubmit={async (password) => {
-        const birthday = newWalletBirthday(await controller.latestHeight());
+        // Capped by the clock, and only from a server that answered the network check (audit 2026-11-14, L6).
+        const birthday = await controller.newWalletBirthday();
         await controller.createWallet({ kind: 'seed', phrase }, birthday, password);
       }}
     />

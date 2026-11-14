@@ -47,6 +47,41 @@ export function secondsBetween(from: number, to: number): number {
 }
 
 /**
+ * The height `seconds` of block time above `from`: the highest height whose block time from
+ * `from` (secondsBetween) is at most `seconds`, each block at the spacing in force at its own height.
+ */
+export function heightAfter(from: number, seconds: number): number {
+  const s = Math.max(0, seconds);
+  // Blocks under NU7's activation height, from `from` up, at 75 s each.
+  const slowBlocks = Math.max(0, NU7_ACTIVATION_HEIGHT - 1 - from);
+  const slowSeconds = slowBlocks * BLOCK_TIME_SECONDS;
+  if (s <= slowSeconds) return from + Math.floor(s / BLOCK_TIME_SECONDS);
+  return from + slowBlocks + Math.floor((s - slowSeconds) / NU7_BLOCK_TIME_SECONDS);
+}
+
+/** Blocks a new wallet's tip may run ahead of what the clock allows (chainCeiling). */
+const CEILING_MARGIN_BLOCKS = 400;
+
+/**
+ * The highest tip a new wallet's birthday is taken from at `now` (ms since the epoch): the
+ * blocks the target spacing allows since CHAIN_ANCHOR, plus CEILING_MARGIN_BLOCKS. Without it,
+ * a server that reports a tip far ahead gave a wallet a birthday above every block it would ever
+ * be paid in, and those payments were never found (audit 2026-11-14, L6). No speed-up factor: a
+ * cap below the honest tip only adds a few blocks to the first scan, and blocks have averaged
+ * slower than the target (see chainTime). A clock before the anchor counts as the anchor's time.
+ * The release checklist moves CHAIN_ANCHOR forward each release, so the cap does not loosen.
+ */
+export function chainCeiling(now: number = Date.now()): number {
+  const elapsed = Math.max(0, now - CHAIN_ANCHOR.time) / 1000;
+  return heightAfter(CHAIN_ANCHOR.height, elapsed) + CEILING_MARGIN_BLOCKS;
+}
+
+/** newWalletBirthday of a tip a server reported, capped by chainCeiling(now). */
+export function newWalletBirthdayAt(tipHeight: number, now: number = Date.now()): number {
+  return newWalletBirthday(Math.min(tipHeight, chainCeiling(now)));
+}
+
+/**
  * About when the chain was at `height`, counted from CHAIN_ANCHOR at the target spacing. Blocks
  * have averaged a little slower than it (about 75.4 s since Blossom), so for an honest tip this
  * is not later than the real time.

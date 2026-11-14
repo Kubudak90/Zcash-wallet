@@ -69,6 +69,8 @@ export const tr: Record<MessageKey, string> = {
   'password.creating': 'Cüzdan oluşturuluyor…',
   'password.walletExists':
     'Bu arada başka bir sekme bu tarayıcıya bir cüzdan ekledi; bu yüzden bu cüzdan kaydedilmedi ve hiçbir şey değiştirilmedi. O cüzdanı açmak için sayfayı yenile. Yerine bunu koymak istersen önce onu kilit ekranından ya da Ayarlar’dan kaldır.',
+  'password.serverNotAnswering':
+    'Sunucu yanıt vermedi; Celari ağın hangi blokta olduğunu bilemediği için cüzdanı henüz oluşturmadı. Bağlantını kontrol edip tekrar dene.',
 
   'restore.title': 'Cüzdanı geri yükle',
   'restore.modeSeed': 'Kurtarma kelimeleri',

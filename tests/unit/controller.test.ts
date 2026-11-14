@@ -4,6 +4,7 @@ import {
   ENGINE_FRESH_UA,
   ENGINE_FULL_UA,
   PASSWORD,
+  STUB_TIP,
   memory,
   setupController,
   stopController,
@@ -18,7 +19,8 @@ vi.mock('../../src/engine', async (importOriginal) =>
   (await import('./helpers/controller-harness')).engineModule(await importOriginal()),
 );
 
-import { WalletController } from '../../src/state/controller';
+import { ServerNotAnsweringError, WalletController } from '../../src/state/controller';
+import { chainCeiling, newWalletBirthday } from '../../src/lib/birthday';
 import { WrongPasswordError } from '../../src/lib/vault';
 
 let h: Harness;
@@ -84,5 +86,28 @@ describe('Receive (audit 2026-11-14, L7)', () => {
     // The one asked for after it may have been handed out already; drop it so the next waits.
     (controller as unknown as { nextAddress: unknown }).nextAddress = null;
     expect(await controller.receiveAddress({})).toEqual({ address: ENGINE_FRESH_UA, fresh: false });
+  });
+});
+
+describe('new wallet birthday (audit 2026-11-14, L6)', () => {
+  it('refuses to pick one while the server does not answer the network check', async () => {
+    h.engine.networkStatus.mockRejectedValue(new Error('fake GetLightdInfo failure'));
+    await controller.boot();
+    await expect(controller.newWalletBirthday()).rejects.toBeInstanceOf(ServerNotAnsweringError);
+    // The tip of a server that has not answered the check is never read for it.
+    expect(h.engine.latestHeight).not.toHaveBeenCalled();
+  });
+
+  it('caps the tip a server reports by the clock', async () => {
+    h.engine.latestHeight.mockResolvedValue(10_000_000);
+    await controller.boot();
+    const birthday = await controller.newWalletBirthday();
+    expect(birthday).toBeLessThanOrEqual(chainCeiling(Date.now()));
+    expect(birthday).toBe(newWalletBirthday(Math.min(10_000_000, chainCeiling(Date.now()))));
+  });
+
+  it('takes an honest tip under the cap as it is', async () => {
+    await controller.boot();
+    expect(await controller.newWalletBirthday()).toBe(newWalletBirthday(STUB_TIP));
   });
 });

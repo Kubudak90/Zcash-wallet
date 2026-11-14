@@ -27,6 +27,7 @@ import {
   type ZcashEngine,
 } from '../engine';
 import { isShieldedOnlyUnified, shieldedFallback } from '../lib/address';
+import { chainCeiling, newWalletBirthdayAt } from '../lib/birthday';
 import { canSpend, nextCheck, type NetworkCheck } from '../lib/network';
 import { storage, type Settings, type WalletMeta } from '../lib/storage';
 import { resendable } from '../lib/resend';
@@ -157,6 +158,17 @@ export class NetworkNotSupportedError extends Error {
   constructor() {
     super('spending is disabled: the engine does not support the network, or that could not be checked');
     this.name = 'NetworkNotSupportedError';
+  }
+}
+
+/**
+ * A new wallet's birthday was not picked: the server did not answer the network check, so the tip
+ * it reports is not taken (audit 2026-11-14, L6). Nothing was stored; trying again asks again.
+ */
+export class ServerNotAnsweringError extends Error {
+  constructor() {
+    super('the server did not answer the network check; try again');
+    this.name = 'ServerNotAnsweringError';
   }
 }
 
@@ -297,6 +309,23 @@ export class WalletController {
 
   latestHeight(): Promise<number> {
     return this.eng.latestHeight();
+  }
+
+  /**
+   * The birthday of a wallet created now: newWalletBirthday under the server's tip, with the tip
+   * capped by the clock (chainCeiling), so a server that reports a tip far ahead cannot give the
+   * wallet a birthday above the blocks it will be paid in. Only once the server has answered the
+   * network check just made; otherwise ServerNotAnsweringError (audit 2026-11-14, L6).
+   */
+  async newWalletBirthday(): Promise<number> {
+    await this.checkNetwork();
+    const { status, error } = this.state.network;
+    if (status === null || error !== null) throw new ServerNotAnsweringError();
+    const tip = await this.eng.latestHeight();
+    const now = Date.now();
+    const ceiling = chainCeiling(now);
+    if (tip > ceiling) console.warn(`the server reports tip ${tip}, above ${ceiling} the clock allows; the birthday is capped`);
+    return newWalletBirthdayAt(tip, now);
   }
 
   isValidViewingKey(ufvk: string): Promise<boolean> {
