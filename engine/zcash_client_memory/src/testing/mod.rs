@@ -56,6 +56,8 @@ use crate::{
 #[cfg(feature = "transparent-inputs")]
 use crate::{transparent_ops::epoch_seconds_to_time, types::address::KeyScope};
 
+#[cfg(all(test, feature = "orchard", feature = "transparent-inputs"))]
+mod hardening;
 #[cfg(all(test, feature = "orchard"))]
 mod mainnet_blocks;
 #[cfg(all(test, feature = "orchard", feature = "pczt-tests"))]

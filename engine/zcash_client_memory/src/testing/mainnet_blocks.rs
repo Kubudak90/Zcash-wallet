@@ -482,3 +482,70 @@ fn roots_from(roots: &[CommitmentTreeRoot<MerkleHashOrchard>], delta: u32) -> Ve
         .map(|r| CommitmentTreeRoot::from_parts(r.subtree_end_height() + delta, r.root_hash().clone()))
         .collect()
 }
+
+/// Writes the mainnet golden fixture (audit 2026-11-14, PRE-golden): the synced wallet of
+/// `subtree_roots_put_again_change_nothing` (every real subtree root of all three pools, the
+/// 109 real blocks scanned, so real caps, shards and checkpoints), plus one transparent output
+/// to its address reported by a UTXO query. Run once, at the commit named in the file name,
+/// with `-- --ignored write_golden_mainnet_v1`, then record the printed counts in
+/// `hardening::MAINNET_COUNTS`. `hardening::golden_v1_blobs_decode_and_reencode_identically`
+/// checks the fixture on every run.
+#[cfg(feature = "transparent-inputs")]
+#[test]
+#[ignore = "generates testdata/golden/wallet-v1-mainnet-*.bin"]
+fn write_golden_mainnet_v1() {
+    use ::transparent::{
+        bundle::{OutPoint, TxOut},
+        keys::TransparentKeyScope,
+    };
+    use zcash_client_backend::wallet::WalletTransparentOutput;
+    use zcash_keys::keys::UnifiedAddressRequest;
+    use zcash_protocol::value::Zatoshis;
+
+    use super::hardening::{GOLDEN_MAINNET, golden_path, row_counts};
+
+    let network = Network::MainNetwork;
+    let s_first = chain_state(TREESTATE_3533399);
+    let s_middle = chain_state(TREESTATE_3533450);
+    let sapling_roots = subtree_roots::<sapling::Node>(SUBTREES_SAPLING);
+    let orchard_roots = subtree_roots::<MerkleHashOrchard>(SUBTREES_ORCHARD);
+    let ironwood_roots = subtree_roots::<MerkleHashOrchard>(SUBTREES_IRONWOOD);
+
+    let cache = block_cache();
+    let mut db = MemoryWalletDb::new(network, PRUNING_DEPTH as usize);
+    let seed = SecretVec::new(vec![7u8; 32]);
+    let (account_id, _) = db
+        .create_account("test", &seed, &AccountBirthday::from_parts(s_first.clone(), None), None)
+        .unwrap();
+    db.put_sapling_subtree_roots(0, &sapling_roots).unwrap();
+    db.put_orchard_subtree_roots(0, &orchard_roots).unwrap();
+    db.put_ironwood_subtree_roots(0, &ironwood_roots).unwrap();
+    db.update_chain_tip(BlockHeight::from_u32(LAST)).unwrap();
+    for (from, state, count) in [(MIDDLE + 1, &s_middle, LAST - MIDDLE), (FIRST, &s_first, MIDDLE - FIRST + 1)] {
+        scan_cached_blocks(&network, &cache, &mut db, BlockHeight::from_u32(from), state, count as usize)
+            .unwrap();
+    }
+
+    let taddr = *db
+        .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+        .unwrap()
+        .unwrap()
+        .transparent()
+        .unwrap();
+    let utxo = WalletTransparentOutput::from_parts(
+        OutPoint::new([0x44; 32], 0),
+        TxOut::new(Zatoshis::const_from_u64(123_456), taddr.script().into()),
+        Some(BlockHeight::from_u32(MIDDLE)),
+        Some(account_id),
+        Some(TransparentKeyScope::EXTERNAL),
+        None,
+    )
+    .unwrap();
+    db.put_received_transparent_utxo(&utxo).unwrap();
+
+    let bytes = encoded(&db);
+    let path = golden_path(GOLDEN_MAINNET);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    eprintln!("{}: {} bytes, {:?}", path.display(), bytes.len(), row_counts(&db));
+}

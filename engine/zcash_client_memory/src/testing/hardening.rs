@@ -1,0 +1,373 @@
+//! Tests of the security audit of 2026-11-14 (findings M3, M7, M8, M9, L19 and the
+//! informational ones), and the golden fixtures that freeze the stored wallet format.
+//!
+//! Golden fixtures (audit 2026-11-14, PRE-golden; reviewer R4): two blobs of serialization
+//! format version 1, generated once by the `#[ignore]`d `write_golden_*` tests from a build
+//! whose engine is the one the live wallet ships, and committed under `testdata/golden/`.
+//! `golden_v1_blobs_decode_and_reencode_identically` checks on every run that this build
+//! still opens them, writes them back byte for byte, and reads the same rows from them. A
+//! change that alters the layout, refuses a value the live build stores, or changes what a
+//! stored blob decodes to fails it. The funded fixture holds what a real wallet stores
+//! (received notes in all three pools, a memo, change, a spent note, a wallet-created spend
+//! with sent outputs and a memo, transparent outputs with a spend, an output lock, retrieval
+//! requests, spend maps, raw transactions); the mainnet one (`mainnet_blocks.rs`) holds real
+//! note commitment trees with every subtree root a server reports.
+
+use std::path::PathBuf;
+
+use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
+use zcash_client_backend::data_api::WalletRead;
+use zcash_protocol::{
+    consensus::{BlockHeight, Network},
+    local_consensus::LocalNetwork,
+};
+
+use crate::{FORMAT_VERSION, MemoryWalletDb, PRUNING_DEPTH};
+
+/// The path of a golden fixture.
+pub(super) fn golden_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/golden").join(name)
+}
+
+pub(super) const GOLDEN_MAINNET: &str = "wallet-v1-mainnet-0ac25a7.bin";
+pub(super) const GOLDEN_FUNDED: &str = "wallet-v1-funded-0ac25a7.bin";
+
+/// The network of the funded fixture: upstream's test network with NU6 through NU6.3 active
+/// from Sapling activation, so that the wallet can hold Ironwood notes.
+pub(super) fn funded_network() -> LocalNetwork {
+    let activation = BlockHeight::from_u32(100_000);
+    LocalNetwork {
+        nu6: Some(activation),
+        nu6_1: Some(activation),
+        nu6_2: Some(activation),
+        nu6_3: Some(activation),
+        ..zcash_client_backend::data_api::testing::TestBuilder::<(), ()>::DEFAULT_NETWORK
+    }
+}
+
+/// What a decoded wallet holds, as counted by [`row_counts`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RowCounts {
+    pub(super) received_notes: usize,
+    pub(super) sent_outputs: usize,
+    pub(super) transactions: usize,
+    pub(super) transparent_outputs: usize,
+}
+
+pub(super) fn row_counts<P: zcash_protocol::consensus::Parameters>(
+    db: &MemoryWalletDb<P>,
+) -> RowCounts {
+    RowCounts {
+        received_notes: db.received_notes.iter().count(),
+        sent_outputs: db.sent_notes.iter().count(),
+        transactions: db.tx_table.iter().count(),
+        transparent_outputs: db.transparent.iter().count(),
+    }
+}
+
+fn reencode<P: zcash_protocol::consensus::Parameters + Clone>(
+    bytes: &[u8],
+    params: P,
+) -> MemoryWalletDb<P> {
+    let db = MemoryWalletDb::decode_new(bytes, params, PRUNING_DEPTH as usize)
+        .expect("the golden blob decodes");
+    let mut again = vec![];
+    db.encode(&mut again).expect("the decoded golden wallet encodes");
+    assert!(again == bytes, "the golden blob does not re-encode byte for byte");
+    db
+}
+
+/// The rows of the golden fixtures, recorded when they were generated (see the
+/// `write_golden_*` tests, which print them).
+const MAINNET_COUNTS: RowCounts = RowCounts {
+    received_notes: 0,
+    sent_outputs: 0,
+    transactions: 1,
+    transparent_outputs: 1,
+};
+const FUNDED_COUNTS: RowCounts = RowCounts {
+    received_notes: 7,
+    sent_outputs: 6,
+    transactions: 8,
+    transparent_outputs: 2,
+};
+
+/// Every blob format version 1 can hold, as the live build writes it, still opens, writes
+/// back identically, and decodes to the same rows (audit 2026-11-14, PRE-golden).
+#[test]
+fn golden_v1_blobs_decode_and_reencode_identically() {
+    assert_eq!(FORMAT_VERSION, 1, "the stored format version stays 1");
+
+    let bytes = std::fs::read(golden_path(GOLDEN_MAINNET)).expect("the mainnet golden blob");
+    let db = reencode(&bytes, Network::MainNetwork);
+    db.get_wallet_summary(ConfirmationsPolicy::default())
+        .expect("the mainnet golden wallet has a summary")
+        .expect("its chain tip is known");
+    assert_eq!(row_counts(&db), MAINNET_COUNTS);
+    // Real trees: every subtree root the server reports, and scanned shards.
+    assert!(!db.sapling.subtrees.is_empty());
+    assert!(!db.orchard.subtrees.is_empty());
+    assert!(!db.ironwood.subtrees.is_empty());
+    assert!(!db.blocks.is_empty());
+
+    let bytes = std::fs::read(golden_path(GOLDEN_FUNDED)).expect("the funded golden blob");
+    let db = reencode(&bytes, funded_network());
+    db.get_wallet_summary(ConfirmationsPolicy::default())
+        .expect("the funded golden wallet has a summary")
+        .expect("its chain tip is known");
+    assert_eq!(row_counts(&db), FUNDED_COUNTS);
+    funded::assert_holds_every_kind_of_row(&db);
+}
+
+/// The funded fixture: a wallet built through upstream's test framework, as a real wallet
+/// fills it (scanning, sending, shielding, enhancement).
+#[allow(deprecated)] // zcash_client_backend::zip321: the engine has no direct zip321 dependency.
+pub(super) mod funded {
+    use std::convert::Infallible;
+
+    use ::transparent::{
+        bundle::{OutPoint, TxOut},
+        keys::TransparentKeyScope,
+    };
+    use zcash_client_backend::{
+        data_api::{
+            Account as _, WalletRead, WalletWrite,
+            ll::LowLevelWalletWrite,
+            locking::{LockOwner, OutputLockStore},
+            testing::{
+                AddressType, IronwoodFvk, TestBuilder, TestState, orchard::OrchardPoolTester,
+                pool::ShieldedPoolTester, sapling::SaplingPoolTester, single_output_change_strategy,
+            },
+            wallet::{
+                ConfirmationsPolicy, decrypt_and_store_transaction,
+                input_selection::GreedyInputSelector,
+            },
+        },
+        fees::StandardFeeRule,
+        wallet::{OvkPolicy, OutputRef, WalletTransparentOutput},
+        zip321::{Payment, TransactionRequest},
+    };
+    use zcash_keys::{address::Address, keys::UnifiedAddressRequest};
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::{
+        PoolType, ShieldedPool,
+        local_consensus::LocalNetwork,
+        memo::{Memo, MemoBytes},
+        value::Zatoshis,
+    };
+
+    use super::*;
+    use crate::{
+        MemBlockCache,
+        types::data_requests::TxQueryType,
+        testing::TestMemDbFactory,
+    };
+
+    pub(in crate::testing) type FundedState =
+        TestState<MemBlockCache, MemoryWalletDb<LocalNetwork>, LocalNetwork>;
+
+    fn memo(text: &str) -> MemoBytes {
+        MemoBytes::from(<Memo as std::str::FromStr>::from_str(text).expect("a short text memo"))
+    }
+
+    /// A wallet funded in all three pools, with a mined wallet-created spend (sent outputs
+    /// with memos, change, a payment to itself enhanced with its memo), a mined shielding of a
+    /// transparent output, an unspent transparent output, an unmined send waiting for its
+    /// status, and an output lock.
+    pub(in crate::testing) fn funded_wallet() -> FundedState {
+        let mut st = TestBuilder::new()
+            .with_network(funded_network())
+            .with_data_store_factory(TestMemDbFactory::new())
+            .with_block_cache(MemBlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let account = st.test_account().cloned().unwrap();
+        let account_id = account.id();
+        let usk = account.usk().clone();
+        let sapling_fvk = st.test_account_sapling().cloned().unwrap();
+        let orchard_fvk = st.test_account_orchard().cloned().unwrap();
+        let network = *st.network();
+
+        // Received notes in each pool, found by scanning.
+        let (h1, _, _) =
+            st.generate_next_block(&sapling_fvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(300_000));
+        st.generate_next_block(&orchard_fvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(310_000));
+        st.generate_next_block(
+            &IronwoodFvk(orchard_fvk.clone()),
+            AddressType::DefaultExternal,
+            Zatoshis::const_from_u64(320_000),
+        );
+        st.scan_cached_blocks(h1, 3);
+
+        // A wallet-created send from the Sapling pool: an external payment with a memo and a
+        // payment to the wallet's own Sapling address with a memo, plus change.
+        let external = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[0xf5; 32]));
+        let own = Address::Sapling(Box::new(sapling_fvk.default_address().1));
+        let request = TransactionRequest::new(vec![
+            Payment::new(
+                external.to_zcash_address(&network),
+                Some(Zatoshis::const_from_u64(50_000)),
+                Some(memo("golden: to someone else")),
+                None,
+                None,
+                vec![],
+            )
+            .unwrap(),
+            Payment::new(
+                own.to_zcash_address(&network),
+                Some(Zatoshis::const_from_u64(40_000)),
+                Some(memo("golden: to myself")),
+                None,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let input_selector = GreedyInputSelector::new();
+        let change = single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Sapling);
+        let proposal = st
+            .propose_transfer(account_id, &input_selector, &change, request, ConfirmationsPolicy::MIN)
+            .expect("the send is proposed");
+        let send = *st
+            .create_proposed_transactions::<Infallible, _, Infallible, _>(&usk, OvkPolicy::Sender, &proposal)
+            .expect("the send is built")
+            .first();
+        let (h, _) = st.generate_next_block_including(send);
+        st.scan_cached_blocks(h, 1);
+        // Enhancement, as a sync pass does: the payment to itself gets its memo.
+        let tx = st.wallet().get_transaction(send).unwrap().unwrap();
+        decrypt_and_store_transaction(&network, st.wallet_mut(), &tx, Some(h)).unwrap();
+
+        // A transparent output reported by a UTXO query, shielded by the wallet.
+        let taddr = *st
+            .wallet()
+            .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+            .unwrap()
+            .unwrap()
+            .transparent()
+            .unwrap();
+        let utxo = |st: &FundedState, txid: [u8; 32], value: u64| {
+            WalletTransparentOutput::from_parts(
+                OutPoint::new(txid, 0),
+                TxOut::new(Zatoshis::const_from_u64(value), taddr.script().into()),
+                Some(st.latest_cached_block().unwrap().height()),
+                Some(account_id),
+                Some(TransparentKeyScope::EXTERNAL),
+                None,
+            )
+            .unwrap()
+        };
+        let shielded_utxo = utxo(&st, [0x11; 32], 100_000);
+        st.wallet_mut().put_received_transparent_utxo(&shielded_utxo).unwrap();
+        let change = single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Sapling);
+        let shielding = *st
+            .shield_transparent_funds(
+                &input_selector,
+                &change,
+                Zatoshis::const_from_u64(10_000),
+                &usk,
+                &[taddr],
+                account_id,
+                ConfirmationsPolicy::MIN,
+            )
+            .expect("the transparent output is shielded")
+            .first();
+        let (h, _) = st.generate_next_block_including(shielding);
+        st.scan_cached_blocks(h, 1);
+        // Enhancing the shielding queues the retrieval of its transparent input's transaction.
+        let tx = st.wallet().get_transaction(shielding).unwrap().unwrap();
+        decrypt_and_store_transaction(&network, st.wallet_mut(), &tx, Some(h)).unwrap();
+
+        // A further transparent output, not yet spent.
+        let unspent = utxo(&st, [0x22; 32], 70_000);
+        st.wallet_mut().put_received_transparent_utxo(&unspent).unwrap();
+
+        // An unmined send to an Orchard receiver (paid through Ironwood) waiting for its
+        // status, as for a transaction the wallet cannot observe by scanning.
+        let to = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[0xf6; 32]));
+        let request = TransactionRequest::new(vec![Payment::without_memo(
+            to.to_zcash_address(&network),
+            Zatoshis::const_from_u64(20_000),
+        )])
+        .unwrap();
+        let change = single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Ironwood);
+        let proposal = st
+            .propose_transfer(account_id, &input_selector, &change, request, ConfirmationsPolicy::MIN)
+            .expect("the pending send is proposed");
+        let pending = *st
+            .create_proposed_transactions::<Infallible, _, Infallible, _>(&usk, OvkPolicy::Sender, &proposal)
+            .expect("the pending send is built")
+            .first();
+        st.wallet_mut().queue_tx_status(pending).unwrap();
+
+        // An output lock on an unspent note.
+        let locked = st
+            .wallet()
+            .received_notes
+            .iter()
+            .find(|rn| st.wallet().received_notes.spends_of(&rn.note_id()).next().is_none())
+            .map(|rn| OutputRef::new(rn.txid(), PoolType::Shielded(rn.pool()), u32::from(rn.output_index())))
+            .expect("an unspent note");
+        let tip = st.wallet().chain_tip_height().unwrap();
+        st.wallet_mut()
+            .lock_outputs(&[locked], LockOwner::new([0x33; 32]), tip + 40)
+            .unwrap();
+
+        st
+    }
+
+    /// The funded wallet holds a row of every kind reviewer R4 lists.
+    pub(in crate::testing) fn assert_holds_every_kind_of_row<P: zcash_protocol::consensus::Parameters>(
+        db: &MemoryWalletDb<P>,
+    ) {
+        let notes: Vec<_> = db.received_notes.iter().collect();
+        for pool in [ShieldedPool::Sapling, ShieldedPool::Orchard, ShieldedPool::Ironwood] {
+            assert!(notes.iter().any(|rn| rn.pool() == pool), "a received {pool:?} note");
+        }
+        let nonempty = |m: Option<&MemoBytes>| m.is_some_and(|m| *m != MemoBytes::empty());
+        assert!(notes.iter().any(|rn| nonempty(rn.memo())), "a received note with a memo");
+        assert!(notes.iter().any(|rn| rn.is_change()), "a change note");
+        assert!(notes.iter().any(|rn| rn.nullifier().is_some()), "a note with its nullifier");
+        assert!(
+            notes.iter().any(|rn| rn.commitment_tree_position().is_some()),
+            "a note with its position"
+        );
+        assert!(db.received_notes.all_spends().next().is_some(), "a spent note");
+        assert!(
+            db.sent_notes.iter().any(|(_, s)| nonempty(s.memo())),
+            "a sent output with a memo"
+        );
+        assert!(db.transparent.iter().count() >= 2, "transparent outputs");
+        assert!(
+            db.transparent.iter().any(|o| db.transparent.spends_of(o.outpoint()).next().is_some()),
+            "a spent transparent output"
+        );
+        assert!(!db.output_locks.0.is_empty(), "an output lock");
+        let kinds: Vec<_> = db.tx_retrieval_queue.iter().map(|(_, q, _)| q).collect();
+        assert!(kinds.contains(&TxQueryType::Enhancement), "an enhancement request");
+        assert!(kinds.contains(&TxQueryType::Status), "a status request");
+        assert!(db.spend_maps.len() != (0, 0), "spend map entries");
+        assert!(db.tx_table.iter().any(|(_, tx)| tx.raw().is_some()), "a raw transaction");
+        assert!(
+            db.tx_table.iter().any(|(_, tx)| tx.mined_height().is_none()),
+            "an unmined transaction"
+        );
+    }
+
+    /// Writes the funded golden fixture. Run once, at the commit named in the file name, with
+    /// `-- --ignored write_golden_funded_v1`; then record the printed counts in
+    /// `FUNDED_COUNTS`.
+    #[test]
+    #[ignore = "generates testdata/golden/wallet-v1-funded-*.bin"]
+    fn write_golden_funded_v1() {
+        let st = funded_wallet();
+        assert_holds_every_kind_of_row(st.wallet());
+        let mut bytes = vec![];
+        st.wallet().encode(&mut bytes).unwrap();
+        let path = golden_path(GOLDEN_FUNDED);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        eprintln!("{}: {} bytes, {:?}", path.display(), bytes.len(), row_counts(st.wallet()));
+    }
+}
