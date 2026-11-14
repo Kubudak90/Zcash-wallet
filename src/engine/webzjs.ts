@@ -9,6 +9,7 @@
 import initWalletWasm, {
   initThreadPool,
   Pczt as WalletPczt,
+  SeedFingerprint as WalletSeedFingerprint,
   WebWallet,
   type ProofGenerationKey,
   type WalletSummary,
@@ -38,6 +39,7 @@ import type {
 import { balancesFrom, type RawBalance } from './webzjs-balances';
 import { buildError, openError, sendError, walletError } from './webzjs-errors';
 import { historyFrom, type RawHistoryEntry } from './webzjs-history';
+import { addSeedAccount } from './webzjs-spendkeys';
 import { accountFromSummary } from './webzjs-open';
 import { tipCeiling, webzjsLocalStatus, webzjsNetworkStatus } from './webzjs-upgrades';
 
@@ -242,8 +244,24 @@ export class WebzjsEngine implements ZcashEngine {
     return { rescanFrom: reset.rescanFrom };
   }
 
-  addSeedAccount(phrase: string, birthday: number): Promise<number> {
-    return this.open_.create_account('Celari', phrase, ACCOUNT_HD_INDEX, birthday);
+  /**
+   * The account of the seed phrase, added from its viewing key and the seed's fingerprint,
+   * which the keys module derives (./webzjs-spendkeys.ts; audit 2026-11-14, L11.1): the phrase
+   * does not enter the wallet module, the one that talks to the server. The account stored is
+   * the one `create_account(…, phrase, …)` stored, byte for byte (patches/webzjs/0006).
+   */
+  async addSeedAccount(phrase: string, birthday: number): Promise<number> {
+    const wallet = this.open_;
+    return addSeedAccount(
+      { UnifiedSpendingKey, SeedFingerprint },
+      {
+        fingerprintFromBytes: (bytes) => WalletSeedFingerprint.from_bytes(bytes),
+        // create_account_ufvk takes the fingerprint object over and frees it.
+        createAccountUfvk: (name, ufvk, fingerprint, hdIndex, height) =>
+          wallet.create_account_ufvk(name, ufvk, fingerprint, hdIndex, height),
+      },
+      { name: 'Celari', network: NETWORK, seed: seedBytes(phrase), hdIndex: ACCOUNT_HD_INDEX, birthday },
+    );
   }
 
   addViewAccount(ufvk: string, birthday: number): Promise<number> {
