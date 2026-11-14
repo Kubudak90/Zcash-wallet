@@ -14,9 +14,10 @@
 import { vi, type Mock } from 'vitest';
 
 import type { Addresses, NetworkStatus, Summary, ZcashEngine } from '../../../src/engine/types';
+import { syntheticUfvk } from './ufvk';
 import { defaultSettings, mergeSettings, sanitizeSettings, settingsAfterWipe, type Settings } from '../../../src/lib/settings';
-import type { WalletMeta, storage as realStorage } from '../../../src/lib/storage';
-import { createVault, encryptDb, type EncryptedBlob, type Secret, type VaultRecord, type VaultVersion } from '../../../src/lib/vault';
+import type { SealedSlot, WalletMeta, storage as realStorage } from '../../../src/lib/storage';
+import { createVault, encryptDb, type EncryptedBlob, type DbKey, type Secret, type VaultRecord, type VaultVersion } from '../../../src/lib/vault';
 
 /** A low PBKDF2 iteration count keeps unlocking fast; production uses KDF_ITERATIONS. */
 export const FAST = 1_000;
@@ -40,6 +41,9 @@ export const STUB_TIP = 3_533_800;
 export const memory = new Map<string, unknown>();
 /** Every write the mocked storage made, by method name, in order. */
 export const writes: string[] = [];
+
+// storage.ts's SEALED_SLOTS: a value import would resolve to this mock itself.
+const SEALED_SLOTS: readonly SealedSlot[] = ['db', 'db-legacy', 'db-repair-backup'];
 
 const clone = <T>(v: T): T => (v === undefined ? v : structuredClone(v));
 const read = <T>(key: string): T | undefined => clone(memory.get(key) as T | undefined);
@@ -79,6 +83,22 @@ export const memoryStorage = {
     memory.set('meta', clone(meta));
     if (legacy) memory.set('db-legacy', clone(legacy));
   },
+  upgradeVaultAndDb: async (
+    next: VaultRecord,
+    blobs: Partial<Record<SealedSlot, EncryptedBlob>>,
+    salt: string,
+    expectedIvs: Partial<Record<SealedSlot, string>>,
+  ) => {
+    if (read<VaultRecord>('vault')?.kdf.salt !== salt || next.kdf.salt !== salt) return false;
+    const slots = Object.keys(blobs) as SealedSlot[];
+    if (slots.some((slot) => expectedIvs[slot] === undefined || read<EncryptedBlob>(slot)?.iv !== expectedIvs[slot])) return false;
+    writes.push('upgradeVaultAndDb');
+    memory.set('vault', clone(next));
+    for (const slot of slots) memory.set(slot, clone(blobs[slot]));
+    return true;
+  },
+  getSealedBlobs: async () =>
+    Object.fromEntries(SEALED_SLOTS.filter((slot) => memory.has(slot)).map((slot) => [slot, read<unknown>(slot)])),
   getLegacyDb: async () => read<EncryptedBlob>('db-legacy'),
   hasLegacyDb: async () => memory.has('db-legacy'),
   dropLegacyDb: async () => {
@@ -135,7 +155,8 @@ export function stubEngine(overrides: Partial<Record<keyof ZcashEngine, unknown>
     localNetworkStatus: vi.fn(() => null),
     ironwood: true,
     isValidViewingKey: vi.fn(async () => true),
-    viewingKey: vi.fn(async () => 'uview1stub'),
+    // A decodable viewing key per phrase (lib/viewingKey.ts compares them), like the engine's.
+    viewingKey: vi.fn(async (phrase: string) => syntheticUfvk(phrase)),
     open: vi.fn(async () => 0),
     addSeedAccount: vi.fn(async () => 0),
     addViewAccount: vi.fn(async () => 0),
@@ -231,7 +252,7 @@ export async function storeWallet({
   version = 2 as VaultVersion,
   meta = { kind: 'seed', birthday: STUB_TIP - 10, createdAt: 1_800_000_000_000, accountId: 0 } as WalletMeta,
   db = DB_BYTES as Uint8Array | null,
-} = {}): Promise<{ record: VaultRecord; key: CryptoKey }> {
+} = {}): Promise<{ record: VaultRecord; key: DbKey }> {
   const { record, key } = await createVault(password, secret, FAST, version);
   memory.set('vault', record);
   memory.set('meta', meta);

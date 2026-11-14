@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  DB_BYTES,
   ENGINE_FRESH_UA,
+  FAST,
   ENGINE_FULL_UA,
   PASSWORD,
   PHRASE,
@@ -15,6 +17,8 @@ import {
   writes,
   type Harness,
 } from './helpers/controller-harness';
+import { syntheticUfvk } from './helpers/ufvk';
+import * as live from '../fixtures/live-8de9946/vault';
 
 vi.mock('../../src/lib/storage', async () => (await import('./helpers/controller-harness')).storageModule());
 vi.mock('../../src/engine', async (importOriginal) =>
@@ -22,9 +26,31 @@ vi.mock('../../src/engine', async (importOriginal) =>
 );
 
 import * as controllerModule from '../../src/state/controller';
-import { ServerNotAnsweringError, WalletController } from '../../src/state/controller';
+import {
+  RebuildConsentError,
+  ServerNotAnsweringError,
+  WalletController,
+  WalletDataError,
+  WalletMismatchError,
+} from '../../src/state/controller';
+import { OldDatabaseFormatError } from '../../src/engine';
+import { toBase64 } from '../../src/lib/bytes';
+import { storage } from '../../src/lib/storage';
+import type { Settings } from '../../src/lib/settings';
 import { chainCeiling, newWalletBirthday } from '../../src/lib/birthday';
-import { WrongPasswordError, unlockVault, type VaultRecord } from '../../src/lib/vault';
+import {
+  WrongPasswordError,
+  createVault,
+  decryptDb,
+  encryptDb,
+  unlockVault,
+  type DbKey,
+  type EncryptedBlob,
+  type VaultRecord,
+} from '../../src/lib/vault';
+
+/** The mocked storage object the controller uses (helpers/controller-harness.ts). */
+const storageMock = () => storage;
 
 let h: Harness;
 let controller: WalletController;
@@ -342,5 +368,415 @@ describe('reload and broadcast during a spend (audit 2026-11-14, L9)', () => {
     (controller as unknown as { reloadLocked(): void }).reloadLocked();
     expect(h.reload).toHaveBeenCalledTimes(1);
     release();
+  });
+});
+
+// --- the vault and the database belong together (audit 2026-11-14, M1) ------------------------
+
+const enc = new TextEncoder();
+
+/** Seals `plaintext` under `key` with the label `aad`, as code holding the session's key could. */
+async function sealWith(key: CryptoKey, plaintext: string, aad: string): Promise<EncryptedBlob> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(aad) }, key, enc.encode(plaintext));
+  return { iv: toBase64(iv), ct: toBase64(new Uint8Array(ct)) };
+}
+
+const ATTACKER_PHRASE = 'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong';
+const sessionKey = () => (controller as unknown as { key: DbKey | null }).key;
+
+/**
+ * A version 1 vault holding the attacker's phrase, with the stored vault's salt, sealed under the
+ * key the open session keeps: what code in an unlocked tab can plant (the audit's M1).
+ */
+async function forgeV1Vault(): Promise<VaultRecord> {
+  const stored = memory.get('vault') as VaultRecord;
+  const forged: VaultRecord = {
+    v: 1,
+    kdf: stored.kdf,
+    secret: await sealWith(sessionKey()!.key, JSON.stringify({ kind: 'seed', phrase: ATTACKER_PHRASE }), 'celari/secret/v1'),
+  };
+  memory.set('vault', forged);
+  return forged;
+}
+
+describe('unlock binds the database to the secret (audit 2026-11-14, M1.2 a)', () => {
+  it('refuses a database that holds another wallet, writing nothing', async () => {
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: syntheticUfvk(ATTACKER_PHRASE) }]);
+    await storeWallet();
+    await controller.boot();
+    await expect(controller.unlock(PASSWORD)).rejects.toBeInstanceOf(WalletMismatchError);
+    expect(writes).toEqual([]);
+    expect(h.locks.held).toBe(false);
+    expect(controller.getState().phase).toBe('locked');
+    expect(controller.getState().addresses).toBeNull();
+  });
+
+  it('refuses it on the metadata fallback too (no summary yet)', async () => {
+    h.engine.open.mockResolvedValue(null);
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: syntheticUfvk(ATTACKER_PHRASE) }]);
+    await storeWallet();
+    await controller.boot();
+    await expect(controller.unlock(PASSWORD)).rejects.toBeInstanceOf(WalletMismatchError);
+    expect(h.engine.addresses).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+  });
+
+  it('opens a database that holds the secret\'s account', async () => {
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: syntheticUfvk(PHRASE, [0x02, 0x03]) }]);
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+  });
+
+  it('a view-only wallet compares its stored viewing key', async () => {
+    const ufvk = syntheticUfvk('watched');
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk }]);
+    await storeWallet({ secret: { kind: 'ufvk', ufvk: ` ${ufvk} ` } });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(h.engine.viewingKey).not.toHaveBeenCalled();
+  });
+
+  it('a database that names no account is unreadable', async () => {
+    h.engine.accountViewingKeys = vi.fn(async () => []);
+    await storeWallet();
+    await controller.boot();
+    await expect(controller.unlock(PASSWORD)).rejects.toBeInstanceOf(WalletDataError);
+    expect(writes).toEqual([]);
+  });
+
+  it('a key it cannot compare is logged, not refused', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: 'uview1notdecodable' }]);
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(warn.mock.calls.some(([m]) => String(m).includes('could not be compared'))).toBe(true);
+  });
+
+  it('an engine without accountViewingKeys unlocks as before', async () => {
+    expect(h.engine.accountViewingKeys).toBeUndefined();
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+  });
+});
+
+describe('later password checks open the same secret (audit 2026-11-14, M1.2 b)', () => {
+  beforeEach(async () => {
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await settleController(controller);
+    writes.length = 0;
+  });
+
+  it('revealSecret opens the wallet\'s own secret', async () => {
+    expect(await controller.revealSecret(PASSWORD)).toEqual({ kind: 'seed', phrase: PHRASE });
+  });
+
+  it('revealSecret refuses a vault replaced since unlock, and stores nothing', async () => {
+    const forged = await forgeV1Vault();
+    await expect(controller.revealSecret(PASSWORD)).rejects.toBeInstanceOf(WalletMismatchError);
+    expect(writes).toEqual([]);
+    expect(memory.get('vault')).toEqual(forged);
+  });
+
+  it('a send stops before it signs with a replaced vault\'s phrase', async () => {
+    await forgeV1Vault();
+    await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {})).rejects.toBeInstanceOf(WalletMismatchError);
+    expect(h.engine.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('a soft lock does not store a vault replaced meanwhile (reviewer D4-R2)', () => {
+  it('reloads to the lock screen instead, writing nothing', async () => {
+    // A catch-up pass that does not end, so lock() soft-locks.
+    h.engine.summary.mockResolvedValue({
+      tipHeight: STUB_TIP,
+      scannedHeight: STUB_TIP - 5_000,
+      balances: { orchard: 0n, sapling: 0n, ironwood: 0n, transparent: 0n, pending: 0n },
+    });
+    h.engine.sync.mockImplementation(() => new Promise<void>(() => {}));
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await vi.waitFor(() => expect(h.engine.sync).toHaveBeenCalled());
+    controller.lock();
+    expect(controller.getState().softLocked).toBe(true);
+    await settleController(controller);
+    writes.length = 0;
+    const forged = await forgeV1Vault();
+    await expect(controller.unlock(PASSWORD)).rejects.toBeInstanceOf(WalletMismatchError);
+    expect(writes).toEqual([]);
+    expect(memory.get('vault')).toEqual(forged);
+    expect(h.reload).toHaveBeenCalledTimes(1);
+    expect(sessionKey()).toBeNull();
+  });
+
+  it('the wallet\'s own password ends the soft lock as before', async () => {
+    h.engine.summary.mockResolvedValue({
+      tipHeight: STUB_TIP,
+      scannedHeight: STUB_TIP - 5_000,
+      balances: { orchard: 0n, sapling: 0n, ironwood: 0n, transparent: 0n, pending: 0n },
+    });
+    h.engine.sync.mockImplementation(() => new Promise<void>(() => {}));
+    await storeWallet({ version: 1 });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await vi.waitFor(() => expect(h.engine.sync).toHaveBeenCalled());
+    controller.lock();
+    await settleController(controller);
+    writes.length = 0;
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(h.reload).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+  });
+});
+
+describe('the version 1 upgrade is stored only after the checks (audit 2026-11-14, M1.3)', () => {
+  it('asks before rebuilding a missing database under a version 1 vault, writing nothing', async () => {
+    await storeWallet({ version: 1, db: null });
+    await controller.boot();
+    const refused = await controller.unlock(PASSWORD).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(RebuildConsentError);
+    expect(refused).toMatchObject({ reason: 'missing', birthday: STUB_TIP - 10 });
+    expect(writes).toEqual([]);
+    expect(h.locks.held).toBe(false);
+    expect(memory.get('vault')).toMatchObject({ v: 1 });
+
+    await controller.unlock(PASSWORD, { rebuild: true });
+    expect(writes.slice(0, 2)).toEqual(['replaceDb', 'upgradeVault']);
+    expect(memory.get('vault')).toMatchObject({ v: 2 });
+    expect(controller.getState().vaultUpgradedFromV1).toBe(true);
+  });
+
+  it('asks before rebuilding an older engine\'s database under a version 1 vault', async () => {
+    h.engine.open.mockImplementation(async (db: Uint8Array | null) => {
+      if (db) throw new OldDatabaseFormatError();
+      return null;
+    });
+    await storeWallet({ version: 1 });
+    await controller.boot();
+    await expect(controller.unlock(PASSWORD)).rejects.toMatchObject({ name: 'RebuildConsentError', reason: 'oldFormat' });
+    expect(writes).toEqual([]);
+  });
+
+  it('the consent shows the birthday the rebuild uses: the sealed one', async () => {
+    await storeWallet({
+      version: 1,
+      secret: { kind: 'seed', phrase: PHRASE, birthday: 3_500_000 },
+      meta: { kind: 'seed', birthday: 9_000_000, createdAt: 1_800_000_000_000, accountId: 0 },
+      db: null,
+    });
+    await controller.boot();
+    await expect(controller.unlock(PASSWORD)).rejects.toMatchObject({ birthday: 3_500_000 });
+  });
+
+  it('a version 2 vault without a database still rebuilds without asking', async () => {
+    await storeWallet({ db: null });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(writes).toContain('replaceDb');
+    expect(controller.getState().vaultUpgradedFromV1).toBe(false);
+  });
+
+  it('a version 1 vault with another wallet\'s database is refused before the upgrade is written', async () => {
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: syntheticUfvk(ATTACKER_PHRASE) }]);
+    await storeWallet({ version: 1 });
+    await controller.boot();
+    await expect(controller.unlock(PASSWORD)).rejects.toBeInstanceOf(WalletMismatchError);
+    expect(writes).not.toContain('upgradeVault');
+    expect(memory.get('vault')).toMatchObject({ v: 1 });
+  });
+
+  it('a version 1 vault with its own database opens, upgrades, and says so once', async () => {
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: syntheticUfvk(PHRASE) }]);
+    await storeWallet({ version: 1 });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().vaultUpgradedFromV1).toBe(true);
+    expect(writes[0]).toBe('upgradeVault');
+    expect(memory.get('vault')).toMatchObject({ v: 2 });
+    controller.dismissVaultNotice();
+    expect(controller.getState().vaultUpgradedFromV1).toBe(false);
+  });
+
+  it('a version 2 vault shows no notice', async () => {
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().vaultUpgradedFromV1).toBe(false);
+  });
+});
+
+describe('vault version 3, dormant in this release (audit 2026-11-14, M1.1)', () => {
+  const DB = new Uint8Array([5, 6, 7, 8]);
+  const LEGACY = new Uint8Array([9, 9, 9]);
+
+  /** A controller that writes version 3, as the release after this one will. */
+  function writingV3() {
+    controller = new WalletController(testSettings(), { vaultWriteVersion: 3 });
+  }
+
+  it('this release unlocks without touching the database blobs', async () => {
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(writes).not.toContain('upgradeVaultAndDb');
+    expect(sessionKey()?.v).toBe(1);
+  });
+
+  it('with write version 3: the vault, db and db-legacy move to the new key in one write', async () => {
+    writingV3();
+    // No fresh address or pass is saved meanwhile: the stored database is the one sealed again.
+    h.engine.nextShieldedAddress.mockImplementation(() => new Promise<string>(() => {}));
+    h.engine.sync.mockImplementation(() => new Promise<void>(() => {}));
+    const { key } = await storeWallet({ db: DB });
+    memory.set('db-legacy', await encryptDb(key, LEGACY));
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(writes.filter((w) => w.startsWith('upgrade'))).toEqual(['upgradeVaultAndDb']);
+    expect(memory.get('vault')).toMatchObject({ v: 3 });
+    expect(sessionKey()?.v).toBe(3);
+    const reopened = await unlockVault(memory.get('vault') as VaultRecord, PASSWORD);
+    expect(reopened.key.v).toBe(3);
+    expect(await decryptDb(reopened.key, memory.get('db') as EncryptedBlob)).toEqual(DB);
+    expect(await decryptDb(reopened.key, memory.get('db-legacy') as EncryptedBlob)).toEqual(LEGACY);
+    // What the session saves from now on opens under the version 3 key too.
+    expect(await (controller as unknown as { persist(): Promise<boolean> }).persist()).toBe(true);
+    expect(await decryptDb(reopened.key, memory.get('db') as EncryptedBlob)).toEqual(DB_BYTES);
+  });
+
+  it('a removed wallet\'s db-legacy that the old key cannot open is left byte for byte', async () => {
+    writingV3();
+    await storeWallet({ db: DB });
+    const other = await createVault('another password', { kind: 'seed', phrase: ATTACKER_PHRASE }, FAST);
+    const leftover = await encryptDb(other.key, LEGACY);
+    memory.set('db-legacy', leftover);
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(writes).toContain('upgradeVaultAndDb');
+    expect(memory.get('vault')).toMatchObject({ v: 3 });
+    expect(memory.get('db-legacy')).toEqual(leftover);
+  });
+
+  it('a repair copy moves with its salt kept', async () => {
+    writingV3();
+    const { record, key } = await storeWallet({ db: DB });
+    memory.set('db-repair-backup', { salt: record.kdf.salt, ...(await encryptDb(key, LEGACY)) });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    const backup = memory.get('db-repair-backup') as EncryptedBlob & { salt: string };
+    expect(backup.salt).toBe(record.kdf.salt);
+    expect(await decryptDb(sessionKey()!, backup)).toEqual(LEGACY);
+  });
+
+  it('when the write fails, the session keeps the old key and the version 2 vault still opens', async () => {
+    writingV3();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await storeWallet({ db: DB });
+    const upgrade = vi.spyOn(storageMock(), 'upgradeVaultAndDb').mockRejectedValue(new Error('QuotaExceededError'));
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(upgrade).toHaveBeenCalledTimes(1);
+    expect(controller.getState().phase).toBe('ready');
+    expect(sessionKey()?.v).toBe(1);
+    expect(memory.get('vault')).toMatchObject({ v: 2 });
+    await settleController(controller);
+    const opened = await unlockVault(memory.get('vault') as VaultRecord, PASSWORD);
+    expect(await decryptDb(opened.key, memory.get('db') as EncryptedBlob)).toEqual(DB_BYTES);
+    upgrade.mockRestore();
+  });
+
+  it('a version 3 vault opens in this release (default write version), and nothing is rewritten', async () => {
+    await storeWallet({ version: 3, db: DB });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(h.engine.open).toHaveBeenCalledWith(DB);
+    expect(writes.filter((w) => w.startsWith('upgrade'))).toEqual([]);
+    expect(sessionKey()?.v).toBe(3);
+  });
+});
+
+// --- what earlier builds stored still opens, with no prompt (the hard constraint) -------------
+
+describe('wallets the live build (8de9946) stored open unchanged', () => {
+  /** Stores a wallet exactly as the live build's vault code writes it. */
+  async function storeLiveWallet(version: 1 | 2, db: Uint8Array = DB_BYTES) {
+    const { record, key } = await live.createVault(PASSWORD, { kind: 'seed', phrase: PHRASE }, FAST, version);
+    memory.set('vault', record);
+    memory.set('meta', { kind: 'seed', birthday: STUB_TIP - 10, createdAt: 1_800_000_000_000, accountId: 0 });
+    memory.set('db', await live.encryptDb(key, db));
+    return { record, key };
+  }
+
+  for (const accountKeys of [false, true]) {
+    const label = accountKeys ? 'with' : 'without';
+    it(`a version 2 vault and its database (engine ${label} accountViewingKeys)`, async () => {
+      if (accountKeys) h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: syntheticUfvk(PHRASE) }]);
+      await storeLiveWallet(2);
+      await controller.boot();
+      await controller.unlock(PASSWORD);
+      expect(controller.getState()).toMatchObject({ phase: 'ready', vaultUpgradedFromV1: false, dataProblem: null });
+      expect(h.engine.open).toHaveBeenCalledWith(DB_BYTES);
+      expect(writes.filter((w) => w !== 'setDb')).toEqual([]);
+    });
+
+    it(`a version 1 vault and its database: only the one-time notice (engine ${label} accountViewingKeys)`, async () => {
+      if (accountKeys) h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: syntheticUfvk(PHRASE) }]);
+      await storeLiveWallet(1);
+      await controller.boot();
+      await controller.unlock(PASSWORD);
+      expect(controller.getState()).toMatchObject({ phase: 'ready', vaultUpgradedFromV1: true, dataProblem: null });
+      expect(h.engine.open).toHaveBeenCalledWith(DB_BYTES);
+      // Stored as version 2, which the live build opens, with the database it saves after.
+      await settleController(controller);
+      const opened = await live.unlockVault(memory.get('vault') as live.VaultRecord, PASSWORD);
+      expect(opened.secret).toEqual({ kind: 'seed', phrase: PHRASE });
+      expect(await live.decryptDb(opened.key, memory.get('db') as EncryptedBlob)).toEqual(DB_BYTES);
+    });
+  }
+
+  it('a wallet mid-rescan after the engine port (db-legacy kept) opens and keeps its copy', async () => {
+    const { key } = await storeLiveWallet(2);
+    const legacy = await live.encryptDb(key, new Uint8Array([1, 1, 1]));
+    memory.set('db-legacy', legacy);
+    await controller.boot();
+    expect(controller.getState().upgradeRescan).toBe(true);
+    await controller.unlock(PASSWORD);
+    expect(controller.getState()).toMatchObject({ phase: 'ready', upgradeRescan: true, vaultUpgradedFromV1: false });
+    expect(memory.get('db-legacy')).toEqual(legacy);
+    expect(writes.filter((w) => w !== 'setDb')).toEqual([]);
+  });
+
+  it('a database saved before its first pass ended (no summary yet) opens from the metadata', async () => {
+    h.engine.open.mockResolvedValue(null);
+    h.engine.summary.mockResolvedValue(null);
+    await storeLiveWallet(2);
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState()).toMatchObject({ phase: 'ready', accountId: 0, dataProblem: null });
+  });
+
+  it('settings the live build stored are used as they are, with no reload', async () => {
+    const stored = { ...testSettings(), lang: 'tr', autoLockMinutes: 30, hideBalances: true, historyEnhancement: false };
+    memory.set('settings', stored);
+    await storeLiveWallet(2);
+    controller = new WalletController(stored as Settings);
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(controller.getState().settings).toEqual(stored);
+    expect(controller.getState().settingsInvalid).toEqual([]);
+    expect(h.reload).not.toHaveBeenCalled();
+    expect(memory.get('settings')).toEqual(stored);
   });
 });

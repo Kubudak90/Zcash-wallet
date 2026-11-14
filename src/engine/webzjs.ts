@@ -210,6 +210,20 @@ export class WebzjsEngine implements ZcashEngine {
     return accountFromSummary(() => this.guarded(() => wallet.get_wallet_summary()));
   }
 
+  /**
+   * The open wallet's accounts with their viewing keys (ZcashEngine.accountViewingKeys), from the
+   * glue's get_account_ufvks. Present only when the vendored WebZjs has it, so the controller's
+   * feature detection sees a build without it as an engine without the method.
+   */
+  readonly accountViewingKeys =
+    typeof (WebWallet.prototype as { get_account_ufvks?: unknown }).get_account_ufvks === 'function'
+      ? async (): Promise<{ id: number; ufvk: string }[]> => {
+          const wallet = this.open_ as unknown as { get_account_ufvks(): Promise<Array<[number, string]>> };
+          const accounts = await this.guarded(() => wallet.get_account_ufvks());
+          return accounts.map(([id, ufvk]) => ({ id, ufvk }));
+        }
+      : undefined;
+
   addSeedAccount(phrase: string, birthday: number): Promise<number> {
     return this.open_.create_account('Celari', phrase, ACCOUNT_HD_INDEX, birthday);
   }

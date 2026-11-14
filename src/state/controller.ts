@@ -31,11 +31,26 @@ import { chainCeiling, newWalletBirthdayAt, shownBirthday } from '../lib/birthda
 import { canSpend, nextCheck, type NetworkCheck } from '../lib/network';
 import { normalizeServerUrl } from '../lib/serverUrl';
 import { DEFAULT_SERVER, sanitizeSettings } from '../lib/settings';
-import { storage, type Settings, type WalletMeta } from '../lib/storage';
+import { storage, type SealedSlot, type Settings, type WalletMeta } from '../lib/storage';
 import { resendable } from '../lib/resend';
 import { holdTabLock, type ReleaseTabLock } from '../lib/tabLock';
 import { CATCH_UP_BLOCKS, STALL_MS, catchUpFor, type QueueReading, type SyncInfo } from '../lib/syncView';
-import { createVault, decryptDb, encryptDb, sealedBirthday, unlockVault, type Secret, type VaultRecord } from '../lib/vault';
+import {
+  KDF_ITERATIONS,
+  VAULT_WRITE_VERSION,
+  createVault,
+  decryptDb,
+  encryptDb,
+  sealedBirthday,
+  unlockVault,
+  type DbKey,
+  type DbUpgrade,
+  type EncryptedBlob,
+  type Secret,
+  type VaultRecord,
+  type VaultVersion,
+} from '../lib/vault';
+import { viewingKeysMatch } from '../lib/viewingKey';
 
 export type Phase = 'booting' | 'bootError' | 'welcome' | 'locked' | 'ready';
 
@@ -83,7 +98,20 @@ export interface WalletState {
    * nothing is saved over the stored database until a summary works again (persist).
    */
   dataProblem: DataProblem | null;
+  /**
+   * The unlock that opened this session found a version 1 vault and stored it as version 2: a
+   * notice is shown once (audit 2026-11-14, M1.3). Not stored: the next unlock finds version 2.
+   */
+  vaultUpgradedFromV1: boolean;
 }
+
+export interface ControllerOptions {
+  /** The vault version to write; default VAULT_WRITE_VERSION. Tests set 3 to run the dormant upgrade. */
+  vaultWriteVersion?: VaultVersion;
+}
+
+/** storage.SEALED_SLOTS, in the order upgradeDatabaseKey reads them ('db' first). */
+const SEALED_SLOT_NAMES: readonly SealedSlot[] = ['db', 'db-legacy', 'db-repair-backup'];
 
 /** Why the wallet's data cannot be used as it is (WalletState.dataProblem). */
 export interface DataProblem {
@@ -188,6 +216,36 @@ export class WalletLockedError extends Error {
   }
 }
 
+/**
+ * The wallet data opened with the password does not belong together (audit 2026-11-14, M1.2):
+ * the stored database holds another wallet's account than the secret the vault opened, or the
+ * vault holds another secret than the one this session opened. Something replaced it. Nothing
+ * was opened, shown or changed.
+ */
+export class WalletMismatchError extends Error {
+  constructor() {
+    super('the stored wallet data does not belong to the wallet the password opened; nothing was opened or changed');
+    this.name = 'WalletMismatchError';
+  }
+}
+
+/**
+ * Unlocking would rebuild the wallet database from the secret of a version 1 vault: the database
+ * is missing ('missing') or in an older engine's format ('oldFormat'). Asked first (audit
+ * 2026-11-14, M1.3): unlock(password, { rebuild: true }) goes on, rescanning from `birthday`.
+ * Nothing was written.
+ */
+export class RebuildConsentError extends Error {
+  readonly reason: 'missing' | 'oldFormat';
+  readonly birthday: number;
+  constructor(reason: 'missing' | 'oldFormat', birthday: number) {
+    super(`the wallet database must be rebuilt from the secret (${reason}); asking first`);
+    this.name = 'RebuildConsentError';
+    this.reason = reason;
+    this.birthday = birthday;
+  }
+}
+
 /** A spend refused before anything left the wallet: the network check did not say yes (see canSpend). */
 export class NetworkNotSupportedError extends Error {
   constructor() {
@@ -239,7 +297,14 @@ export class WalletController {
   private engine: ZcashEngine | null = null;
   /** The server the engine was started on (boot); a page uses one server until it reloads. */
   private engineServer: string | null = null;
-  private key: CryptoKey | null = null;
+  private key: DbKey | null = null;
+  /**
+   * The viewing key of the secret unlock opened (or createWallet stored): later password checks
+   * (revealSecret, unlockSoft) must open the same one (audit 2026-11-14, M1.2, part b). Memory only.
+   */
+  private boundKey: string | null = null;
+  /** The vault version written (VAULT_WRITE_VERSION; injectable so tests can run the dormant version 3 path). */
+  private readonly writeVersion: VaultVersion;
   /**
    * The salt of the vault `key` belongs to. A save is written only while the stored vault
    * still has it: another page may have removed the wallet, or replaced it (storage.setDb).
@@ -282,7 +347,8 @@ export class WalletController {
   private sentAt = new Map<string, number>();
   private state: WalletState;
 
-  constructor(settings: Settings) {
+  constructor(settings: Settings, { vaultWriteVersion = VAULT_WRITE_VERSION }: ControllerOptions = {}) {
+    this.writeVersion = vaultWriteVersion;
     this.state = {
       phase: 'booting',
       bootError: null,
@@ -302,6 +368,7 @@ export class WalletController {
       unsavedSpend: false,
       reloadPending: false,
       dataProblem: null,
+      vaultUpgradedFromV1: false,
     };
   }
 
@@ -388,12 +455,12 @@ export class WalletController {
   async createWallet(secret: Secret, birthday: number, password: string): Promise<void> {
     await this.takeTabLock();
     let record: VaultRecord;
-    let key: CryptoKey;
+    let key: DbKey;
     let meta: WalletMeta;
     try {
       // The birthday is sealed with the secret too: meta.birthday is plaintext, and a rebuild
       // trusts the sealed one (audit 2026-11-14, L4.4). The live build reads only kind and the key.
-      ({ record, key } = await createVault(password, { ...secret, birthday }));
+      ({ record, key } = await createVault(password, { ...secret, birthday }, KDF_ITERATIONS, this.writeVersion));
 
       await this.eng.open(null);
       const accountId = await this.addAccount(secret, birthday);
@@ -413,7 +480,8 @@ export class WalletController {
 
     this.key = key;
     this.vaultSalt = record.kdf.salt;
-    this.set({ meta, accountId: meta.accountId ?? null, upgradeRescan: false });
+    this.boundKey = await this.secretViewingKey(secret);
+    this.set({ meta, accountId: meta.accountId ?? null, upgradeRescan: false, vaultUpgradedFromV1: false });
     await this.enterReady();
   }
 
@@ -424,8 +492,14 @@ export class WalletController {
    * same transaction as the new database, and dropped once a pass that reaches the tip
    * has been saved (syncLoop). Any other error opening it, and a database from a newer
    * Celari, change nothing stored and are thrown (WalletDataError, NewerDatabaseFormatError).
+   *
+   * Under a version 1 vault the rebuild waits for the user's consent (RebuildConsentError, then
+   * `rebuild: true`): a version 1 vault is the one a session's database key can forge, and a
+   * forged one with its database deleted would otherwise be rebuilt as the attacker's wallet
+   * without a word (audit 2026-11-14, M1.3). A database that does not belong to the secret is
+   * refused (WalletMismatchError, M1.2). The vault is stored upgraded only after all of that.
    */
-  async unlock(password: string): Promise<void> {
+  async unlock(password: string, { rebuild = false }: { rebuild?: boolean } = {}): Promise<void> {
     const record = await storage.getVault();
     const meta = await storage.getMeta();
     if (!record || !meta) throw new Error('no wallet');
@@ -439,12 +513,17 @@ export class WalletController {
       return new Promise<void>(() => {});
     }
 
-    // Throws WrongPasswordError before anything else happens.
-    const { secret, key } = await this.openVault(record, password);
+    // Throws WrongPasswordError before anything else happens. Nothing is stored yet: the vault
+    // upgrade waits until the database is checked against the secret (audit 2026-11-14, M1.3).
+    const opened = await unlockVault(record, password, this.writeVersion);
     // Before anything is opened or written: another page with the wallet open would save over it.
     await this.takeTabLock();
+    let key: DbKey;
+    let ufvk: string | null;
     try {
-      await this.openDatabase(record, meta, secret, key);
+      ufvk = await this.secretViewingKey(opened.secret);
+      await this.openDatabase(record, meta, opened.secret, opened.key, ufvk, rebuild);
+      key = await this.storeVaultUpgrade(record, opened);
     } catch (e) {
       this.releaseTabLock();
       throw e;
@@ -452,12 +531,30 @@ export class WalletController {
 
     this.key = key;
     this.vaultSalt = record.kdf.salt;
+    // What every later password check in this session compares with (M1.2, part b).
+    this.boundKey = ufvk;
+    // A version 1 vault is upgraded now: the one-time notice (M1.3). The forgeable format is the
+    // signal; an honest wallet unlocked by any build since round 8 is version 2 already, so an
+    // attacker who can forge only version 1 cannot avoid it.
+    this.set({ vaultUpgradedFromV1: record.v === 1 });
     void requestPersistence();
     await this.enterReady();
   }
 
+  /** The notice of an upgraded version 1 vault was read (Main). */
+  dismissVaultNotice(): void {
+    this.set({ vaultUpgradedFromV1: false });
+  }
+
   /** unlock()'s part after the password: opens the stored database, or rebuilds it (see unlock()). */
-  private async openDatabase(record: VaultRecord, meta: WalletMeta, secret: Secret, key: CryptoKey): Promise<void> {
+  private async openDatabase(
+    record: VaultRecord,
+    meta: WalletMeta,
+    secret: Secret,
+    key: DbKey,
+    ufvk: string | null,
+    rebuild: boolean,
+  ): Promise<void> {
     const blob = await storage.getDb();
     let accountId: number | null = null;
     let oldFormat = false;
@@ -477,9 +574,13 @@ export class WalletController {
         console.warn('wallet database in an older engine format', e);
         oldFormat = true;
       }
+      if (!oldFormat) {
+        // Before anything of it is used: the database must hold the secret's account.
+        await this.bindDatabase(ufvk);
+      }
       if (!oldFormat && accountId === null) {
         // Read, but the engine names no account (WebZjs before a pass has set the chain
-        // tip): the one Celari recorded with the database, if it is there.
+        // tip, or a summary it cannot compute): the one Celari recorded with the database.
         accountId = meta.accountId ?? null;
         if (accountId === null) throw new WalletDataError(new Error('the wallet database names no account'));
         try {
@@ -492,12 +593,13 @@ export class WalletController {
 
     let upgradeRescan = await storage.hasLegacyDb();
     if (accountId === null) {
-      // Missing, or in an older engine's format: rebuild it from the secret.
-      console.warn('rebuilding the wallet database from the secret');
-      await this.eng.open(null);
+      // Missing, or in an older engine's format: rebuild it from the secret (bound by construction).
       // The birthday sealed with the secret when the vault has one: meta.birthday is plaintext,
       // and a raised one would skip every payment below it (audit 2026-11-14, L4.4).
       const birthday = sealedBirthday(secret) ?? meta.birthday;
+      if (record.v === 1 && !rebuild) throw new RebuildConsentError(oldFormat ? 'oldFormat' : 'missing', birthday);
+      console.warn('rebuilding the wallet database from the secret');
+      await this.eng.open(null);
       if (birthday !== meta.birthday) console.warn(`rebuilding from the sealed birthday ${birthday}, not ${meta.birthday}`);
       accountId = await this.addAccount(secret, birthday);
       const db = await encryptDb(key, await this.eng.exportDb());
@@ -517,6 +619,114 @@ export class WalletController {
     }
   }
 
+  /**
+   * Refuses an opened database whose accounts are not the secret's (audit 2026-11-14, M1.2,
+   * part a): one that another wallet wrote and sealed under the session key in place of this
+   * one's. Only with an engine that can list its accounts' viewing keys (accountViewingKeys);
+   * without one nothing is compared, as before. A key that cannot be compared is logged, not
+   * refused. Throws before anything is written.
+   */
+  private async bindDatabase(ufvk: string | null): Promise<void> {
+    const engine = this.eng;
+    if (typeof engine.accountViewingKeys !== 'function') return;
+    let accounts: { id: number; ufvk: string }[];
+    try {
+      accounts = await engine.accountViewingKeys();
+    } catch (e) {
+      if (e instanceof EngineStoppedError) throw e;
+      throw new WalletDataError(e);
+    }
+    if (accounts.length === 0) throw new WalletDataError(new Error('the wallet database holds no account'));
+    if (ufvk === null) {
+      console.warn("the secret's viewing key could not be derived; the database is not checked against it");
+      return;
+    }
+    for (const account of accounts) {
+      const match = viewingKeysMatch(ufvk, account.ufvk);
+      if (match === 'mismatch') throw new WalletMismatchError();
+      if (match === 'unknown') console.warn(`account ${account.id}'s viewing key could not be compared with the secret's`);
+    }
+  }
+
+  /** The viewing key of `secret`, trimmed; null (logged) when it cannot be derived. */
+  private async secretViewingKey(secret: Secret): Promise<string | null> {
+    try {
+      return (await this.viewingKeyFor(secret)).trim();
+    } catch (e) {
+      console.warn("could not derive the secret's viewing key", e);
+      return null;
+    }
+  }
+
+  /**
+   * Whether `secret`, opened by a password check after unlock, is the one unlock opened (audit
+   * 2026-11-14, M1.2, part b): a vault replaced since, sealed under the session's database key,
+   * opens with the same password. Without a key kept at unlock nothing can be compared.
+   */
+  private async isBoundSecret(secret: Secret): Promise<boolean> {
+    if (this.boundKey === null) {
+      console.warn('no viewing key was kept at unlock; the secret is not compared');
+      return true;
+    }
+    const ufvk = await this.secretViewingKey(secret);
+    return ufvk !== null && viewingKeysMatch(this.boundKey, ufvk) === 'match';
+  }
+
+  /**
+   * Stores what unlockVault upgraded, once the database has been checked (unlock), and returns
+   * the database key the session keeps. Never throws: a failed write leaves the stored vault,
+   * which still opens. A version 3 upgrade moves the database blobs to the new key with it
+   * (upgradeDatabaseKey).
+   */
+  private async storeVaultUpgrade(
+    record: VaultRecord,
+    { key, upgraded, dbUpgrade }: { key: DbKey; upgraded: VaultRecord | null; dbUpgrade: DbUpgrade | null },
+  ): Promise<DbKey> {
+    if (!upgraded) return key;
+    if (dbUpgrade) return this.upgradeDatabaseKey(record, upgraded, dbUpgrade);
+    await storage.upgradeVault(upgraded).catch((e) => console.warn('could not store the upgraded vault', e));
+    return key;
+  }
+
+  /**
+   * Version 3 (audit 2026-11-14, M1.1), dormant while VAULT_WRITE_VERSION is 2: seals the
+   * database blobs again under the version 3 key and stores them with the version 3 vault in one
+   * transaction, only while nothing changed meanwhile. 'db' must open under the old key, or
+   * nothing happens. A 'db-legacy' or 'db-repair-backup' it cannot open is a removed wallet's
+   * leftover: left as it is (reviewer D4-R10). Returns the key the stored database opens with
+   * now: `to` once written, `from` otherwise (the stored version 1 or 2 vault still opens).
+   */
+  private async upgradeDatabaseKey(record: VaultRecord, upgraded: VaultRecord, { from, to }: DbUpgrade): Promise<DbKey> {
+    try {
+      const stored = await storage.getSealedBlobs();
+      const blobs: Partial<Record<SealedSlot, EncryptedBlob>> = {};
+      const ivs: Partial<Record<SealedSlot, string>> = {};
+      for (const slot of SEALED_SLOT_NAMES) {
+        const blob = stored[slot] as EncryptedBlob | undefined;
+        let bytes: Uint8Array | null = null;
+        if (blob && typeof blob.iv === 'string' && typeof blob.ct === 'string') {
+          bytes = await decryptDb(from, blob).catch(() => null);
+        }
+        if (!bytes) {
+          if (slot === 'db') {
+            console.warn('the wallet database does not open under the old key; the vault stays as it is');
+            return from;
+          }
+          continue;
+        }
+        // Spread over the stored value: the repair copy carries its salt besides iv and ct.
+        blobs[slot] = { ...blob!, ...(await encryptDb(to, bytes)) };
+        ivs[slot] = blob!.iv;
+        bytes.fill(0);
+      }
+      if (await storage.upgradeVaultAndDb(upgraded, blobs, record.kdf.salt, ivs)) return to;
+      console.warn('the vault and its database changed meanwhile; they stay as they are');
+    } catch (e) {
+      console.warn('could not store the upgraded vault and database', e);
+    }
+    return from;
+  }
+
   /** Ends a soft lock (see lock()): checks the password and returns to the pass that kept running. */
   private async unlockSoft(record: VaultRecord, password: string): Promise<void> {
     // Removed or replaced in another page meanwhile: the pass here belongs to a wallet that is gone.
@@ -526,11 +736,19 @@ export class WalletController {
     }
     this.unlocking = true;
     try {
-      // Throws WrongPasswordError; the decrypted secret is dropped at once.
-      await this.openVault(record, password);
+      // Throws WrongPasswordError; the decrypted secret is dropped at once. No upgrade is stored
+      // here: only unlock() stores one, after its checks (audit 2026-11-14, M1.3). A vault
+      // replaced during the soft lock keeps the salt, so it is compared with the secret this
+      // session opened; another one reloads to the lock screen, where unlock() checks it in full
+      // (reviewer D4-R2).
+      const { secret } = await unlockVault(record, password, this.writeVersion);
+      if (!(await this.isBoundSecret(secret))) {
+        this.walletGone();
+        throw new WalletMismatchError();
+      }
     } catch (e) {
       // The pass ended during the attempt, and its reload waited for it.
-      if (!this.syncing) this.reloadLocked();
+      if (!(e instanceof WalletMismatchError) && !this.syncing) this.reloadLocked();
       throw e;
     } finally {
       this.unlocking = false;
@@ -541,19 +759,6 @@ export class WalletController {
     this.set({ phase: 'ready', softLocked: false });
     // A pass that ended during the attempt did not schedule the next one.
     if (!this.syncing) this.kickSync();
-  }
-
-  /**
-   * unlockVault, and the vault stored again when it comes back upgraded to the version this
-   * Celari writes (lib/vault.ts, VAULT_WRITE_VERSION). Only the vault is written, only while
-   * the stored one has the same salt; a failed write leaves the old one, which still opens.
-   */
-  private async openVault(record: VaultRecord, password: string): Promise<{ secret: Secret; key: CryptoKey }> {
-    const { secret, key, upgraded } = await unlockVault(record, password);
-    if (upgraded) {
-      await storage.upgradeVault(upgraded).catch((e) => console.warn('could not store the upgraded vault', e));
-    }
-    return { secret, key };
   }
 
   /**
@@ -706,7 +911,11 @@ export class WalletController {
       this.walletGone();
       throw new Error('the wallet was removed or replaced in another tab');
     }
-    return (await this.openVault(record!, password)).secret;
+    // Never stores an upgrade (only unlock() does, after its checks), and never hands out a
+    // secret other than the one this session opened (audit 2026-11-14, M1.2, part b).
+    const { secret } = await unlockVault(record!, password, this.writeVersion);
+    if (!(await this.isBoundSecret(secret))) throw new WalletMismatchError();
+    return secret;
   }
 
   async viewingKeyFor(secret: Secret): Promise<string> {

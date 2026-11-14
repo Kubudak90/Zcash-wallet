@@ -1,7 +1,7 @@
 // Browser persistence. The vault and wallet database are only ever stored
 // encrypted (see vault.ts); settings and metadata hold nothing secret.
 
-import { createStore, del, get, update } from 'idb-keyval';
+import { createStore, del, get, getMany, update } from 'idb-keyval';
 
 import { mergeSettings, sanitizeSettings, settingsAfterWipe, type SanitizedSettings, type Settings } from './settings';
 import type { EncryptedBlob, VaultRecord } from './vault';
@@ -14,6 +14,14 @@ const store = createStore('celari', 'kv');
  * has been saved (see WalletController.unlock). Encrypted like 'db'.
  */
 const LEGACY_DB = 'db-legacy';
+
+/**
+ * The keys that hold a blob sealed under the database key: the database, the older engine's copy
+ * kept during a rebuild (LEGACY_DB), and the copy an opt-in repair keeps (audit 2026-11-14,
+ * REPAIR; { salt, iv, ct }). All of them move to a new database key together (upgradeVaultAndDb).
+ */
+export const SEALED_SLOTS = ['db', LEGACY_DB, 'db-repair-backup'] as const;
+export type SealedSlot = (typeof SEALED_SLOTS)[number];
 
 export type WalletKind = 'seed' | 'view';
 
@@ -51,6 +59,8 @@ interface Stored {
   meta: WalletMeta | undefined;
   /** As stored, unchecked (see sanitizeSettings). */
   settings: unknown;
+  /** The further keys readThenWrite was asked to read, as stored. */
+  extra: Record<string, unknown>;
 }
 
 /**
@@ -59,7 +69,7 @@ interface Stored {
  * read and the writes. Resolves with what `decide` returned once the transaction commits;
  * `decide` throwing aborts it, and nothing is written.
  */
-function readThenWrite<T>(decide: (stored: Stored, s: IDBObjectStore) => T): Promise<T> {
+function readThenWrite<T>(decide: (stored: Stored, s: IDBObjectStore) => T, extraKeys: readonly string[] = []): Promise<T> {
   return store(
     'readwrite',
     (s) =>
@@ -68,10 +78,13 @@ function readThenWrite<T>(decide: (stored: Stored, s: IDBObjectStore) => T): Pro
         const vault = s.get('vault');
         const meta = s.get('meta');
         const settings = s.get('settings');
-        // The requests of one transaction complete in order: the others are done here.
-        settings.onsuccess = () => {
+        const extra = extraKeys.map((key) => [key, s.get(key)] as const);
+        // The requests of one transaction complete in order: the others are done by the last.
+        (extra.at(-1)?.[1] ?? settings).onsuccess = () => {
           try {
-            outcome = { value: decide({ vault: vault.result, meta: meta.result, settings: settings.result }, s) };
+            const read = { vault: vault.result, meta: meta.result, settings: settings.result };
+            const more = Object.fromEntries(extra.map(([key, request]) => [key, request.result as unknown]));
+            outcome = { value: decide({ ...read, extra: more }, s) };
           } catch (error) {
             outcome = { error };
             s.transaction.abort();
@@ -144,6 +157,38 @@ export const storage = {
       s.put(meta, 'meta');
       if (legacy) s.put(legacy, LEGACY_DB);
     }),
+
+  /**
+   * Version 3 of the vault (audit 2026-11-14, M1.1), dormant until VAULT_WRITE_VERSION is 3: the
+   * vault `next` and the blobs sealed again under the new database key, in one transaction, only
+   * while the stored vault has `salt` and each slot in `expectedIvs` still holds the blob with
+   * that IV (the one that was sealed again). True once written; false, writing nothing,
+   * otherwise. A slot not in `blobs` is left as it is: a leftover the old key cannot open belongs
+   * to a removed wallet (reviewer D4-R10).
+   */
+  upgradeVaultAndDb: (
+    next: VaultRecord,
+    blobs: Partial<Record<SealedSlot, EncryptedBlob>>,
+    salt: string,
+    expectedIvs: Partial<Record<SealedSlot, string>>,
+  ) =>
+    readThenWrite(({ vault, extra }, s) => {
+      if (vault?.kdf.salt !== salt || next.kdf.salt !== salt) return false;
+      const slots = Object.keys(blobs) as SealedSlot[];
+      for (const slot of slots) {
+        const stored = extra[slot] as Partial<EncryptedBlob> | undefined;
+        if (expectedIvs[slot] === undefined || stored?.iv !== expectedIvs[slot]) return false;
+      }
+      s.put(next, 'vault');
+      for (const slot of slots) s.put(blobs[slot], slot);
+      return true;
+    }, SEALED_SLOTS),
+
+  /** What the sealed slots hold now, as stored (unchecked). */
+  async getSealedBlobs(): Promise<Partial<Record<SealedSlot, unknown>>> {
+    const values = await getMany<unknown>([...SEALED_SLOTS], store);
+    return Object.fromEntries(SEALED_SLOTS.map((slot, i) => [slot, values[i]]).filter(([, v]) => v !== undefined));
+  },
 
   getLegacyDb: () => get<EncryptedBlob>(LEGACY_DB, store),
   async hasLegacyDb(): Promise<boolean> {

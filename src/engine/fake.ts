@@ -181,6 +181,8 @@ interface FakeAccount {
   id: number;
   kind: 'seed' | 'view';
   keyHash: string;
+  /** A view account's viewing key as added (accountViewingKeys); absent in fake databases saved before 2026-11. */
+  ufvk?: string;
   birthday: number;
   /** Chain tip as the account's database knows it; set by the first sync. */
   tip: number;
@@ -197,11 +199,6 @@ interface FakeAccount {
 const hash = (s: string) => sha256(encoder.encode(s));
 
 const hex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
-
-function fakeUnified(seed: string, hrp = 'u'): string {
-  const bytes = new Uint8Array([...hash(seed + hrp), ...hash(seed + hrp + '2'), ...hash(seed + hrp + '3')]);
-  return bech32m.encode(hrp, bech32m.toWords(bytes), false);
-}
 
 /** F4Jumble (ZIP 316), so the fake's unified addresses decode like real ones (src/lib/address.ts). */
 function f4jumble(m: Uint8Array): Uint8Array {
@@ -239,6 +236,21 @@ function fakeUa(seed: string, receivers: (0x00 | 0x02 | 0x03)[]): string {
   });
   const padding = [...encoder.encode('u'), ...new Array<number>(15).fill(0)];
   return bech32m.encode('u', bech32m.toWords(f4jumble(new Uint8Array([...body, ...padding]))), false);
+}
+
+/**
+ * A mainnet unified full viewing key derived from `seed`: P2PKH (0x00, 65 bytes), Sapling (0x02,
+ * 128) and Orchard (0x03, 96) items, encoded as ZIP 316 says, so src/lib/viewingKey.ts compares
+ * it like a real one.
+ */
+function fakeUfvk(seed: string): string {
+  const body = ([[0x00, 65], [0x02, 128], [0x03, 96]] as const).flatMap(([typecode, length]) => {
+    const data: number[] = [];
+    for (let n = 0; data.length < length; n++) data.push(...hash(`${seed}/fvk/${typecode}/${n}`));
+    return [typecode, length, ...data.slice(0, length)];
+  });
+  const padding = [...encoder.encode('uview'), ...new Array<number>(11).fill(0)];
+  return bech32m.encode('uview', bech32m.toWords(f4jumble(new Uint8Array([...body, ...padding]))), false);
 }
 
 function fakeTransparent(seed: string): string {
@@ -330,7 +342,18 @@ export class FakeEngine implements ZcashEngine {
   }
 
   async viewingKey(phrase: string): Promise<string> {
-    return fakeUnified(phrase, 'uview');
+    // The key of the seed account the phrase adds (keyHash), as accountViewingKeys reports it.
+    return fakeUfvk(hex(hash(phrase)));
+  }
+
+  /** Like the glue's get_account_ufvks: every account with its viewing key (audit 2026-11-14, M1.2). */
+  async accountViewingKeys(): Promise<{ id: number; ufvk: string }[]> {
+    this.crash.check();
+    if (!this.opened) throw new Error('wallet not open');
+    // A view account saved before the fake kept its key has none to report.
+    return this.accounts.flatMap((a) =>
+      a.kind === 'seed' ? [{ id: a.id, ufvk: fakeUfvk(a.keyHash) }] : a.ufvk ? [{ id: a.id, ufvk: a.ufvk }] : [],
+    );
   }
 
   async open(db: Uint8Array | null): Promise<number | null> {
@@ -367,6 +390,7 @@ export class FakeEngine implements ZcashEngine {
       id,
       kind,
       keyHash,
+      ...(kind === 'view' && { ufvk: key.trim() }),
       birthday,
       // Like WebZjs before its first pass: only the birthday is known.
       tip: birthday - 1,

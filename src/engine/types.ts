@@ -245,6 +245,13 @@ export interface ZcashEngine {
    * format; any other error means the database could not be read.
    */
   open(db: Uint8Array | null): Promise<number | null>;
+  /**
+   * Every account of the open wallet database with its unified full viewing key, encoded for the
+   * wallet's network. Unlocking compares them with the viewing key of the secret the vault
+   * opened, so a database another wallet wrote is refused (audit 2026-11-14, M1.2). Optional:
+   * WebZjs answers once its glue has get_account_ufvks; until then nothing is compared.
+   */
+  accountViewingKeys?(): Promise<{ id: number; ufvk: string; birthday?: number }[]>;
   addSeedAccount(phrase: string, birthday: number): Promise<number>;
   addViewAccount(ufvk: string, birthday: number): Promise<number>;
   exportDb(): Promise<Uint8Array>;

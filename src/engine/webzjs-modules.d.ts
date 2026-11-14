@@ -88,6 +88,11 @@ declare module '@chainsafe/webzjs-wallet' {
     /** patches/webzjs/0004 (round 6): seconds between status checks of one pending transaction (default 300). Not saved. */
     set_status_check_seconds(seconds: number): void;
     get_wallet_summary(): Promise<WalletSummary | undefined>;
+    /**
+     * Every account id with its UFVK, encoded for the wallet's network (glue patch 0005, audit
+     * 2026-11-14, M1.2). Optional here: the adapter feature-detects it until the vendored build has it.
+     */
+    get_account_ufvks?(): Promise<Array<[number, string]>>;
     db_to_bytes(): Promise<Uint8Array>;
     get_current_address(account_id: number): Promise<string>;
     get_current_address_transparent(account_id: number): Promise<string>;
