@@ -41,6 +41,7 @@ use zcash_protocol::{
     ShieldedPool,
     consensus::{self, BlockHeight, NetworkUpgrade},
     memo::MemoBytes,
+    value::Zatoshis,
 };
 use zip32::{DiversifierIndex, fingerprint::SeedFingerprint};
 
@@ -73,6 +74,21 @@ use crate::{
         memory_wallet::{PoolTree, SubtreeInfo},
     },
 };
+
+/// The sum of `values`, which come from the server (one transaction's transparent outputs),
+/// or `ValueOutOfRange` if it exceeds MAX_MONEY: consensus refuses a transaction whose
+/// outputs sum above it (zcashd `CheckTransaction`: "txout total out of range"), so no
+/// honest server sends one (audit 2026-11-14, M3, reviewer R8).
+fn outputs_within_max_money(
+    values: impl IntoIterator<Item = Zatoshis>,
+    what: impl FnOnce() -> String,
+) -> Result<(), Error> {
+    values
+        .into_iter()
+        .try_fold(Zatoshis::ZERO, |sum, v| sum + v)
+        .map(|_| ())
+        .ok_or_else(|| Error::ValueOutOfRange(format!("{} sum above MAX_MONEY", what())))
+}
 
 /// The offset added to the current Unix time to pick the first diversifier index tried for a
 /// new shielded-only address (zcash_client_sqlite `MIN_SHIELDED_DIVERSIFIER_OFFSET`).
@@ -167,6 +183,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             gap_limits: self.gap_limits,
             anchor_retention_interval: self.anchor_retention_interval,
             scan_queue_observer: self.scan_queue_observer.clone(),
+            utxo_response_totals: self.utxo_response_totals.clone(),
         }
     }
 
@@ -1324,6 +1341,10 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
     }
 
     fn update_chain_tip(&mut self, tip_height: BlockHeight) -> Result<(), Error> {
+        // `sync::run` calls this right before each UTXO query (`refresh_utxos`): a new
+        // response starts (audit 2026-11-14, M3; see `utxo_response_totals`). Cleared before
+        // anything that can return early.
+        self.utxo_response_totals.clear();
         self.transactionally(|db| db.update_chain_tip_internal(tip_height))
     }
 
@@ -1355,6 +1376,13 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<AccountId>>,
     ) -> Result<(), Error> {
+        // A compact transaction whose transparent outputs to the wallet sum above MAX_MONEY
+        // exists on no valid chain (audit 2026-11-14, M3, reviewer R8).
+        for tx in blocks.iter().flat_map(|b| b.transactions()) {
+            outputs_within_max_money(tx.transparent_outputs().iter().map(|o| o.txout().value()), || {
+                format!("the transparent outputs of compact transaction {} to the wallet", tx.txid())
+            })?;
+        }
         let anchor_retention = self.anchor_retention();
         #[cfg(feature = "transparent-inputs")]
         let gap_limits = self.gap_limits;
@@ -1398,8 +1426,28 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         #[cfg(feature = "transparent-inputs")]
         return self.transactionally(|db| {
             let observed_height = db.mempool_height().ok_or(Error::ChainHeightUnknown)?;
+            let is_new = db.transparent.get(_output.outpoint()).is_none();
             let (account_id, key_scope) =
                 db.put_transparent_output(_output, observed_height.into(), true)?;
+            // One UTXO query response is the account's unspent outputs at one height, so the
+            // new ones in it cannot sum above MAX_MONEY (audit 2026-11-14, M3). Only outputs
+            // not stored yet count: an outpoint reported again is not counted twice, and
+            // outputs stored before (by an older build, or in an earlier pass) never make an
+            // honest output fail (reviewer R1). A refusal rolls this output back and fails the
+            // pass's `refresh_utxos`.
+            if is_new {
+                let total = db
+                    .utxo_response_totals
+                    .get(&account_id)
+                    .copied()
+                    .unwrap_or(Zatoshis::ZERO);
+                let total = (total + _output.txout().value()).ok_or_else(|| {
+                    Error::ValueOutOfRange(format!(
+                        "the UTXO response pays account {account_id:?} more than MAX_MONEY"
+                    ))
+                })?;
+                db.utxo_response_totals.insert(account_id, total);
+            }
             if let Some(t_key_scope) = key_scope {
                 let account = db
                     .accounts
@@ -1432,6 +1480,14 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         d_tx: DecryptedTransaction<zcash_primitives::transaction::Transaction, AccountId>,
     ) -> Result<(), Error> {
         let chain_tip = self.chain_tip_height().ok_or(Error::ChainHeightUnknown)?;
+        // A transaction whose transparent outputs sum above MAX_MONEY exists on no valid
+        // chain, and could otherwise pay the wallet's addresses impossible amounts (audit
+        // 2026-11-14, M3, reviewer R8). All outputs are summed, as consensus does.
+        if let Some(bundle) = d_tx.tx().transparent_bundle() {
+            outputs_within_max_money(bundle.vout.iter().map(|o| o.value()), || {
+                format!("the transparent outputs of transaction {}", d_tx.tx().txid())
+            })?;
+        }
         let params = self.params.clone();
         #[cfg(feature = "transparent-inputs")]
         let gap_limits = self.gap_limits;

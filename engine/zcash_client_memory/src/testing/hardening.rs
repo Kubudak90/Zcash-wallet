@@ -964,3 +964,276 @@ pub(super) mod over_range_notes {
         }
     }
 }
+
+/// Impossible amounts from the server (audit 2026-11-14, M3). One response of the UTXO query
+/// cannot hold more than MAX_MONEY for an account; neither can one transaction's outputs. A
+/// summary whose sum overflows anyway (phantoms a live build stored across several passes)
+/// fails with code ValueOutOfRange, which the app turns into a repair offer.
+#[cfg(feature = "transparent-inputs")]
+pub(super) mod impossible_amounts {
+    use ::transparent::{
+        address::TransparentAddress,
+        bundle::{OutPoint, TxOut},
+        keys::TransparentKeyScope,
+    };
+    use zcash_client_backend::{
+        data_api::{
+            Account as _, WalletRead, WalletWrite,
+            chain::error::Error as ChainError,
+            testing::{AddressType, TestBuilder, TestState},
+            wallet::{ConfirmationsPolicy, decrypt_and_store_transaction},
+        },
+        wallet::WalletTransparentOutput,
+    };
+    use zcash_keys::keys::UnifiedAddressRequest;
+    use zcash_primitives::{block::BlockHash, transaction::TxId};
+    use zcash_protocol::{
+        ShieldedPool,
+        local_consensus::LocalNetwork,
+        value::{MAX_MONEY, Zatoshis},
+    };
+
+    use super::*;
+    use crate::AccountId;
+
+    type St = TestState<crate::MemBlockCache, MemoryWalletDb<LocalNetwork>, LocalNetwork>;
+
+    /// A wallet with a scanned block, its account and its transparent address.
+    fn wallet() -> (St, AccountId, TransparentAddress) {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(crate::testing::TestMemDbFactory::new())
+            .with_block_cache(crate::MemBlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let account_id = st.test_account().unwrap().id();
+        let dfvk = st.test_account_sapling().cloned().unwrap();
+        let (h, _, _) = st.generate_next_block(&dfvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(50_000));
+        st.scan_cached_blocks(h, 1);
+        let taddr = *st
+            .wallet()
+            .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+            .unwrap()
+            .unwrap()
+            .transparent()
+            .unwrap();
+        (st, account_id, taddr)
+    }
+
+    fn utxo(st: &St, account_id: AccountId, taddr: TransparentAddress, txid: u8, value: u64) -> WalletTransparentOutput<AccountId> {
+        WalletTransparentOutput::from_parts(
+            OutPoint::new([txid; 32], 0),
+            TxOut::new(Zatoshis::from_u64(value).unwrap(), taddr.script().into()),
+            Some(st.latest_cached_block().unwrap().height()),
+            Some(account_id),
+            Some(TransparentKeyScope::EXTERNAL),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// What `sync::run` does before each UTXO query.
+    fn new_response(st: &mut St) {
+        let tip = st.latest_cached_block().unwrap().height();
+        st.wallet_mut().update_chain_tip(tip).unwrap();
+    }
+
+    fn assert_value_out_of_range(e: &crate::Error) {
+        assert_eq!(e.code(), Some("ValueOutOfRange"), "{e}");
+        assert!(e.to_string().starts_with("ValueOutOfRange: "), "{e}");
+    }
+
+    /// One response that pays an account more than MAX_MONEY is refused at the output that
+    /// crosses it, which is not stored. Before: every output was stored.
+    #[test]
+    fn audit_m3_impossible_response_refused() {
+        let (mut st, account_id, taddr) = wallet();
+        new_response(&mut st);
+        let first = utxo(&st, account_id, taddr, 0xa1, MAX_MONEY);
+        st.wallet_mut().put_received_transparent_utxo(&first).expect("one output of MAX_MONEY is possible");
+        let before = format!("{:?}", st.wallet().transparent);
+        let second = utxo(&st, account_id, taddr, 0xa2, MAX_MONEY);
+        let e = st.wallet_mut().put_received_transparent_utxo(&second).expect_err("the response holds 2 x MAX_MONEY");
+        assert_value_out_of_range(&e);
+        assert!(st.wallet().transparent.get(second.outpoint()).is_none(), "not stored");
+        assert_eq!(format!("{:?}", st.wallet().transparent), before);
+
+        // The next response starts from zero.
+        new_response(&mut st);
+        st.wallet_mut().put_received_transparent_utxo(&second).expect("a new response");
+    }
+
+    /// Reviewer R1: a phantom output the live build already stored never blocks an honest
+    /// output in a later response; the total is per response, not over the stored set.
+    #[test]
+    fn audit_m3_stored_phantom_does_not_block_honest_utxo() {
+        let (mut st, account_id, taddr) = wallet();
+        new_response(&mut st);
+        let phantom = utxo(&st, account_id, taddr, 0xb1, MAX_MONEY);
+        st.wallet_mut().put_received_transparent_utxo(&phantom).unwrap();
+
+        // Saved and reopened, as after a restart: the stored phantom stays.
+        let mut bytes = vec![];
+        st.wallet().encode(&mut bytes).unwrap();
+        let mut db = MemoryWalletDb::decode_new(&bytes, *st.network(), PRUNING_DEPTH as usize).unwrap();
+        assert!(db.utxo_response_totals.is_empty(), "the response totals are not wallet data");
+        for db in [st.wallet_mut(), &mut db] {
+            let tip = db.chain_tip_height().unwrap();
+            db.update_chain_tip(tip).unwrap();
+            // The server reports the phantom again, and an honest 1 ZEC output.
+            db.put_received_transparent_utxo(&phantom).expect("the stored phantom again");
+            let honest = WalletTransparentOutput::from_parts(
+                OutPoint::new([0xb2; 32], 0),
+                TxOut::new(Zatoshis::const_from_u64(100_000_000), taddr.script().into()),
+                Some(tip),
+                Some(account_id),
+                Some(TransparentKeyScope::EXTERNAL),
+                None,
+            )
+            .unwrap();
+            db.put_received_transparent_utxo(&honest).expect("an honest output is stored");
+            assert!(db.transparent.get(honest.outpoint()).is_some());
+        }
+    }
+
+    /// An outpoint reported again in the same response counts once.
+    #[test]
+    fn audit_m3_reported_again_not_counted() {
+        let (mut st, account_id, taddr) = wallet();
+        new_response(&mut st);
+        let big = utxo(&st, account_id, taddr, 0xc1, MAX_MONEY - 1_000);
+        st.wallet_mut().put_received_transparent_utxo(&big).unwrap();
+        st.wallet_mut().put_received_transparent_utxo(&big).expect("the same outpoint again");
+        st.wallet_mut().put_received_transparent_utxo(&big).expect("and again");
+        let small = utxo(&st, account_id, taddr, 0xc2, 1_000);
+        st.wallet_mut().put_received_transparent_utxo(&small).expect("exactly MAX_MONEY in all");
+        let more = utxo(&st, account_id, taddr, 0xc3, 1);
+        assert_value_out_of_range(&st.wallet_mut().put_received_transparent_utxo(&more).unwrap_err());
+    }
+
+    /// Phantoms stored across two passes (each response possible on its own) make the
+    /// summary overflow: that is an error with code ValueOutOfRange, also after a save and
+    /// load. Before: Balance(Overflow), without a code.
+    #[test]
+    fn audit_m3_summary_overflow_has_code() {
+        let (mut st, account_id, taddr) = wallet();
+        for txid in [0xd1, 0xd2] {
+            new_response(&mut st);
+            let phantom = utxo(&st, account_id, taddr, txid, MAX_MONEY);
+            st.wallet_mut().put_received_transparent_utxo(&phantom).unwrap();
+        }
+        let mut bytes = vec![];
+        st.wallet().encode(&mut bytes).unwrap();
+        let db = MemoryWalletDb::decode_new(&bytes, *st.network(), PRUNING_DEPTH as usize)
+            .expect("the wallet still opens");
+        for db in [st.wallet(), &db] {
+            for policy in [ConfirmationsPolicy::MIN, ConfirmationsPolicy::default()] {
+                let e = db.get_wallet_summary(policy).expect_err("the stored outputs sum above MAX_MONEY");
+                assert_value_out_of_range(&e);
+            }
+        }
+    }
+
+    /// Two in-range notes whose sum exceeds MAX_MONEY, in one pool and across pools: the
+    /// summary fails with code ValueOutOfRange. Before: Balance(Overflow), without a code.
+    #[test]
+    fn audit_m3_shielded_sum_overflow_has_code() {
+        use super::over_range_notes::inject;
+
+        let bytes = std::fs::read(golden_path(GOLDEN_FUNDED)).unwrap();
+        let half = MAX_MONEY / 2 + 1;
+        let template = |db: &MemoryWalletDb<LocalNetwork>, pool| {
+            db.received_notes
+                .iter()
+                .find(|rn| rn.pool() == pool && db.received_notes.spends_of(&rn.note_id()).next().is_none())
+                .map(|rn| rn.note_id())
+                .unwrap()
+        };
+        for pools in [
+            [ShieldedPool::Sapling, ShieldedPool::Sapling],
+            [ShieldedPool::Sapling, ShieldedPool::Orchard],
+            [ShieldedPool::Ironwood, ShieldedPool::Orchard],
+        ] {
+            let mut db = MemoryWalletDb::decode_new(&bytes, funded_network(), PRUNING_DEPTH as usize).unwrap();
+            for (i, pool) in pools.into_iter().enumerate() {
+                let t = template(&db, pool);
+                inject(&mut db, t, half, 0x11 + i as u8);
+            }
+            let e = db
+                .get_wallet_summary(ConfirmationsPolicy::MIN)
+                .expect_err("the notes sum above MAX_MONEY");
+            assert_value_out_of_range(&e);
+        }
+    }
+
+    /// Reviewer R8: a raw transaction (enhancement) whose transparent outputs sum above
+    /// MAX_MONEY exists on no valid chain, and is refused with nothing stored. Before: its
+    /// outputs to the wallet were stored, and the summary overflowed.
+    #[test]
+    fn audit_m3_decrypted_tx_outputs_above_max_money_refused() {
+        use zcash_primitives::transaction::{TransactionData, TxVersion};
+        use zcash_protocol::consensus::BranchId;
+
+        let (mut st, _, taddr) = wallet();
+        let h = st.latest_cached_block().unwrap().height();
+        let network = *st.network();
+        let tx = |values: &[u64]| {
+            TransactionData::<zcash_primitives::transaction::Authorized>::from_parts(
+                TxVersion::V5,
+                BranchId::for_height(&network, h),
+                0,
+                h + 40,
+                Some(::transparent::bundle::Bundle {
+                    // An input the wallet does not know: the fee (which sums the outputs)
+                    // cannot be computed, so nothing upstream adds the outputs up.
+                    vin: vec![::transparent::bundle::TxIn::from_parts(
+                        OutPoint::new([0xee; 32], 0),
+                        taddr.script().into(),
+                        u32::MAX,
+                    )],
+                    vout: values
+                        .iter()
+                        .map(|v| TxOut::new(Zatoshis::from_u64(*v).unwrap(), taddr.script().into()))
+                        .collect(),
+                    authorization: ::transparent::bundle::Authorized,
+                }),
+                None,
+                None,
+                None,
+            )
+            .freeze()
+            .unwrap()
+        };
+        let crafted = tx(&[MAX_MONEY, 1]);
+        let before = row_counts(st.wallet());
+        let e = decrypt_and_store_transaction(&network, st.wallet_mut(), &crafted, Some(h))
+            .expect_err("the outputs sum above MAX_MONEY");
+        assert_value_out_of_range(&e);
+        assert_eq!(row_counts(st.wallet()), before, "nothing stored");
+        assert!(st.wallet().tx_table.get(&crafted.txid()).is_none());
+
+        // A transaction paying the wallet MAX_MONEY in all is possible, and stored.
+        let possible = tx(&[MAX_MONEY - 5, 5]);
+        decrypt_and_store_transaction(&network, st.wallet_mut(), &possible, Some(h)).unwrap();
+        assert_eq!(
+            st.wallet().transparent.iter().filter(|o| *o.outpoint().txid() == possible.txid()).count(),
+            2
+        );
+    }
+
+    /// The same for a compact block: one transaction's transparent outputs to the wallet
+    /// sum above MAX_MONEY. The scan fails with code ValueOutOfRange and stores nothing.
+    /// Before: the outputs were stored, and the summary overflowed.
+    #[test]
+    fn audit_m3_compact_tx_outputs_above_max_money_refused() {
+        let (mut st, _, taddr) = wallet();
+        let max = Zatoshis::const_from_u64(MAX_MONEY);
+        let (h, _, txid) = st.generate_next_block_transparent(&[], &[(taddr, max), (taddr, Zatoshis::const_from_u64(1))]);
+        let before = row_counts(st.wallet());
+        match st.try_scan_cached_blocks(h, 1) {
+            Err(ChainError::Wallet(e)) => assert_value_out_of_range(&e),
+            other => panic!("expected the wallet's ValueOutOfRange, got {other:?}"),
+        }
+        assert_eq!(row_counts(st.wallet()), before, "nothing stored");
+        assert!(st.wallet().tx_table.get(&TxId::from_bytes(*txid.as_ref())).is_none());
+    }
+}

@@ -36,6 +36,7 @@ use zcash_protocol::{
     PoolType, ShieldedPool,
     consensus::{self, BlockHeight},
     memo::Memo,
+    value::BalanceError,
 };
 use zip32::fingerprint::SeedFingerprint;
 
@@ -799,6 +800,17 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             .ids()
             .map(|id| (id, AccountBalance::ZERO))
             .collect();
+        // These sums add only stored note and output values, which came from the server: an
+        // overflow means the wallet holds amounts no valid chain can (phantom outputs or
+        // notes a malicious server had stored, possibly across several passes). It gets code
+        // ValueOutOfRange, so that the app offers a repair rescan instead of a generic error
+        // (audit 2026-11-14, M3); a capped total would show a made-up balance.
+        let impossible = |e: Error| match e {
+            Error::Balance(BalanceError::Overflow) => Error::ValueOutOfRange(
+                "the wallet's stored notes and outputs sum above MAX_MONEY".into(),
+            ),
+            e => e,
+        };
         for pool in Self::shielded_pools() {
             self.add_pool_balances(
                 *pool,
@@ -806,14 +818,16 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 anchor_height,
                 confirmations_policy,
                 &mut account_balances,
-            )?;
+            )
+            .map_err(impossible)?;
         }
         #[cfg(feature = "transparent-inputs")]
         self.add_transparent_account_balances(
             target_height,
             confirmations_policy,
             &mut account_balances,
-        )?;
+        )
+        .map_err(impossible)?;
 
         Ok(Some(WalletSummary::new(
             account_balances,
