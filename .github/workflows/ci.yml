@@ -83,6 +83,15 @@ jobs:
         run: bash scripts/audit-engine.sh
       - name: public/THIRD_PARTY_LICENSES.txt is up to date (cargo-about)
         run: bash scripts/gen-licenses.sh --check
+      # Every pinned git commit (WEBZJS_COMMIT, git sources in both lockfiles) is on a branch or
+      # tag of its upstream repository (audit 2026-11-14, L15). The harness first: it uses a
+      # stand-in gh and no network.
+      - name: The pinned-commit check and the vendor list fetcher (stand-in gh)
+        run: bash scripts/test-check-pins.sh
+      - name: Pinned git commits are on an upstream branch or tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/check-pins.sh
 
   # vendor/ (the WebZjs wasm packages) is pinned by scripts/webzjs-vendor.sha256,
   # the sorted SHA-256 of every file in vendor/:
@@ -124,8 +133,12 @@ jobs:
   #      uploads it as the artifact webzjs-vendor-sha256. Without the file the
   #      run only adds a notice and passes, and nothing is cached; with a stale
   #      file it fails and shows the diff.
-  #   2. gh run download <run-id> -n webzjs-vendor-sha256 -D scripts
-  #      writes scripts/webzjs-vendor.sha256. Compare it with a second
+  #   2. scripts/fetch-vendor-list.sh <run-id>, in a checkout of the commit
+  #      the run built, writes scripts/webzjs-vendor.sha256. It prints the
+  #      run's event, branch and commit, refuses a run of another commit
+  #      (--commit <sha> names it) or a pull request run (unless --allow-pr),
+  #      and downloads into a temporary directory that must hold the list and
+  #      nothing else (audit 2026-11-14, L15). Compare it with a second
   #      from-source run (Run workflow, full_rebuild) before you trust it,
   #      review the diff and commit the file.
   #   3. After the merge, the push to main builds, matches and saves the cache;
@@ -293,7 +306,7 @@ jobs:
               echo "### scripts/webzjs-vendor.sha256 does not exist yet"
               echo
               echo "This build was not checked and vendor/ was not cached. To pin it, commit this list as"
-              echo "\`scripts/webzjs-vendor.sha256\` (\`gh run download $GITHUB_RUN_ID -n webzjs-vendor-sha256 -D scripts\`):"
+              echo "\`scripts/webzjs-vendor.sha256\` (\`scripts/fetch-vendor-list.sh $GITHUB_RUN_ID\` in a checkout of the commit this run built):"
               echo
               echo '```text'
               cat "$list"
@@ -312,7 +325,7 @@ jobs:
             echo "### vendor/ does not match scripts/webzjs-vendor.sha256"
             echo
             echo "If the build inputs changed on purpose (WEBZJS_COMMIT, patches/webzjs, engine/, a tool version, the runner image),"
-            echo "replace the file with this run's list: \`gh run download $GITHUB_RUN_ID -n webzjs-vendor-sha256 -D scripts\`."
+            echo "replace the file with this run's list: \`scripts/fetch-vendor-list.sh $GITHUB_RUN_ID\` (in a checkout of the commit this run built)."
             echo
             echo '```diff'
             cat "$RUNNER_TEMP/webzjs-vendor.diff"
