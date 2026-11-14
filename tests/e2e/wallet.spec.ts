@@ -3,7 +3,7 @@ import { generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english';
 import { expect, test } from '@playwright/test';
 
-import { PASSWORD, UA, createWallet, nav, saveServer, storedEntry } from './helpers';
+import { PASSWORD, UA, createWallet, fillVerification, nav, saveServer, setHidden, storedEntry } from './helpers';
 
 test('create, receive, send, shield, lock and unlock', async ({ page }) => {
   await createWallet(page);
@@ -293,4 +293,51 @@ test('"Remove wallet" puts the server back to the default and keeps the other se
   await nav(page, 'Settings');
   await expect(page.getByLabel('Server (lightwalletd gRPC-web proxy)')).toHaveValue('https://zcash-mainnet.chainsafe.dev');
   await expect(page.getByLabel('Auto-lock')).toHaveValue('30');
+});
+
+test.describe('idle on the setup screens (audit 2026-11-14, L10)', () => {
+  /** Create, up to the password step. */
+  async function toPasswordStep(page: import('@playwright/test').Page) {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Create a new wallet' }).click();
+    await page.getByRole('button', { name: 'Reveal words' }).click();
+    const words = await page.locator('[data-testid="seed-grid"] .seed-word').allTextContents();
+    await page.getByLabel('I wrote the words down in order').check();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await fillVerification(page, words);
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByLabel('Password', { exact: true }).fill(PASSWORD);
+    await page.getByLabel('Password (again)').fill(PASSWORD);
+  }
+
+  test('a password typed and left in a background tab is cleared', async ({ page }) => {
+    await page.clock.install();
+    await toPasswordStep(page);
+    await setHidden(page, true);
+    await page.clock.fastForward(61_000);
+    await setHidden(page, false);
+    await expect(page.getByLabel('Password', { exact: true })).toHaveValue('');
+    await expect(page.getByLabel('Password (again)')).toHaveValue('');
+    // Still on the password step: the phrase was written down, only the passwords go.
+    await expect(page.getByRole('button', { name: 'Create wallet' })).toBeVisible();
+  });
+
+  test('Create left idle goes back to Welcome and drops the phrase', async ({ page }) => {
+    await page.clock.install();
+    await toPasswordStep(page);
+    await page.clock.fastForward(15 * 60_000 + 15_000);
+    await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeVisible();
+    expect(await storedEntry(page, 'vault')).toBeUndefined();
+  });
+
+  test('Restore left idle goes back to Welcome and drops what was typed', async ({ page }) => {
+    await page.clock.install();
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Restore an existing wallet' }).click();
+    await page.getByRole('textbox').fill(generateMnemonic(wordlist, 256));
+    await page.clock.fastForward(15 * 60_000 + 15_000);
+    await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeVisible();
+    await page.getByRole('button', { name: 'Restore an existing wallet' }).click();
+    await expect(page.getByRole('textbox')).toHaveValue('');
+  });
 });

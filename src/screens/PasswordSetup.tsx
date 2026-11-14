@@ -5,6 +5,8 @@ import { useI18n } from '../i18n';
 import { WalletExistsError } from '../lib/storage';
 import { MIN_NEW_PASSWORD_LENGTH } from '../lib/vault';
 import { OtherTabError, ServerNotAnsweringError } from '../state/controller';
+import { useIdle } from '../state/useIdle';
+import { useWallet } from '../state/wallet';
 import { Flow } from './AccountLayout';
 
 export function PasswordSetup({
@@ -25,6 +27,19 @@ export function PasswordSetup({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [typingRepeat, setTypingRepeat] = useState(false);
+  // Passwords typed and left here go after the auto-lock time without input, or a minute in the
+  // background (audit 2026-11-14, L10). Create and Restore around this step go back to Welcome
+  // on the first of those.
+  const { settings } = useWallet();
+  useIdle(
+    !busy,
+    settings.autoLockMinutes,
+    () => {
+      setPassword('');
+      setRepeat('');
+    },
+    { hidden: true },
+  );
   const tooShortId = useId();
   const mismatchId = useId();
 

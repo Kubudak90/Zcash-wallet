@@ -9,6 +9,7 @@ import { hostOf } from '../lib/serverUrl';
 import { DEFAULT_SERVER } from '../lib/settings';
 import { UnsupportedVaultError, WrongPasswordError } from '../lib/vault';
 import { clearAutoLocked, useAutoLockReason } from '../state/autoLockNotice';
+import { useIdle } from '../state/useIdle';
 import { OtherTabError, WalletDataError } from '../state/controller';
 import { useController, useWallet } from '../state/wallet';
 import { EngravedC } from './AccountLayout';
@@ -56,10 +57,18 @@ export function Unlock() {
       await controller.unlock(password);
       clearAutoLocked();
     } catch (err) {
+      // Never kept after a failure (audit 2026-11-14, L10): a password left in the field can be
+      // read by whoever comes to the screen next. Flows that ask again after a failure (a
+      // rebuild or repair consent) take it in their own field, cleared when they close.
+      setPassword('');
       setError(err);
       setBusy(false);
     }
   }
+
+  // A password typed and left on the lock screen goes after the auto-lock time without input,
+  // or a minute in the background (audit 2026-11-14, L10).
+  useIdle(true, settings.autoLockMinutes, () => setPassword(''), { hidden: true });
 
   // The server is connected before unlocking (sync, history) and is chosen in Settings, which
   // opens only after it: a server other than the default is named here, with a way back to the

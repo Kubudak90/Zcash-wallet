@@ -217,3 +217,35 @@ test.describe('the server on the lock screen (audit 2026-11-14, L4.2)', () => {
     expect(await storedEntry(page, 'settings')).toMatchObject({ serverUrl: DEFAULT });
   });
 });
+
+test.describe('the password field of the lock screen (audit 2026-11-14, L10)', () => {
+  const field = (page: Page) => page.getByLabel('Password');
+
+  test('is empty after a failed attempt', async ({ page }) => {
+    await createWallet(page);
+    await page.getByRole('button', { name: 'Lock' }).click();
+    await unlock(page, 'nope-nope-nope');
+    await expect(page.getByText('Wrong password.')).toBeVisible();
+    await expect(field(page)).toHaveValue('');
+  });
+
+  test('is cleared when left idle, and when the tab stays in the background', async ({ page }) => {
+    await page.clock.install();
+    await createWallet(page);
+    await page.getByRole('button', { name: 'Lock' }).click();
+    await expect(lockScreen(page)).toBeVisible();
+
+    await field(page).fill('typed-but-not-sent');
+    await page.clock.fastForward(14 * 60_000);
+    await expect(field(page)).toHaveValue('typed-but-not-sent');
+    await page.clock.fastForward(60_000 + 15_000);
+    await expect(field(page)).toHaveValue('');
+
+    // Typing again starts the count over.
+    await field(page).fill('typed-again');
+    await setHidden(page, true);
+    await page.clock.fastForward(61_000);
+    await setHidden(page, false);
+    await expect(field(page)).toHaveValue('');
+  });
+});

@@ -14,6 +14,7 @@ import {
 } from '../lib/birthday';
 import { isValidSeedPhrase, normalizeSeedPhrase } from '../lib/seed';
 import type { Secret } from '../lib/vault';
+import { useIdle } from '../state/useIdle';
 import { useController, useWallet } from '../state/wallet';
 import { Flow } from './AccountLayout';
 import { PasswordSetup } from './PasswordSetup';
@@ -50,6 +51,9 @@ export function RestoreWallet({ onCancel }: { onCancel: () => void }) {
    */
   const [historyChoice, setHistoryChoice] = useState<boolean | null>(null);
   const historyEnhancement = historyChoice ?? settings.historyEnhancement;
+  // Left without input for the auto-lock time, what was typed (a recovery phrase or viewing key)
+  // is dropped and Welcome shows; nothing is stored yet (audit 2026-11-14, L10).
+  useIdle(true, settings.autoLockMinutes, onCancel);
 
   useEffect(() => {
     if (step !== 'birthday' || tip !== null) return;

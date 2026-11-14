@@ -4,7 +4,8 @@ import { ClipboardClearNote, Notice, Screen } from '../components/ui';
 import { useI18n } from '../i18n';
 import { newSeedPhrase, pickVerificationPositions } from '../lib/seed';
 import { Icon } from '../components/icons';
-import { useController } from '../state/wallet';
+import { useIdle } from '../state/useIdle';
+import { useController, useWallet } from '../state/wallet';
 import { Flow } from './AccountLayout';
 import { PasswordSetup } from './PasswordSetup';
 
@@ -45,6 +46,11 @@ export function CreateWallet({ onCancel }: { onCancel: () => void }) {
   const [revealed, setRevealed] = useState(false);
   const [wroteDown, setWroteDown] = useState(false);
   const grid = useRef<HTMLOListElement>(null);
+  // Left without input for the auto-lock time, the new phrase is dropped and Welcome shows: nothing
+  // is stored yet, and a phrase on screen is a phrase for whoever comes by (audit 2026-11-14, L10).
+  // Not when the tab is only in the background: the words may be being written down from it.
+  const { settings } = useWallet();
+  useIdle(true, settings.autoLockMinutes, onCancel);
 
   // The Reveal button disappears when pressed; start reading at the words.
   useEffect(() => {
