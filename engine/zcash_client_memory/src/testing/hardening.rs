@@ -501,3 +501,133 @@ fn audit_m7_sapling_note_remined_at_another_position() {
     decoded.encode(&mut again).unwrap();
     assert!(bytes == again);
 }
+
+/// Audit 2026-11-14, INFO-mark_spent: the server claimed the wallet's own spend A of note N
+/// mined (a status answer: a mined height, no scanned block), and then another device's
+/// transaction B, which spends N, is mined in a scanned block (found there through its change
+/// output) and enhanced. Marking N spent by B found two mined spenders and failed with "a
+/// different mined transaction revealing ... nullifier" on every sync pass. The spend seen in
+/// a scanned block wins: A is un-mined, and its status request becomes active again.
+///
+/// The scan itself cannot reveal B's spend here (N's nullifier leaves the scanner's set once a
+/// spender counts as mined), so the failing call is enhancement's `store_decrypted_tx`, which
+/// marks the spends of the full transaction.
+#[test]
+fn audit_info_status_mined_does_not_block_scanned_spend() {
+    use std::convert::Infallible;
+
+    use zcash_client_backend::{
+        data_api::{
+            Account as _, TransactionDataRequest, TransactionStatus, WalletWrite,
+            testing::{
+                AddressType, TestBuilder, TestState, pool::ShieldedPoolTester,
+                sapling::SaplingPoolTester, single_output_change_strategy,
+            },
+            wallet::{
+                ConfirmationsPolicy, decrypt_and_store_transaction,
+                input_selection::GreedyInputSelector,
+            },
+        },
+        fees::StandardFeeRule,
+        wallet::OvkPolicy,
+    };
+    #[allow(deprecated)]
+    use zcash_client_backend::zip321::{Payment, TransactionRequest};
+    use zcash_primitives::{block::BlockHash, transaction::TxId};
+    use zcash_protocol::{ShieldedPool, local_consensus::LocalNetwork, value::Zatoshis};
+
+    type St = TestState<crate::MemBlockCache, MemoryWalletDb<LocalNetwork>, LocalNetwork>;
+    let note_value = Zatoshis::const_from_u64(100_000);
+    // Two devices with the same seed (the test framework's), funded by the same block.
+    let device = || -> (St, BlockHeight) {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(super::TestMemDbFactory::new())
+            .with_block_cache(crate::MemBlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let dfvk = st.test_account_sapling().cloned().unwrap();
+        let (h, _, _) = st.generate_next_block(&dfvk, AddressType::DefaultExternal, note_value);
+        st.scan_cached_blocks(h, 1);
+        (st, h)
+    };
+    let send = |st: &mut St, value: u64| -> TxId {
+        let account = st.test_account().cloned().unwrap();
+        let to = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[0xf5; 32]));
+        let request = TransactionRequest::new(vec![Payment::without_memo(
+            to.to_zcash_address(st.network()),
+            Zatoshis::const_from_u64(value),
+        )])
+        .unwrap();
+        let change = single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Sapling);
+        let proposal = st
+            .propose_transfer(account.id(), &GreedyInputSelector::new(), &change, request, ConfirmationsPolicy::MIN)
+            .unwrap();
+        *st.create_proposed_transactions::<Infallible, _, Infallible, _>(account.usk(), OvkPolicy::Sender, &proposal)
+            .unwrap()
+            .first()
+    };
+    let (mut st, h) = device();
+    let (mut other_device, _) = device();
+    let account_id = st.test_account().unwrap().id();
+    let note_id = st.wallet().received_notes.iter().next().unwrap().note_id();
+    assert_eq!(other_device.wallet().received_notes.iter().next().unwrap().note_id(), note_id);
+
+    // This device's spend A of N, which the server then claims mined.
+    let a = send(&mut st, 20_000);
+    assert!(st.wallet().received_notes.spends_of(&note_id).any(|t| *t == a));
+    // A status request for A (as for a transaction the wallet cannot observe by scanning),
+    // dormant while A counts as mined.
+    zcash_client_backend::data_api::ll::LowLevelWalletWrite::queue_tx_status(st.wallet_mut(), a).unwrap();
+    st.wallet_mut().set_transaction_status(a, TransactionStatus::Mined(h + 5)).unwrap();
+    assert_eq!(st.wallet().tx_table.get(&a).unwrap().mined_height(), Some(h + 5));
+    assert!(!st.wallet().transaction_data_requests().unwrap().contains(&TransactionDataRequest::GetStatus(a)));
+
+    // The other device's spend B of N is what the chain mines.
+    let b = send(&mut other_device, 30_000);
+    let b_tx = other_device.wallet().get_transaction(b).unwrap().unwrap();
+    let (hb, _) = st.generate_next_block_from_tx(1, &b_tx);
+    st.scan_cached_blocks(hb, 1);
+    assert_eq!(st.wallet().tx_table.get(&b).unwrap().block(), Some(hb), "B was found by scanning");
+    let network = *st.network();
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &b_tx, Some(hb))
+        .expect("enhancing B stores its spend of N");
+
+    assert!(st.wallet().received_notes.spends_of(&note_id).any(|t| *t == b), "N is spent by B");
+    let a_row = st.wallet().tx_table.get(&a).unwrap();
+    assert_eq!((a_row.mined_height(), a_row.block(), a_row.tx_index()), (None, None, None), "A is un-mined");
+    let b_row = st.wallet().tx_table.get(&b).unwrap();
+    assert_eq!((b_row.mined_height(), b_row.block()), (Some(hb), Some(hb)));
+    assert!(
+        st.wallet().transaction_data_requests().unwrap().contains(&TransactionDataRequest::GetStatus(a)),
+        "A's status is asked again"
+    );
+    // N no longer counts. B's change (mined) does, and so does A's change while A is unmined
+    // and unexpired: its expiry decides, as for any unmined transaction.
+    let summary = st.wallet().get_wallet_summary(ConfirmationsPolicy::MIN).unwrap().unwrap();
+    let balance = summary.account_balances().get(&account_id).unwrap();
+    let change_of = |txid: TxId| -> u64 {
+        st.wallet()
+            .received_notes
+            .iter()
+            .filter(|rn| rn.txid() == txid)
+            .map(|rn| rn.note().value().into_u64())
+            .sum()
+    };
+    assert!(change_of(b) > 0 && change_of(a) > 0);
+    assert_eq!(balance.total().into_u64(), change_of(a) + change_of(b));
+
+    // A claim of A mined at a height the wallet has scanned (block known, but A not seen in
+    // it: no index) is no stronger: A is un-mined again.
+    st.wallet_mut().set_transaction_status(a, TransactionStatus::Mined(hb)).unwrap();
+    let a_row = st.wallet().tx_table.get(&a).unwrap();
+    assert_eq!((a_row.block(), a_row.tx_index()), (Some(hb), None));
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &b_tx, Some(hb)).unwrap();
+    assert_eq!(st.wallet().tx_table.get(&a).unwrap().mined_height(), None);
+
+    // Both spenders seen in scanned blocks is real corruption, and stays an error.
+    {
+        let a_row = st.wallet_mut().tx_table.get_mut(&a).unwrap();
+        (a_row.block, a_row.mined_height, a_row.tx_index) = (Some(hb), Some(hb), Some(2));
+    }
+    assert!(decrypt_and_store_transaction(&network, st.wallet_mut(), &b_tx, Some(hb)).is_err());
+}

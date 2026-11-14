@@ -123,7 +123,35 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     }
 
     /// `mark_*_note_spent`.
+    ///
+    /// A spend seen in a scanned block overrides a mined status the server merely claimed for
+    /// another spender of the same note (audit 2026-11-14, INFO-mark_spent). Consensus allows
+    /// one mined spend of a nullifier, so when `tx_ref` was seen in a scanned block, every other
+    /// recorded spender that counts as mined without having been seen in one (a
+    /// `set_transaction_status(Mined)` answer: no block, or no index in it) is un-mined first,
+    /// as truncation would; its status request becomes active again, so the server can
+    /// re-assert it. Without this, the claim made every sync pass fail at the spend. Two
+    /// spenders both seen in scanned blocks remain an error.
     fn mark_shielded_spent(&mut self, nf: Nullifier, tx_ref: TxId) -> Result<bool, Error> {
+        let seen_in_block = |tx: &crate::TransactionEntry| tx.block().is_some() && tx.tx_index().is_some();
+        if self.tx_table.get(&tx_ref).is_some_and(seen_in_block) {
+            if let Some(note_id) = self.received_notes.by_nullifier(&nf).map(|rn| rn.note_id()) {
+                let claimed: Vec<TxId> = self
+                    .received_notes
+                    .spends_of(&note_id)
+                    .filter(|other| **other != tx_ref)
+                    .filter(|other| {
+                        self.tx_table
+                            .get(other)
+                            .is_some_and(|tx| tx.mined_height().is_some() && !seen_in_block(tx))
+                    })
+                    .copied()
+                    .collect();
+                for txid in claimed {
+                    self.tx_table.unmine(&txid);
+                }
+            }
+        }
         self.received_notes.mark_spent(&nf, tx_ref, &self.tx_table)
     }
 

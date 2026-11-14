@@ -331,6 +331,17 @@ impl TransactionTable {
             .ok_or(Error::TransactionNotFound(*txid))
     }
 
+    /// Un-mines one transaction, as [`Self::unmine_above`] does: its block, mined height and
+    /// index are cleared. Used when a spend seen in a scanned block contradicts a mined status
+    /// the server claimed for it (audit 2026-11-14, INFO-mark_spent).
+    pub(crate) fn unmine(&mut self, txid: &TxId) {
+        if let Some(entry) = self.0.get_mut(txid) {
+            entry.block = None;
+            entry.mined_height = None;
+            entry.tx_index = None;
+        }
+    }
+
     /// Un-mines every transaction mined above `height` (chain truncation): their block,
     /// mined height and index are cleared, as zcash_client_sqlite's `truncate_to_height`
     /// does, and the transactions stay in the wallet as unmined.
