@@ -12,7 +12,16 @@
 # `cargo install --locked` (crates.io's checksums, its published lockfile) into
 # .webzjs/target/celari-tools/. Needs git, rustup and network access; builds nothing of
 # the engine. Exit status 0 only if all checks pass. Used by CI (the engine-audit job).
+# Needs bash 4 or later, as scripts/build-webzjs.sh does (mapfile), and sha256sum.
 set -euo pipefail
+
+# Said at once, not as "mapfile: command not found" half-way through (review of the release
+# pipeline, item 21): macOS ships bash 3.2.
+if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  echo "error: scripts/audit-engine.sh needs bash 4 or later (this is ${BASH_VERSION:-not bash}). On macOS: brew install bash, then run it with that bash" >&2
+  exit 1
+fi
+command -v sha256sum >/dev/null || { echo "error: sha256sum not found (on macOS before 15: brew install coreutils)" >&2; exit 1; }
 
 CARGO_DENY_VERSION="0.20.2"
 
@@ -69,7 +78,7 @@ if [ "${#builds[@]}" -eq 0 ] || ! printf '%s\n' "${builds[@]}" | grep -q '^webzj
   echo "error: no 'build webzjs-wallet \"<features>\"' line in scripts/build-webzjs.sh" >&2
   status=1
 fi
-for b in "${builds[@]}"; do
+for b in ${builds[@]+"${builds[@]}"}; do
   crate="${b%% *}"
   features="${b#* }"
   echo "-- $crate (features: ${features:-none})"

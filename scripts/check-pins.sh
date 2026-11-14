@@ -16,12 +16,23 @@
 #
 # Usage: scripts/check-pins.sh
 # Needs gh with a token (GH_TOKEN in CI; contents: read is enough for public repositories).
-# GH overrides the gh binary (scripts/test-check-pins.sh uses a stand-in). Exit status 0 only
-# if every pin passes, 1 if one does not, 2 on a usage error.
+# Runs with bash 3.2 too (macOS). Exit status 0 only if every pin passes, 1 if one does not,
+# 2 on a usage error.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-GH="${GH:-gh}"
+# The stand-in for gh that scripts/test-check-pins.sh uses. Named so that nothing sets it by
+# accident, refused unless the run says it is a test, and announced (review of the release
+# pipeline, item 9; it was GH, which replaced gh in any run that happened to have it set).
+GH=gh
+if [ -n "${CELARI_TEST_GH:-}" ]; then
+  if [ "${CELARI_TEST_STANDINS:-}" != 1 ]; then
+    echo "error: CELARI_TEST_GH is set: a stand-in would replace gh. Unset it; only scripts/test-check-pins.sh uses it (with CELARI_TEST_STANDINS=1)" >&2
+    exit 2
+  fi
+  echo "WARNING: THIS IS A TEST RUN: $CELARI_TEST_GH stands in for gh. Nothing it reports is true of GitHub." >&2
+  GH="$CELARI_TEST_GH"
+fi
 BUILD_SCRIPT="$ROOT/scripts/build-webzjs.sh"
 LOCKFILES=("$ROOT/engine/webzjs.Cargo.lock" "$ROOT/engine/zcash_client_memory/Cargo.lock")
 
@@ -92,7 +103,11 @@ on_ref() {
   [ "$st" = identical ] || [ "$st" = behind ]
 }
 
-mapfile -t unique < <(printf '%s\n' ${pins[@]+"${pins[@]}"} | sed '/^$/d' | LC_ALL=C sort -u)
+# Each pin once. A read loop, not mapfile: that is bash 4 (review item 21).
+unique=()
+while IFS= read -r pin; do
+  if [ -n "$pin" ]; then unique+=("$pin"); fi
+done < <(printf '%s\n' ${pins[@]+"${pins[@]}"} | LC_ALL=C sort -u)
 for pin in ${unique[@]+"${unique[@]}"}; do
   repo="${pin% *}"
   sha="${pin#* }"

@@ -17,13 +17,25 @@
 # 3. Only then copies it to scripts/webzjs-vendor.sha256. Review the diff and compare it with
 #    a second from-source run before you commit it (see .github/workflows/ci.yml).
 #
-# GH overrides the gh binary and CELARI_REPO the repository (scripts/test-check-pins.sh runs
-# this with a stand-in). Exit status 0 only if the list was written.
+# Exit status 0 only if the list was written.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-GH="${GH:-gh}"
-REPO="${CELARI_REPO:-Kubudak90/Zcash-wallet}"
+# The stand-in for gh that scripts/test-check-pins.sh uses. Named so that nothing sets it by
+# accident, refused unless the run says it is a test, and announced (review of the release
+# pipeline, item 9; it was GH, which replaced gh in any run that happened to have it set).
+GH=gh
+if [ -n "${CELARI_TEST_GH:-}" ]; then
+  if [ "${CELARI_TEST_STANDINS:-}" != 1 ]; then
+    echo "error: CELARI_TEST_GH is set: a stand-in would replace gh. Unset it; only scripts/test-check-pins.sh uses it (with CELARI_TEST_STANDINS=1)" >&2
+    exit 2
+  fi
+  echo "WARNING: THIS IS A TEST RUN: $CELARI_TEST_GH stands in for gh. Nothing it reports is true of GitHub." >&2
+  GH="$CELARI_TEST_GH"
+fi
+# The repository is not taken from the environment: the list is trusted because this
+# repository's CI built it.
+REPO=Kubudak90/Zcash-wallet
 NAME=webzjs-vendor-sha256
 FILE=webzjs-vendor.sha256
 

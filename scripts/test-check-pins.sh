@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks scripts/check-pins.sh and scripts/fetch-vendor-list.sh (audit 2026-11-14, L15) with a
 # stand-in gh, in throwaway checkouts: nothing goes to the network and this checkout's
-# scripts/ is not touched. Needs bash >= 4, git and sha256sum or shasum.
+# scripts/ is not touched. Needs bash >= 4, git and sha256sum or shasum. Where a bash 3.x is
+# installed too (macOS: /bin/bash), check-pins.sh is also run with it.
 #
 # Usage: scripts/test-check-pins.sh     (exit status 0 only if every case passes)
 set -uo pipefail
@@ -15,7 +16,7 @@ failed=0
 
 # The stand-in: answers from files in $FAKE_GH, logs every call to $FAKE_GH/calls, and
 # returns page 1 of a listing only, unless --paginate is given.
-cat >"$tmp/bin/gh" <<'STANDIN'
+cat >"$tmp/bin/fake-gh" <<'STANDIN'
 #!/usr/bin/env bash
 set -u
 printf '%s\n' "$*" >>"$FAKE_GH/calls"
@@ -62,12 +63,17 @@ case "$1" in
   *) nf ;;
 esac
 STANDIN
-chmod +x "$tmp/bin/gh"
+# On PATH under the real name, so nothing real runs if the stand-in is not used; and the name
+# the stand-in had before (GH), which must not be read any more (review of the release
+# pipeline, item 9).
+printf '#!/bin/sh\necho "the real gh was called: $*" >&2\nexit 97\n' >"$tmp/bin/gh"
+printf '#!/bin/sh\necho "$*" >>"%s/old-name-used"\nexit 96\n' "$tmp" >"$tmp/bin/old-name"
+chmod +x "$tmp/bin/"*
 if ! command -v sha256sum >/dev/null; then
   printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' >"$tmp/bin/sha256sum"
   chmod +x "$tmp/bin/sha256sum"
 fi
-export PATH="$tmp/bin:$PATH" GH="$tmp/bin/gh"
+export PATH="$tmp/bin:$PATH" CELARI_TEST_STANDINS=1 CELARI_TEST_GH="$tmp/bin/fake-gh" GH="$tmp/bin/old-name"
 
 # expect <exit status> <name> <command...>
 expect() {
@@ -176,6 +182,49 @@ expect 1 "check-pins: build-webzjs.sh without WEBZJS_COMMIT" pins
 pins_checkout "$rev"
 printf 'main %s identical\n' "$T" >>"$tmp/gh/compare"
 expect 0 "check-pins: the real pins on the default branch" pins
+check "check-pins: ... a pin named twice is asked about once" test "$(grep -c "compare/main\.\.\.$W" "$tmp/gh/calls")" = 1
+
+# Review of the release pipeline, item 9: the stand-in for gh is named and announced.
+check "check-pins: GH in the environment is not read" test ! -e "$tmp/old-name-used"
+pins_checkout "$rev"
+printf 'main %s identical\n' "$T" >>"$tmp/gh/compare"
+expect 0 "check-pins: a run with the stand-in says that it is a test" bash -c 'bash "$1" 2>&1 | grep -q "^WARNING: THIS IS A TEST RUN"' _ "$tmp/pins/scripts/check-pins.sh"
+pins_checkout "$rev"
+expect 2 "check-pins: CELARI_TEST_GH without CELARI_TEST_STANDINS=1 is refused" env -u CELARI_TEST_STANDINS bash "$tmp/pins/scripts/check-pins.sh"
+check "check-pins: ... before gh was asked anything" test ! -e "$tmp/gh/calls"
+expect 1 "check-pins: without CELARI_TEST_GH it is the real gh (here: the guard on PATH), not \$GH" env -u CELARI_TEST_GH bash "$tmp/pins/scripts/check-pins.sh"
+check "check-pins: ... GH in the environment was not used instead" test ! -e "$tmp/old-name-used"
+
+# Review item 21: check-pins.sh runs with the bash macOS ships (3.2: no mapfile, and an empty
+# array is an unbound variable under set -u); audit-engine.sh needs bash 4 and says so at once.
+no_bash4_only() { ! grep -v '^[[:space:]]*#' "$1" | grep -q -E '(^|[^[:alnum:]_])(mapfile|readarray|coproc)([^[:alnum:]_]|$)|declare -A|local -A|\|&|&>>|\$\{[A-Za-z_]+(,,|\^\^)'; }
+check "check-pins.sh uses nothing that needs bash 4 (mapfile, readarray, ...)" no_bash4_only "$ROOT/scripts/check-pins.sh"
+check "audit-engine.sh stops on bash < 4 before it does anything" bash -c '
+  guard="$(grep -n -m 1 "BASH_VERSINFO\[0\]}\" -lt 4" "$1" | cut -d : -f 1)"
+  first="$(grep -n -m 1 -E "^(WEBZJS_PREPARE_ONLY=|rustup |cargo |mapfile )" "$1" | cut -d : -f 1)"
+  [ -n "$guard" ] && [ -n "$first" ] && [ "$guard" -lt "$first" ]' _ "$ROOT/scripts/audit-engine.sh"
+bash3=""
+for b in /bin/bash /usr/bin/bash; do
+  if [ -x "$b" ] && "$b" -c '[ "${BASH_VERSINFO[0]}" -lt 4 ]' 2>/dev/null; then bash3="$b"; break; fi
+done
+if [ -n "$bash3" ]; then
+  pins3() { "$bash3" "$tmp/pins/scripts/check-pins.sh"; }
+  pins_checkout "$rev"
+  printf 'main %s diverged\nb1 %s diverged\nec2/bundler %s behind\n' "$T" "$T" "$T" >>"$tmp/gh/compare"
+  expect 0 "check-pins with $("$bash3" -c 'echo "bash $BASH_VERSION"'): behind a branch on page 2" pins3
+  check "check-pins with bash 3: ... both pins reported" test "$(pins3 2>/dev/null | grep -c '^ok ')" = 2
+  pins_checkout "$rev"
+  expect 1 "check-pins with bash 3: every compare answers 404" pins3
+  pins_checkout "$rev" "source = \"git+https://github.com/o/r?rev=abc\"
+"
+  printf 'main %s identical\n' "$T" >>"$tmp/gh/compare"
+  expect 1 "check-pins with bash 3: a git source it cannot parse" pins3
+  expect 1 "audit-engine.sh with bash 3: stops at once, saying it needs bash 4" bash -c '
+    out="$("$1" "$2" 2>&1)"; status=$?
+    printf "%s\n" "$out" | grep -q "needs bash 4 or later" && [ "$(printf "%s\n" "$out" | wc -l)" -le 2 ] && exit "$status"' _ "$bash3" "$ROOT/scripts/audit-engine.sh"
+else
+  echo "skipped check-pins and audit-engine with bash 3.x: none installed here"
+fi
 
 ## scripts/fetch-vendor-list.sh
 
@@ -249,6 +298,17 @@ check "fetch-vendor-list: ... scripts/ untouched" untouched
 
 fv_checkout
 expect 2 "fetch-vendor-list: a run id that is not a number" fv 42x
+
+# Review item 9, as for check-pins.sh; and the repository is not taken from the environment.
+fv_checkout
+expect 2 "fetch-vendor-list: CELARI_TEST_GH without CELARI_TEST_STANDINS=1 is refused" env -u CELARI_TEST_STANDINS bash "$tmp/fv/scripts/fetch-vendor-list.sh" 42
+check "fetch-vendor-list: ... before gh was asked anything, scripts/ untouched" bash -c '[ ! -e "$1" ] && [ "$(cat "$2")" = "old list" ]' _ "$tmp/gh/calls" "$tmp/fv/scripts/webzjs-vendor.sha256"
+expect 1 "fetch-vendor-list: without CELARI_TEST_GH it is the real gh (here: the guard on PATH), not \$GH" env -u CELARI_TEST_GH bash "$tmp/fv/scripts/fetch-vendor-list.sh" 42
+check "fetch-vendor-list: ... GH in the environment was not used instead" test ! -e "$tmp/old-name-used"
+fv_checkout
+sed -i.bak 's|Kubudak90/Zcash-wallet|someone/fork|' "$tmp/gh/run"
+expect 1 "fetch-vendor-list: a run of another repository, with CELARI_REPO naming it" env CELARI_REPO=someone/fork bash "$tmp/fv/scripts/fetch-vendor-list.sh" 42
+check "fetch-vendor-list: ... the run was asked of this repository, scripts/ untouched" bash -c 'grep -q "^api repos/Kubudak90/Zcash-wallet/actions/runs/42 " "$1" && [ "$(cat "$2")" = "old list" ]' _ "$tmp/gh/calls" "$tmp/fv/scripts/webzjs-vendor.sha256"
 
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]
