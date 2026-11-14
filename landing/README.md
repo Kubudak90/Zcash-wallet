@@ -29,6 +29,10 @@ to the wallet's keys).
   styles and nothing from another origin, HSTS, no framing, and a year of caching for the fonts
   (the same values as `vercel.json`, the earlier Vercel project's configuration, which is kept
   until that project is removed; `tests/unit/vite-security.test.ts` keeps them equal).
+- `public/.well-known/security.txt` is the security contact (RFC 9116), the same as the
+  wallet's `public/.well-known/security.txt` but for its `Canonical` line; renew both together
+  (`SECURITY.md`). After deploying, check that https://celariwallet.com/.well-known/security.txt
+  answers with it: the site has no weekly check of its own.
 - Deploying: the Cloudflare Worker `celari-site` serves `public/` as static assets
   (`wrangler.toml`; no script, no build, not connected to Git). It is deployed by hand from a
   commit of `main`: in `landing/`, `npx wrangler@<the version pinned in

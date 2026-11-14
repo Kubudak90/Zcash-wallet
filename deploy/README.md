@@ -96,7 +96,9 @@ then deploy without these checks, and release.sh refuses while one is.
       the CI run, the list's SHA-256 and both versions.
 4. `git push origin <tag>`.
 5. Run the "Verify live" workflow (or `scripts/verify-live.sh`): every listed file, byte for
-   byte, and the headers.
+   byte, and the headers. On the first release it also shows whether Workers static assets
+   serve the dot-directory: `/.well-known/security.txt` (audit L13) is in the list like any
+   other file, and a 404 for it fails the check.
 
 The first release through this script: record the live version first (`npx wrangler
 deployments list` in `deploy/cloudflare/`); it serves the tree of 8de9946, the last build

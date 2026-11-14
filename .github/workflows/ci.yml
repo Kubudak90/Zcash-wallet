@@ -396,6 +396,29 @@ jobs:
               echo "$path is a listed engine ($size bytes)"
             fi
           done < <(find dist -type f -size +26214400c -print0)
+      # The security contact (audit 2026-11-14, L13; RFC 9116). Vite copies public/.well-known/
+      # into dist/; the release upload keeps it with include-hidden-files, and the attest job
+      # checks that it arrived. An Expires 30 days away or less fails here, so it is renewed
+      # (public/ and landing/public/, see SECURITY.md) before it lapses on the live site.
+      - name: dist/.well-known/security.txt is current
+        run: |
+          f=dist/.well-known/security.txt
+          [ -f "$f" ] || { echo "::error title=security.txt::$f is missing"; exit 1; }
+          grep -q -x -F 'Canonical: https://app.celariwallet.com/.well-known/security.txt' "$f" ||
+            { echo "::error title=security.txt::$f has no Canonical line for app.celariwallet.com"; exit 1; }
+          expires="$(sed -n 's/^Expires: //p' "$f")"
+          [ "$(printf '%s\n' "$expires" | grep -c .)" = 1 ] || { echo "::error title=security.txt::$f needs exactly one Expires"; exit 1; }
+          node -e '
+            const t = Date.parse(process.argv[1]);
+            const left = (t - Date.now()) / 86400000;
+            if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(process.argv[1]) || Number.isNaN(t)) {
+              console.log(`::error title=security.txt::Expires is not an RFC 3339 UTC time: ${process.argv[1]}`); process.exit(1);
+            }
+            if (left <= 30) {
+              console.log(`::error title=security.txt::Expires ${process.argv[1]} is ${Math.floor(left)} days away: renew public/ and landing/public/.well-known/security.txt (SECURITY.md)`); process.exit(1);
+            }
+            console.log(`security.txt expires on ${process.argv[1]}, in ${Math.floor(left)} days`);
+          ' "$expires"
 
       # The release artifact (audit 2026-11-14, H1.1). Right after the build, before any test
       # tooling runs, dist/ is copied out of the workspace and its hash list is written next
