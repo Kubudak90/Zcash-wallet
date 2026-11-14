@@ -145,6 +145,49 @@ export const tr: Record<MessageKey, string> = {
     'Celari bu cüzdanın görüntüleme anahtarının saklanma biçimini güncelledi. Bunu yalnızca bir kez görürsün, o da cüzdan {date} öncesinde Celari’ye eklendiyse ve o günden beri açılmadıysa. Bu cüzdanı bu tarayıcıda {date} sonrasında açtıysan biri onu değiştirmiş olabilir: Al ekranındaki adresi daha önce kullandığın bir adresle karşılaştır ya da cüzdanı silip kendi görüntüleme anahtarınla yeniden ekle.',
   'upgrade.vaultV1Dismiss': 'Anladım',
 
+  // İsteğe bağlı onarım taraması (denetim 2026-11-14, REPAIR): öneri, onayı ve ardından gelen tarama.
+  'repair.offer.conflict':
+    'Celari bu cüzdanı eşitleyemiyor: kaydettiği zincir verileri sunucunun bildirdikleriyle uyuşmuyor, bu yüzden her eşitleme başarısız oluyor. Paran güvende. Cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltir.',
+  'repair.offer.range':
+    'Bu cüzdanın kayıtlı verilerinde geçerli hiçbir Zcash zincirinde bulunamayacak tutarlar var; bu yüzden Celari bakiyeyi hesaplayamıyor ve kayıtlı cüzdanın üzerine hiçbir şey kaydetmiyor. Paran güvende. Cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltir.',
+  'repair.offer.summary':
+    'Celari bu cüzdanın bakiyesini kayıtlı verilerinden hesaplayamıyor; bu yüzden bakiye gösterilmiyor ve Celari bunu yapabilene kadar kayıtlı cüzdanın üzerine hiçbir şey kaydetmiyor. Paran güvende. Cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltebilir.',
+  'repair.offer.stuck':
+    'Eşitleme 30 dakikadan uzun süredir aynı hatayla başarısız oluyor ve hiç ilerlemiyor. Çoğu zaman neden sunucudur: önce Ayarlar’dan güvendiğin başka bir sunucu seç. Eşitleme orada da başarısız olursa cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltebilir. Paran güvende.',
+  'repair.openSettings': 'Ayarları aç',
+  'repair.open': 'Bu cüzdanı onar…',
+  'repair.confirmTitle': 'Bu cüzdan onarılsın mı?',
+  'repair.confirmIntro':
+    'Celari bu cüzdan için zinciri {height}. bloktan itibaren yeniden tarayacak. Sen onaylayana kadar hiçbir şey değişmez.',
+  'repair.kept':
+    'Korunur: hesapların ve adreslerin, gönderdiğin ödemeler ve notları, bu cüzdanın oluşturduğu geçmiş.',
+  'repair.dropped':
+    'Silinir ve taramayla yeniden oluşturulur: aldığın ödemeler ve bakiyelerin, bir de sunucunun bildirdiği şeffaf paran.',
+  'repair.balance':
+    'Bakiyen önce sıfır görünür, tarama ilerledikçe tamamlanır. Şeffaf paran ilk eşitlemede geri gelir.',
+  'repair.duration':
+    'Tarama {height}. bloktan başlar ve eski bir cüzdanda bir saati aşabilir. Yalnızca Celari’nin kilidi açıkken ilerler.',
+  'repair.spending': 'Gönderme ve gizliye aktarma, tarama bitene kadar bekler.',
+  'repair.copy': 'Cüzdan verilerinin şimdiki hâlinin bir kopyası, tarama bitene kadar bu tarayıcıda saklanır.',
+  'repair.confirm': 'Onar ve yeniden tara',
+  'repair.running': 'Onarılıyor…',
+  'repair.failed': 'Cüzdan onarılmadı. Hiçbir şey değiştirilmedi: cüzdan eskisi gibi duruyor.',
+  'repair.rescanning':
+    'Bu cüzdan onarıldı ve {height}. bloktan itibaren yeniden taranıyor. Bakiyen önce sıfır görünür, tarama ilerledikçe tamamlanır; şeffaf paran ilk eşitlemede geri gelir. Gönderme ve gizliye aktarma tarama bitene kadar bekler. Tarama yalnızca Celari’nin kilidi açıkken ilerler: cüzdan kilitlendiğinde ({minutes} dakika işlem yapılmayınca ya da sekme 1 dakika arka planda kalınca) durur, kilidi açınca devam eder. Paran güvende.',
+  'repair.rescanningView':
+    'Bu cüzdan onarıldı ve {height}. bloktan itibaren yeniden taranıyor. Bakiye önce sıfır görünür, tarama ilerledikçe tamamlanır; şeffaf para ilk eşitlemede geri gelir. Tarama yalnızca Celari’nin kilidi açıkken ilerler: cüzdan kilitlendiğinde ({minutes} dakika işlem yapılmayınca ya da sekme 1 dakika arka planda kalınca) durur, kilidi açınca devam eder.',
+  'repair.rescanningLocked':
+    'Bu cüzdan onarıldı ve başlangıç bloğundan itibaren yeniden taranıyor. Tarama cüzdan açıkken sürer. Paran güvende.',
+  'repair.spendWait': 'Cüzdan onarımdan sonra yeniden taranıyor. Tarama bitince devam edebilirsin.',
+  'repair.unlock.conflict': 'Celari bu cüzdanın kayıtlı verilerini açamıyor: içindeki zincir kayıtları birbiriyle çelişiyor.',
+  'repair.unlock.range':
+    'Celari bu cüzdanın kayıtlı verilerini açamıyor: içinde geçerli hiçbir Zcash zincirinde bulunamayacak tutarlar var.',
+  'repair.unlockConsent':
+    'Celari bunu onarabilir: verileri cüzdanla birlikte saklanan kurtarma kelimelerinden yeniden oluşturup zinciri {height}. bloktan itibaren yeniden tarar; bu bir saati aşabilir. Hesapların kalır; ödemeler, bakiyeler ve geçmiş, tarama onları buldukça geri gelir. Bakiye önce sıfır görünür, şeffaf paran ilk eşitlemede geri gelir; gönderme ve gizliye aktarma tarama bitene kadar bekler. Kayıtlı verilerin şimdiki hâlinin bir kopyası o zamana kadar bu tarayıcıda saklanır. Bunu beklemiyorsan biri bu cüzdanı değiştirmiş olabilir: onarma; cüzdanı silip kendi kurtarma kelimelerinle yeniden yükle. Onarmak için şifreni tekrar gir.',
+  'repair.unlockConsentView':
+    'Celari bunu onarabilir: verileri cüzdanla birlikte saklanan görüntüleme anahtarından yeniden oluşturup zinciri {height}. bloktan itibaren yeniden tarar; bu bir saati aşabilir. Hesapların kalır; ödemeler, bakiyeler ve geçmiş, tarama onları buldukça geri gelir. Bakiye önce sıfır görünür, şeffaf para ilk eşitlemede geri gelir. Kayıtlı verilerin şimdiki hâlinin bir kopyası tarama bitene kadar bu tarayıcıda saklanır. Bunu beklemiyorsan biri bu cüzdanı değiştirmiş olabilir: onarma; cüzdanı silip kendi görüntüleme anahtarınla yeniden ekle. Onarmak için şifreni tekrar gir.',
+  'repair.unlockButton': 'Onar ve aç',
+
   'nav.home': 'Bakiye',
   'nav.receive': 'Al',
   'nav.send': 'Gönder',

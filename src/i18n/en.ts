@@ -143,6 +143,49 @@ export const en = {
     'Celari updated how this wallet’s viewing key is stored. You see this once, only if the wallet was added to Celari before {date} and has not been opened since. If you have opened this wallet in this browser after {date}, someone may have replaced it: compare the Receive address with one you used before, or remove the wallet and add it again with your own viewing key.',
   'upgrade.vaultV1Dismiss': 'Understood',
 
+  // The opt-in repair rescan (audit 2026-11-14, REPAIR): the offer, its confirmation, the rescan after it.
+  'repair.offer.conflict':
+    'Celari cannot sync this wallet: the chain data it has saved does not match what the server reports, so every sync fails. Your funds are safe. Repairing the wallet scans it again, which fixes this.',
+  'repair.offer.range':
+    'This wallet’s saved data holds amounts that no valid Zcash chain contains, so Celari cannot work out the balance and saves nothing over the stored wallet. Your funds are safe. Repairing the wallet scans it again, which fixes this.',
+  'repair.offer.summary':
+    'Celari cannot work out this wallet’s balance from its saved data, so the balance is not shown, and Celari saves nothing over the stored wallet until it can. Your funds are safe. Repairing the wallet scans it again, which may fix this.',
+  'repair.offer.stuck':
+    'Syncing has failed the same way for more than 30 minutes without getting any further. Often the server is the cause: first choose another server you trust in Settings. If the sync still fails there, repairing the wallet scans it again, which may fix this. Your funds are safe.',
+  'repair.openSettings': 'Open Settings',
+  'repair.open': 'Repair this wallet…',
+  'repair.confirmTitle': 'Repair this wallet?',
+  'repair.confirmIntro':
+    'Celari will scan the chain for this wallet again, from block {height}. Nothing changes until you confirm.',
+  'repair.kept':
+    'Kept: your accounts and addresses, the payments you sent with their memos, and the history this wallet has built.',
+  'repair.dropped':
+    'Dropped, and rebuilt by the rescan: the payments you received and your balances, and the transparent funds the server reported.',
+  'repair.balance':
+    'Your balance reads zero at first and fills in as the rescan goes on. Transparent funds come back with the first sync.',
+  'repair.duration':
+    'The rescan starts at block {height} and can take an hour or more for an older wallet. It runs only while Celari is unlocked.',
+  'repair.spending': 'Sending and shielding wait until the rescan is done.',
+  'repair.copy': 'A copy of the wallet’s data as it is now stays in this browser until the rescan is done.',
+  'repair.confirm': 'Repair and rescan',
+  'repair.running': 'Repairing…',
+  'repair.failed': 'The wallet was not repaired. Nothing was changed: it is as it was before.',
+  'repair.rescanning':
+    'This wallet was repaired and is being scanned again from block {height}. Your balance reads zero at first and fills in as the rescan goes on; transparent funds come back with the first sync. Sending and shielding wait until the rescan is done. It runs only while Celari is unlocked: it pauses whenever the wallet locks (after {minutes} minutes without activity, or 1 minute in a background tab) and goes on when you unlock. Your funds are safe.',
+  'repair.rescanningView':
+    'This wallet was repaired and is being scanned again from block {height}. The balance reads zero at first and fills in as the rescan goes on; transparent funds come back with the first sync. It runs only while Celari is unlocked: it pauses whenever the wallet locks (after {minutes} minutes without activity, or 1 minute in a background tab) and goes on when you unlock.',
+  'repair.rescanningLocked':
+    'This wallet was repaired and is being scanned again from its starting block. The rescan goes on while the wallet is unlocked. Your funds are safe.',
+  'repair.spendWait': 'The wallet is being scanned again after a repair. You can continue once the rescan is done.',
+  'repair.unlock.conflict': 'Celari cannot open this wallet’s saved data: its record of the chain contradicts itself.',
+  'repair.unlock.range':
+    'Celari cannot open this wallet’s saved data: it holds amounts that no valid Zcash chain contains.',
+  'repair.unlockConsent':
+    'Celari can repair it: rebuild the data from the recovery phrase stored with the wallet and scan the chain again from block {height}, which can take an hour or more. Your accounts stay; payments, balances and history come back as the rescan finds them. The balance reads zero at first, transparent funds come back with the first sync, and sending and shielding wait until the rescan is done. A copy of the saved data as it is now stays in this browser until then. If you did not expect this, someone may have replaced this wallet: do not repair it; remove it and restore it from your own recovery phrase. To repair, enter your password again.',
+  'repair.unlockConsentView':
+    'Celari can repair it: rebuild the data from the viewing key stored with the wallet and scan the chain again from block {height}, which can take an hour or more. Your accounts stay; payments, balances and history come back as the rescan finds them. The balance reads zero at first, and transparent funds come back with the first sync. A copy of the saved data as it is now stays in this browser until the rescan is done. If you did not expect this, someone may have replaced this wallet: do not repair it; remove it and add it again with your own viewing key. To repair, enter your password again.',
+  'repair.unlockButton': 'Repair and open',
+
   'nav.home': 'Balance',
   'nav.receive': 'Receive',
   'nav.send': 'Send',

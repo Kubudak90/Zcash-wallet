@@ -110,6 +110,21 @@ describe('FakeEngine.repair', () => {
   });
 });
 
+describe('FakeEngine open (knob openRefused)', () => {
+  it('refuses a stored database with the engine\'s coded error, and still opens a fresh one', async () => {
+    const { engine } = await wallet();
+    const db = await engine.exportDb();
+    setKnobs({ openRefused: 'ValueOutOfRange' });
+    const e = await new FakeEngine().open(db).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(RepairableWalletError);
+    expect(e).toMatchObject({ code: 'ValueOutOfRange' });
+    // What a rebuild from the secret opens.
+    const fresh = await wallet();
+    expect(fresh.id).toBe(0);
+    expect(fresh.repair).not.toHaveBeenCalled();
+  });
+});
+
 describe('FakeEngine address check', () => {
   it('refuses to hand out addresses with AddressMismatchError (knob addressMismatch)', async () => {
     const { engine, id } = await wallet();

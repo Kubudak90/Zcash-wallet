@@ -16,7 +16,7 @@ import { vi, type Mock } from 'vitest';
 import type { Addresses, NetworkStatus, Summary, ZcashEngine } from '../../../src/engine/types';
 import { syntheticUfvk } from './ufvk';
 import { defaultSettings, mergeSettings, sanitizeSettings, settingsAfterWipe, type Settings } from '../../../src/lib/settings';
-import type { SealedSlot, WalletMeta, storage as realStorage } from '../../../src/lib/storage';
+import type { RepairBackup, SealedSlot, WalletMeta, storage as realStorage } from '../../../src/lib/storage';
 import { createVault, encryptDb, type EncryptedBlob, type DbKey, type Secret, type VaultRecord, type VaultVersion } from '../../../src/lib/vault';
 
 /** A low PBKDF2 iteration count keeps unlocking fast; production uses KDF_ITERATIONS. */
@@ -37,10 +37,12 @@ export const STUB_TIP = 3_533_800;
 
 // --- storage ------------------------------------------------------------------------
 
-/** What the stored keys hold, by key ('vault', 'meta', 'db', 'db-legacy', 'settings'). */
+/** What the stored keys hold, by key ('vault', 'meta', 'db', 'db-legacy', 'db-repair-backup', 'settings'). */
 export const memory = new Map<string, unknown>();
 /** Every write the mocked storage made, by method name, in order. */
 export const writes: string[] = [];
+/** Set to make the next call of that write throw before it changes anything, as a transaction that aborts does. */
+export const failNext = { saveRepair: false };
 
 // storage.ts's SEALED_SLOTS: a value import would resolve to this mock itself.
 const SEALED_SLOTS: readonly SealedSlot[] = ['db', 'db-legacy', 'db-repair-backup'];
@@ -69,6 +71,7 @@ export const memoryStorage = {
     memory.set('meta', clone(meta));
     memory.set('db', clone(db));
     memory.delete('db-legacy');
+    memory.delete('db-repair-backup');
   },
   upgradeVault: async (next: VaultRecord) => {
     if (read<VaultRecord>('vault')?.kdf.salt !== next.kdf.salt) return false;
@@ -97,6 +100,35 @@ export const memoryStorage = {
     for (const slot of slots) memory.set(slot, clone(blobs[slot]));
     return true;
   },
+  saveRepair: async (db: EncryptedBlob, before: EncryptedBlob, salt: string, accountId: number) => {
+    if (read<VaultRecord>('vault')?.kdf.salt !== salt) return false;
+    if (failNext.saveRepair) {
+      failNext.saveRepair = false;
+      throw new Error('the browser refused the write (quota)');
+    }
+    writes.push('saveRepair');
+    memory.set('db', clone(db));
+    if (read<Partial<RepairBackup>>('db-repair-backup')?.salt !== salt) {
+      memory.set('db-repair-backup', { salt, iv: before.iv, ct: before.ct });
+    }
+    const meta = read<WalletMeta>('meta');
+    if (meta !== undefined && meta.accountId !== accountId) memory.set('meta', { ...meta, accountId });
+    return true;
+  },
+  getRepairBackup: async () => read<Partial<RepairBackup>>('db-repair-backup'),
+  dropRepairBackup: async (salt: string) => {
+    if (read<Partial<RepairBackup>>('db-repair-backup')?.salt !== salt) return;
+    writes.push('dropRepairBackup');
+    memory.delete('db-repair-backup');
+  },
+  pruneRepairBackup: async () => {
+    const kept = read<Partial<RepairBackup>>('db-repair-backup');
+    if (kept === undefined) return false;
+    if (kept.salt === read<VaultRecord>('vault')?.kdf.salt) return true;
+    writes.push('pruneRepairBackup');
+    memory.delete('db-repair-backup');
+    return false;
+  },
   getSealedBlobs: async () =>
     Object.fromEntries(SEALED_SLOTS.filter((slot) => memory.has(slot)).map((slot) => [slot, read<unknown>(slot)])),
   getLegacyDb: async () => read<EncryptedBlob>('db-legacy'),
@@ -117,7 +149,7 @@ export const memoryStorage = {
     const vault = read<VaultRecord>('vault');
     if (vault !== undefined && vault.kdf.salt !== salt) return false;
     writes.push('wipeWallet');
-    for (const key of ['vault', 'meta', 'db', 'db-legacy']) memory.delete(key);
+    for (const key of ['vault', 'meta', 'db', 'db-legacy', 'db-repair-backup']) memory.delete(key);
     if (memory.has('settings')) memory.set('settings', settingsAfterWipe(read<unknown>('settings')));
     return true;
   },
@@ -136,7 +168,10 @@ export function testSettings(): Settings {
 // --- engine -----------------------------------------------------------------------------
 
 /** A ZcashEngine whose every method is a vi.fn with an answer an honest, synced wallet gives. */
-export type StubEngine = { [K in keyof ZcashEngine]-?: ZcashEngine[K] extends (...a: infer A) => infer R ? Mock<(...a: A) => R> : ZcashEngine[K] };
+export type StubEngine = {
+  // NonNullable: the engine's optional methods (repair, accountViewingKeys, ...) are mocks too once a test sets them.
+  [K in keyof ZcashEngine]-?: NonNullable<ZcashEngine[K]> extends (...a: infer A) => infer R ? Mock<(...a: A) => R> : ZcashEngine[K];
+};
 
 export const DB_BYTES = new Uint8Array([1, 2, 3, 4]);
 
@@ -272,6 +307,7 @@ export interface Harness extends BrowserStubs {
 export function setupController(overrides: Parameters<typeof stubEngine>[0] = {}): Harness {
   memory.clear();
   writes.length = 0;
+  failNext.saveRepair = false;
   const browser = stubBrowser();
   currentEngine = stubEngine(overrides);
   return { ...browser, engine: currentEngine };

@@ -23,6 +23,15 @@ const LEGACY_DB = 'db-legacy';
 export const SEALED_SLOTS = ['db', LEGACY_DB, 'db-repair-backup'] as const;
 export type SealedSlot = (typeof SEALED_SLOTS)[number];
 
+/**
+ * The wallet database as it was before an opt-in repair rescan (audit 2026-11-14, REPAIR), kept
+ * until a pass that reaches the tip has been saved. Sealed like 'db', with the salt of the vault
+ * it belongs to, so a copy left by a removed wallet can be told apart and dropped. A key of its
+ * own, which builds before the repair (8de9946) never read: they leave it alone.
+ */
+const REPAIR_BACKUP = 'db-repair-backup' satisfies SealedSlot;
+export type RepairBackup = EncryptedBlob & { salt: string };
+
 export type WalletKind = 'seed' | 'view';
 
 export interface WalletMeta {
@@ -133,6 +142,9 @@ export const storage = {
       s.put(meta, 'meta');
       s.put(db, 'db');
       s.delete(LEGACY_DB);
+      // An earlier wallet's repair copy, if one stayed behind (a build that did not know the key
+      // removed that wallet): never kept next to another wallet.
+      s.delete(REPAIR_BACKUP);
     }),
 
   /**
@@ -185,6 +197,51 @@ export const storage = {
       for (const slot of slots) s.put(blobs[slot], slot);
       return true;
     }, SEALED_SLOTS),
+
+  /**
+   * An opt-in repair (audit 2026-11-14, REPAIR): the repaired database replaces the stored one,
+   * `before` (the database as it was, sealed under the same key) is kept as the repair copy, and
+   * the metadata names `accountId` (a repaired database has no summary until its next pass, so
+   * the engine cannot name the account on reopening). One transaction, only while the stored
+   * vault is the one `salt` belongs to: true once written; false, writing nothing, otherwise. A
+   * repair copy of this vault that is there already stays: it is the original, from before an
+   * earlier repair whose rescan has not reached the tip.
+   */
+  saveRepair: (db: EncryptedBlob, before: EncryptedBlob, salt: string, accountId: number) =>
+    readThenWrite(({ vault, meta, extra }, s) => {
+      if (vault?.kdf.salt !== salt) return false;
+      s.put(db, 'db');
+      const kept = extra[REPAIR_BACKUP] as Partial<RepairBackup> | undefined;
+      if (kept?.salt !== salt) s.put({ salt, iv: before.iv, ct: before.ct } satisfies RepairBackup, REPAIR_BACKUP);
+      if (meta !== undefined && meta.accountId !== accountId) s.put({ ...meta, accountId }, 'meta');
+      return true;
+    }, [REPAIR_BACKUP]),
+
+  /** The repair copy, as stored (unchecked). */
+  getRepairBackup: () => get<Partial<RepairBackup>>(REPAIR_BACKUP, store),
+
+  /**
+   * Drops the repair copy of the vault with `salt`: the rescan after the repair reached the tip
+   * and is saved. A copy of another vault is not this page's to drop (pruneRepairBackup does).
+   */
+  dropRepairBackup: (salt: string) =>
+    readThenWrite(({ extra }, s) => {
+      if ((extra[REPAIR_BACKUP] as Partial<RepairBackup> | undefined)?.salt === salt) s.delete(REPAIR_BACKUP);
+    }, [REPAIR_BACKUP]),
+
+  /**
+   * At boot: drops a repair copy that is not the stored vault's (its wallet was removed by a
+   * build that did not know the key, e.g. after a rollback), in one transaction. True when a
+   * copy of the stored vault stays: its rescan has not reached the tip yet.
+   */
+  pruneRepairBackup: () =>
+    readThenWrite(({ vault, extra }, s) => {
+      const kept = extra[REPAIR_BACKUP] as Partial<RepairBackup> | undefined;
+      if (kept === undefined) return false;
+      if (vault !== undefined && kept?.salt === vault.kdf.salt) return true;
+      s.delete(REPAIR_BACKUP);
+      return false;
+    }, [REPAIR_BACKUP]),
 
   /** What the sealed slots hold now, as stored (unchecked). */
   async getSealedBlobs(): Promise<Partial<Record<SealedSlot, unknown>>> {
@@ -240,7 +297,7 @@ export const storage = {
   wipeWallet: (salt: string | null) =>
     readThenWrite(({ vault, settings }, s) => {
       if (vault !== undefined && vault.kdf.salt !== salt) return false;
-      for (const key of ['vault', 'meta', 'db', LEGACY_DB]) s.delete(key);
+      for (const key of ['vault', 'meta', 'db', LEGACY_DB, REPAIR_BACKUP]) s.delete(key);
       // Nothing stored means the defaults already.
       if (settings !== undefined) s.put(settingsAfterWipe(settings), 'settings');
       return true;
