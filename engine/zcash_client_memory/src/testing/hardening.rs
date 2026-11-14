@@ -694,8 +694,21 @@ pub(super) mod over_range_notes {
         value: u64,
         nf_byte: u8,
     ) -> NoteId {
+        let txid = db.received_notes.get(&template).expect("the template note").txid();
+        inject_into(db, template, txid, 40 + u16::from(nf_byte), value, nf_byte)
+    }
+
+    /// As [`inject`], with the note stored as output `index` of transaction `txid`.
+    pub(in crate::testing) fn inject_into<P: zcash_protocol::consensus::Parameters>(
+        db: &mut MemoryWalletDb<P>,
+        template: NoteId,
+        txid: zcash_primitives::transaction::TxId,
+        index: u16,
+        value: u64,
+        nf_byte: u8,
+    ) -> NoteId {
         let t = db.received_notes.get(&template).cloned().expect("the template note");
-        let note_id = NoteId::new(t.txid(), t.pool(), 40 + u16::from(nf_byte));
+        let note_id = NoteId::new(txid, t.pool(), index);
         let nf = match t.pool() {
             ShieldedPool::Sapling => Nullifier::Sapling(sapling::Nullifier([nf_byte; 32])),
             ShieldedPool::Orchard => Nullifier::Orchard(orchard_nf(nf_byte)),
@@ -1301,4 +1314,905 @@ fn audit_m9_put_blocks_conflict_has_code() {
     let mut after = vec![];
     st.wallet().encode(&mut after).unwrap();
     assert!(after == before, "the failed pass stored nothing");
+}
+
+/// The repair rescan (audit 2026-11-14, REPAIR; reviewers R2, R3, R4, R6). `reset_for_rescan`
+/// is what the app runs when the user accepts a repair offer (codes TreeConflict and
+/// ValueOutOfRange): it discards what came from the chain or from the server's word alone and
+/// queues a rescan from the birthday, keeping what only the wallet knows (the transactions it
+/// built, sent outputs, memos, addresses). Nothing else calls it.
+#[allow(deprecated)] // zcash_client_backend::zip321: the engine has no direct zip321 dependency.
+pub(super) mod repair {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::convert::Infallible;
+    use std::num::NonZeroU8;
+
+    use ::transparent::{
+        address::TransparentAddress,
+        bundle::{OutPoint, TxOut},
+        keys::TransparentKeyScope,
+    };
+    use incrementalmerkletree::{Hashable, Level, frontier::Frontier};
+    use shardtree::{ShardTree, store::{ShardStore, memory::MemoryShardStore}};
+    use zcash_client_backend::{
+        data_api::{
+            Account as _, InputSource, TransactionDataRequest, TransactionStatus,
+            WalletCommitmentTrees, WalletRead, WalletTest, WalletWrite,
+            chain::{ChainState, CommitmentTreeRoot, error::Error as ChainError},
+            ll::LowLevelWalletWrite,
+            locking::LockFilter,
+            scanning::ScanPriority,
+            testing::{
+                AddressType, InitialChainState, TestBuilder, TestState, pool::ShieldedPoolTester,
+                sapling::SaplingPoolTester, single_output_change_strategy,
+            },
+            wallet::{
+                ConfirmationsPolicy, TargetHeight, decrypt_and_store_transaction,
+                input_selection::GreedyInputSelector,
+            },
+        },
+        fees::StandardFeeRule,
+        wallet::{NoteId, OvkPolicy, WalletTransparentOutput},
+        zip321::{Payment, TransactionRequest},
+    };
+    use zcash_keys::keys::UnifiedAddressRequest;
+    use zcash_primitives::{
+        block::BlockHash,
+        transaction::{Transaction, TransactionData, TxId, TxVersion},
+    };
+    use zcash_protocol::{
+        ShieldedPool,
+        consensus::{BranchId, NetworkUpgrade, Parameters},
+        local_consensus::LocalNetwork,
+        value::{MAX_MONEY, Zatoshis},
+    };
+
+    use super::*;
+    use super::funded::funded_wallet;
+    use super::over_range_notes::{inject, inject_into};
+    use crate::{
+        AccountId, ReceivedNote, RescanReset, SentOutput, SentOutputId, TransactionEntry,
+        types::memory_wallet::PoolTree,
+    };
+
+    type St = TestState<crate::MemBlockCache, MemoryWalletDb<LocalNetwork>, LocalNetwork>;
+
+    fn encoded<P: Parameters>(db: &MemoryWalletDb<P>) -> Vec<u8> {
+        let mut bytes = vec![];
+        db.encode(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// The wallet writes as serialization format version 1, and that blob decodes (with the
+    /// decoder every build shares: `serialization.rs` is not touched by the repair) to a
+    /// wallet that writes the same bytes. Returns the decoded wallet.
+    fn assert_writes_v1<P: Parameters + Clone>(db: &MemoryWalletDb<P>) -> MemoryWalletDb<P> {
+        let bytes = encoded(db);
+        assert_eq!(FORMAT_VERSION, 1, "the stored format version stays 1");
+        assert_eq!(bytes[16..20], 1u32.to_le_bytes(), "the blob says format version 1");
+        let decoded = MemoryWalletDb::decode_new(&bytes, db.params().clone(), PRUNING_DEPTH as usize)
+            .expect("the repaired blob decodes");
+        assert!(encoded(&decoded) == bytes, "the repaired blob re-encodes byte for byte");
+        decoded
+    }
+
+    fn tree_is_empty<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+        pool: &PoolTree<ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>, H>,
+    ) -> bool
+    where
+        H: Hashable + Clone + PartialEq,
+    {
+        let store = pool.tree.store();
+        pool.subtrees.is_empty()
+            && store.get_shard_roots().unwrap().is_empty()
+            && store.get_cap().unwrap().is_empty()
+            && store.checkpoint_count().unwrap() == 0
+    }
+
+    /// What `reset_for_rescan` discards in every wallet: trees, subtree roots, blocks, spend
+    /// maps, every mined height, every nullifier and tree position, every observation of an
+    /// unspent output.
+    fn assert_chain_state_discarded<P: Parameters>(db: &MemoryWalletDb<P>) {
+        assert!(tree_is_empty(&db.sapling), "the Sapling tree and its subtree roots");
+        assert!(tree_is_empty(&db.orchard), "the Orchard tree and its subtree roots");
+        assert!(tree_is_empty(&db.ironwood), "the Ironwood tree and its subtree roots");
+        assert!(db.blocks.is_empty(), "the scanned blocks");
+        assert_eq!(db.spend_maps.len(), (0, 0), "the spend maps");
+        for (txid, tx) in db.tx_table.iter() {
+            assert_eq!((tx.mined_height(), tx.block(), tx.tx_index()), (None, None, None), "{txid} is unmined");
+            if tx.created().is_none() {
+                assert_eq!(tx.expiry_height(), None, "{txid}: a foreign expiry height");
+                assert_eq!(tx.min_observed_height(), BlockHeight::from_u32(0), "{txid}: a foreign observation");
+            }
+        }
+        for rn in db.received_notes.iter() {
+            assert_eq!((rn.nullifier(), rn.commitment_tree_position()), (None, None), "{:?}", rn.note_id());
+            assert!(rn.value().is_some(), "{:?} is above MAX_MONEY", rn.note_id());
+        }
+        assert!(db.transparent.iter().all(|o| o.max_observed_unspent_height().is_none()));
+    }
+
+    /// The balances a user sees, under both confirmation policies the app uses.
+    fn balances<P: Parameters>(db: &MemoryWalletDb<P>) -> Vec<String> {
+        [ConfirmationsPolicy::MIN, ConfirmationsPolicy::default()]
+            .into_iter()
+            .map(|policy| {
+                let s = db.get_wallet_summary(policy).expect("a summary").expect("a chain tip");
+                format!(
+                    "{:?}; tip {:?}; fully scanned {:?}",
+                    s.account_balances(),
+                    s.chain_tip_height(),
+                    s.fully_scanned_height()
+                )
+            })
+            .collect()
+    }
+
+    /// The transaction history (the rows of zcash_client_sqlite's `v_transactions`).
+    fn history<P: Parameters>(db: &MemoryWalletDb<P>) -> BTreeMap<TxId, String> {
+        db.get_tx_history()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.txid(), format!("{t:?}")))
+            .collect()
+    }
+
+    /// What only the wallet knows, which no rescan gives back: its accounts and addresses,
+    /// the transactions it built, its sent outputs, the memos, change flags and recorded
+    /// spends of its notes, its locks and its retrieval requests.
+    #[derive(Debug, PartialEq)]
+    struct Kept {
+        accounts: String,
+        addresses: String,
+        sent: Vec<(SentOutputId, SentOutput)>,
+        /// Received notes without their nullifier and position.
+        notes: Vec<ReceivedNote>,
+        note_spends: Vec<(NoteId, BTreeSet<TxId>)>,
+        /// The transactions the wallet created, without their mined state.
+        created: Vec<TransactionEntry>,
+        /// The raw data and fee of every transaction.
+        raw_and_fee: Vec<(TxId, Option<Vec<u8>>, Option<Zatoshis>)>,
+        /// Transparent outputs with a recorded spend, and those spends.
+        spent_transparent: Vec<(OutPoint, TxOut, BTreeSet<TxId>)>,
+        locks: String,
+        retrieval: String,
+    }
+
+    fn kept<P: Parameters>(db: &MemoryWalletDb<P>) -> Kept {
+        Kept {
+            accounts: format!("{:?}", db.accounts),
+            addresses: format!("{:?}", db.addresses),
+            sent: db.sent_notes.iter().map(|(id, o)| (*id, o.clone())).collect(),
+            notes: db
+                .received_notes
+                .iter()
+                .cloned()
+                .map(|mut rn| {
+                    (rn.nf, rn.commitment_tree_position) = (None, None);
+                    rn
+                })
+                .collect(),
+            note_spends: db.received_notes.all_spends().map(|(id, txs)| (*id, txs.clone())).collect(),
+            created: db
+                .tx_table
+                .iter()
+                .filter(|(_, tx)| tx.created().is_some())
+                .map(|(_, tx)| {
+                    let mut tx = tx.clone();
+                    (tx.block, tx.mined_height, tx.tx_index) = (None, None, None);
+                    tx
+                })
+                .collect(),
+            raw_and_fee: db
+                .tx_table
+                .iter()
+                .map(|(txid, tx)| (*txid, tx.raw().map(<[u8]>::to_vec), tx.fee()))
+                .collect(),
+            spent_transparent: db
+                .transparent
+                .iter()
+                .filter_map(|o| {
+                    let spends: BTreeSet<TxId> = db.transparent.spends_of(o.outpoint()).copied().collect();
+                    (!spends.is_empty()).then(|| (o.outpoint().clone(), o.txout().clone(), spends))
+                })
+                .collect(),
+            locks: format!("{:?}", db.output_locks),
+            retrieval: format!("{:?}", db.tx_retrieval_queue),
+        }
+    }
+
+    /// `after` holds everything `before` held, field by field (so that a failure names the
+    /// field). Transactions may be fewer: the repair removes those nothing refers to.
+    fn assert_kept(after: &Kept, before: &Kept) {
+        assert_eq!(after.accounts, before.accounts, "accounts");
+        assert_eq!(after.addresses, before.addresses, "addresses");
+        assert_eq!(after.sent, before.sent, "sent outputs");
+        assert_eq!(after.notes, before.notes, "received notes");
+        assert_eq!(after.note_spends, before.note_spends, "note spends");
+        assert_eq!(after.created, before.created, "transactions the wallet created");
+        for row in &after.raw_and_fee {
+            assert!(before.raw_and_fee.contains(row), "raw data and fee of {}", row.0);
+        }
+        assert_eq!(after.spent_transparent, before.spent_transparent, "spent transparent outputs");
+        assert_eq!(after.locks, before.locks, "output locks");
+        assert_eq!(after.retrieval, before.retrieval, "retrieval requests");
+    }
+
+    /// Whether the wallet created the transaction (it holds its creation time).
+    fn created_by_wallet<P: Parameters>(db: &MemoryWalletDb<P>, txid: &TxId) -> bool {
+        db.tx_table.get(txid).is_some_and(|tx| tx.created().is_some())
+    }
+
+    /// The transparent outputs a repair drops: those with no recorded spend that the wallet
+    /// did not create.
+    fn droppable_outputs<P: Parameters>(db: &MemoryWalletDb<P>) -> Vec<OutPoint> {
+        db.transparent
+            .iter()
+            .filter(|o| db.transparent.spends_of(o.outpoint()).next().is_none())
+            .filter(|o| !created_by_wallet(db, o.outpoint().txid()))
+            .map(|o| o.outpoint().clone())
+            .collect()
+    }
+
+    /// The UTXO query response row for an output the wallet holds (as the server reports an
+    /// unspent output again).
+    fn utxo_row<P: Parameters>(db: &MemoryWalletDb<P>, outpoint: &OutPoint) -> WalletTransparentOutput<AccountId> {
+        let o = db.transparent.get(outpoint).expect("a stored output");
+        WalletTransparentOutput::from_parts(
+            outpoint.clone(),
+            o.txout().clone(),
+            db.tx_table.get(outpoint.txid()).and_then(|tx| tx.mined_height()),
+            Some(o.account_id()),
+            o.key_scope(),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Scans the cached blocks from `from` to `tip` as a sync pass does: the part from
+    /// `split` first (the chain tip range), then the rest.
+    fn rescan(st: &mut St, from: BlockHeight, split: BlockHeight, tip: BlockHeight) {
+        st.scan_cached_blocks(split, (tip - split + 1) as usize);
+        st.scan_cached_blocks(from, (split - from) as usize);
+    }
+
+    /// Reviewer R4: the funded wallet (received notes in all three pools, memos, change, a
+    /// mined wallet-created spend with sent outputs, a shielded transparent output, an
+    /// unspent one, an unmined send, a lock), repaired and rescanned from the same blocks,
+    /// with the server reporting the unspent output again, is the wallet it was: the same
+    /// balances, the same notes with the same positions and nullifiers, the same sent
+    /// outputs, memos, addresses and history. In between, nothing is spendable.
+    #[test]
+    fn audit_repair_funded_wallet_restores_same_state() {
+        let mut st = funded_wallet();
+        // Blocks on top, so that every note has the confirmations either policy asks for.
+        st.generate_and_scan_empty_blocks(12);
+        let account_id = st.test_account().unwrap().id();
+        let birthday = st.test_account().unwrap().birthday().height();
+        let tip = st.wallet().chain_tip_height().unwrap();
+        assert_eq!(st.wallet().max_scanned_height(), Some(tip));
+        funded::assert_holds_every_kind_of_row(st.wallet());
+
+        let before_balances = balances(st.wallet());
+        let before_history = history(st.wallet());
+        let before_kept = kept(st.wallet());
+        let before_notes: Vec<ReceivedNote> = st.wallet().received_notes.iter().cloned().collect();
+        let before_txs: BTreeMap<TxId, TransactionEntry> =
+            st.wallet().tx_table.iter().map(|(txid, tx)| (*txid, tx.clone())).collect();
+        let before_requests = st.wallet().transaction_data_requests().unwrap();
+        let before_transparent: Vec<(OutPoint, TxOut)> =
+            st.wallet().transparent.iter().map(|o| (o.outpoint().clone(), o.txout().clone())).collect();
+        // The unspent output a UTXO query reported: the repair drops it, the server reports
+        // it again.
+        let dropped = droppable_outputs(st.wallet());
+        assert_eq!(dropped.len(), 1);
+        let unspent = utxo_row(st.wallet(), &dropped[0]);
+        // The transparent output the wallet shielded: it has a recorded spend, so it stays.
+        let shielded_input = before_kept.spent_transparent[0].0.clone();
+
+        let reset = st.wallet_mut().reset_for_rescan().expect("the repair");
+        assert_eq!(
+            reset,
+            RescanReset {
+                rescan_from: birthday,
+                dropped_notes: 0,
+                dropped_transparent_outputs: 1,
+                dropped_transactions: 1,
+            }
+        );
+        {
+            let db = st.wallet();
+            assert_chain_state_discarded(db);
+            assert_eq!(
+                db.scan_queue.0,
+                vec![(birthday, tip + 1, ScanPriority::Historic)],
+                "everything from the birthday to the tip is queued"
+            );
+            assert_eq!(db.chain_tip_height(), Some(tip));
+            // What only the wallet knows is kept.
+            assert_kept(&kept(db), &before_kept);
+            assert!(db.transparent.get(&dropped[0]).is_none());
+            assert!(db.tx_table.get(dropped[0].txid()).is_none());
+            assert_eq!(db.transparent.iter().count(), 1);
+            assert_eq!(db.tx_table.iter().count(), before_txs.len() - 1);
+            // As for a wallet that has not synced yet, there is no summary until the next
+            // pass has put subtree roots or scanned a block (nothing to estimate the tree
+            // sizes from); it is not an error. Nothing is spendable until the rescan gives
+            // the notes their positions back.
+            for policy in [ConfirmationsPolicy::MIN, ConfirmationsPolicy::default()] {
+                assert!(matches!(db.get_wallet_summary(policy), Ok(None)));
+            }
+            for rn in db.received_notes.iter() {
+                let note = db
+                    .get_spendable_note(
+                        &rn.txid(),
+                        rn.pool(),
+                        u32::from(rn.output_index()),
+                        TargetHeight::from(tip + 1),
+                        LockFilter::Unfiltered,
+                    )
+                    .unwrap();
+                assert!(note.is_none(), "{:?} is not spendable during the rescan", rn.note_id());
+            }
+            // The status of the wallet's unmined transactions is asked again.
+            let requests = db.transaction_data_requests().unwrap();
+            for request in before_requests.iter().filter(|r| matches!(r, TransactionDataRequest::GetStatus(_))) {
+                assert!(requests.contains(request), "{request:?}");
+            }
+        }
+        // The repaired wallet is an ordinary version 1 blob, also half-way through.
+        assert_writes_v1(st.wallet());
+
+        // The next sync pass: the UTXO query from the birthday, then the blocks. And the
+        // pass after it, whose UTXO query finds the output's block scanned.
+        assert_eq!(st.wallet().utxo_query_height(account_id).unwrap(), birthday);
+        st.wallet_mut().update_chain_tip(tip).unwrap();
+        st.wallet_mut().put_received_transparent_utxo(&unspent).unwrap();
+        rescan(&mut st, birthday, birthday + 3, tip);
+        st.wallet_mut().update_chain_tip(tip).unwrap();
+        st.wallet_mut().put_received_transparent_utxo(&unspent).unwrap();
+
+        let db = st.wallet();
+        assert_eq!(balances(db), before_balances, "the same balances");
+        let after_notes: Vec<ReceivedNote> = db.received_notes.iter().cloned().collect();
+        assert_eq!(after_notes, before_notes, "the same notes, positions, nullifiers and memos");
+        assert_eq!(kept(db), before_kept);
+        assert_eq!(
+            db.transparent.iter().map(|o| (o.outpoint().clone(), o.txout().clone())).collect::<Vec<_>>(),
+            before_transparent,
+            "the same transparent outputs"
+        );
+        assert_eq!(db.transparent.iter().count(), 2, "the unspent output is back");
+        // Every transaction is mined where it was, except the one whose only output the
+        // wallet has spent: no honest UTXO query lists a spent output, so nothing reports
+        // its height again (reviewer R6: say so in the app).
+        let after_txs: BTreeMap<TxId, TransactionEntry> =
+            db.tx_table.iter().map(|(txid, tx)| (*txid, tx.clone())).collect();
+        assert_eq!(after_txs.keys().collect::<Vec<_>>(), before_txs.keys().collect::<Vec<_>>());
+        for (txid, before) in &before_txs {
+            let after = &after_txs[txid];
+            if txid == shielded_input.txid() {
+                assert!(before.mined_height().is_some());
+                assert_eq!((after.mined_height(), after.block()), (None, None), "{txid}");
+            } else {
+                assert_eq!(
+                    (after.mined_height(), after.block(), after.tx_index()),
+                    (before.mined_height(), before.block(), before.tx_index()),
+                    "{txid}"
+                );
+            }
+            if before.created().is_some() {
+                assert_eq!(after, before, "a transaction the wallet built is as it was: {txid}");
+            }
+        }
+        let after_history = history(db);
+        for (txid, before) in &before_history {
+            if txid != shielded_input.txid() {
+                assert_eq!(&after_history[txid], before, "the history row of {txid}");
+            }
+        }
+        assert_eq!(after_history.len(), before_history.len());
+        assert!(db.suggest_scan_ranges().unwrap().is_empty(), "the rescan is complete");
+        funded::assert_holds_every_kind_of_row(db);
+        assert_writes_v1(db);
+    }
+
+    /// The repair on the funded golden fixture (a blob as the live build wrote it): the
+    /// transactions the wallet built, their sent outputs and memos, the spent transparent
+    /// output and its spend, the notes with their memos, the lock and the retrieval requests
+    /// are kept, and the counts say what was dropped.
+    #[test]
+    fn audit_repair_keeps_wallet_created() {
+        let bytes = std::fs::read(golden_path(GOLDEN_FUNDED)).unwrap();
+        let before = reencode(&bytes, funded_network());
+        let mut db = reencode(&bytes, funded_network());
+        let droppable = droppable_outputs(&before);
+        assert_eq!(droppable.len(), 1);
+
+        let reset = db.reset_for_rescan().expect("the repair");
+        assert_eq!(
+            reset,
+            RescanReset {
+                rescan_from: before.wallet_birthday().unwrap(),
+                dropped_notes: 0,
+                dropped_transparent_outputs: 1,
+                dropped_transactions: 1,
+            }
+        );
+        assert_chain_state_discarded(&db);
+        assert_eq!(
+            row_counts(&db),
+            RowCounts {
+                received_notes: FUNDED_COUNTS.received_notes,
+                sent_outputs: FUNDED_COUNTS.sent_outputs,
+                transactions: FUNDED_COUNTS.transactions - 1,
+                transparent_outputs: FUNDED_COUNTS.transparent_outputs - 1,
+            }
+        );
+        let before_kept = kept(&before);
+        assert_kept(&kept(&db), &before_kept);
+        // The fixture holds each kind of row this test is about.
+        assert_eq!(before_kept.created.len(), 3, "the send, the shielding and the unmined send");
+        assert!(before_kept.created.iter().all(|tx| tx.raw().is_some() && tx.fee().is_some()));
+        assert!(before_kept.created.iter().all(|tx| tx.expiry_height().is_some_and(|h| u32::from(h) != 0)));
+        assert_eq!(before_kept.sent.len(), FUNDED_COUNTS.sent_outputs);
+        let has_memo = |m: Option<&zcash_protocol::memo::MemoBytes>| {
+            m.is_some_and(|m| *m != zcash_protocol::memo::MemoBytes::empty())
+        };
+        assert!(before_kept.sent.iter().any(|(_, o)| has_memo(o.memo())), "a sent memo");
+        assert!(before_kept.notes.iter().any(|rn| has_memo(rn.memo())), "a received memo");
+        assert_eq!(before_kept.spent_transparent.len(), 1, "the shielded transparent output");
+        assert!(!before_kept.note_spends.is_empty());
+        // The dropped rows: the unspent output a UTXO query reported, and its transaction.
+        assert!(db.transparent.get(&droppable[0]).is_none());
+        assert!(db.tx_table.get(droppable[0].txid()).is_none());
+        assert_writes_v1(&db);
+    }
+
+    /// The repaired wallet is an ordinary format version 1 blob for both golden fixtures (the
+    /// funded one and the mainnet one with its real trees and 1 913 subtree roots), which
+    /// themselves still decode and re-encode byte for byte; an older build decodes the
+    /// repaired blob with the same decoder and goes on rescanning from the queue it holds.
+    #[test]
+    fn audit_repair_blob_reencodes_v1() {
+        fn check<P: Parameters + Clone>(name: &str, params: P) {
+            let bytes = std::fs::read(golden_path(name)).unwrap();
+            // `reencode` asserts that the fixture decodes and writes back byte for byte.
+            let mut db = reencode(&bytes, params);
+            let birthday = db.wallet_birthday().unwrap();
+            let tip = db.chain_tip_height().unwrap();
+            let reset = db.reset_for_rescan().expect("the repair");
+            assert_eq!(reset.rescan_from, birthday, "{name}");
+            assert_chain_state_discarded(&db);
+
+            let decoded = assert_writes_v1(&db);
+            assert_chain_state_discarded(&decoded);
+            assert_eq!(decoded.scan_queue, db.scan_queue, "{name}");
+            assert_eq!(decoded.chain_tip_height(), Some(tip), "{name}");
+            // The queue: what was ignored below the birthday, then everything to the tip.
+            let queued: Vec<_> = decoded
+                .scan_queue
+                .iter()
+                .filter(|(_, _, p)| *p != ScanPriority::Ignored)
+                .copied()
+                .collect();
+            assert_eq!(queued, vec![(birthday, tip + 1, ScanPriority::Historic)], "{name}");
+            assert!(decoded.scan_queue.iter().all(|(_, end, p)| *p != ScanPriority::Ignored || *end <= birthday));
+            assert_eq!(
+                decoded.suggest_scan_ranges().unwrap().iter().map(|r| r.block_range().clone()).collect::<Vec<_>>(),
+                vec![birthday..tip + 1],
+                "{name}"
+            );
+            // No summary yet, as for a wallet that has not synced (not an error).
+            assert!(matches!(decoded.get_wallet_summary(ConfirmationsPolicy::default()), Ok(None)), "{name}");
+            assert_eq!(decoded.accounts.ids().count(), 1, "{name}");
+            // A second repair of a repaired wallet changes nothing.
+            let mut again = decoded;
+            let reset = again.reset_for_rescan().unwrap();
+            assert_eq!((reset.dropped_notes, reset.dropped_transparent_outputs, reset.dropped_transactions), (0, 0, 0));
+            assert!(encoded(&again) == encoded(&db), "{name}: a second repair changes nothing");
+        }
+        check(GOLDEN_FUNDED, funded_network());
+        check(GOLDEN_MAINNET, Network::MainNetwork);
+    }
+
+    /// All or nothing: a repair that fails leaves the wallet exactly as it was. A wallet
+    /// without an account has nothing to rescan; and a failure at the very last step (here a
+    /// scan queue entry that overlaps another, planted below the birthday) undoes the steps
+    /// before it.
+    #[test]
+    fn audit_repair_is_all_or_nothing() {
+        let mut empty = MemoryWalletDb::new(Network::MainNetwork, PRUNING_DEPTH as usize);
+        empty.update_chain_tip(BlockHeight::from_u32(3_000_000)).unwrap();
+        let before = encoded(&empty);
+        assert!(empty.reset_for_rescan().is_err(), "no account");
+        assert!(encoded(&empty) == before);
+
+        let bytes = std::fs::read(golden_path(GOLDEN_MAINNET)).unwrap();
+        let mut db = reencode(&bytes, Network::MainNetwork);
+        let birthday = db.wallet_birthday().unwrap();
+        assert!(
+            db.scan_queue.iter().any(|(start, end, p)| *p == ScanPriority::Ignored && *start < birthday && *end == birthday),
+            "the range below the birthday is ignored"
+        );
+        db.scan_queue.0.insert(0, (birthday - 10, birthday - 5, ScanPriority::Scanned));
+        let before = encoded(&db);
+        let before_counts = row_counts(&db);
+        let e = db.reset_for_rescan().expect_err("the queue cannot be rebuilt");
+        assert!(matches!(e, crate::Error::InvalidScanRange(..)), "{e}");
+        assert!(encoded(&db) == before, "the failed repair changed nothing");
+        assert_eq!(row_counts(&db), before_counts);
+        assert!(!db.blocks.is_empty() && !db.sapling.subtrees.is_empty());
+    }
+
+    /// Ranges below the birthday that an explicit rescan had queued or scanned are queued
+    /// again (their blocks are discarded like the others); what was ignored stays ignored.
+    /// The app queues no such rescan today; this keeps the repair from losing one.
+    #[test]
+    fn audit_repair_requeues_rescans_below_the_birthday() {
+        let bytes = std::fs::read(golden_path(GOLDEN_MAINNET)).unwrap();
+        let mut db = reencode(&bytes, Network::MainNetwork);
+        let birthday = db.wallet_birthday().unwrap();
+        let tip = db.chain_tip_height().unwrap();
+        let sapling_activation = BlockHeight::from_u32(419_200);
+        db.queue_rescan((birthday - 50)..(birthday - 40)).unwrap();
+        // As if a part of it had been scanned since.
+        db.scan_queue
+            .replace_queue_entries(
+                &((birthday - 50)..(birthday - 45)),
+                std::iter::once(zcash_client_backend::data_api::scanning::ScanRange::from_parts(
+                    (birthday - 50)..(birthday - 45),
+                    ScanPriority::Scanned,
+                )),
+                false,
+            )
+            .unwrap();
+        let reset = db.reset_for_rescan().unwrap();
+        assert_eq!(reset.rescan_from, birthday);
+        assert_eq!(
+            db.scan_queue.0,
+            vec![
+                (sapling_activation, birthday - 50, ScanPriority::Ignored),
+                (birthday - 50, birthday - 45, ScanPriority::Historic),
+                (birthday - 45, birthday - 40, ScanPriority::Historic),
+                (birthday - 40, birthday, ScanPriority::Ignored),
+                (birthday, tip + 1, ScanPriority::Historic),
+            ]
+        );
+        assert_writes_v1(&db);
+    }
+
+    /// A transparent-only transaction spending an output the wallet does not know.
+    fn transparent_tx(
+        network: &LocalNetwork,
+        height: BlockHeight,
+        expiry: BlockHeight,
+        input: u8,
+        outputs: &[(u64, TransparentAddress)],
+    ) -> Transaction {
+        TransactionData::<zcash_primitives::transaction::Authorized>::from_parts(
+            TxVersion::V5,
+            BranchId::for_height(network, height),
+            0,
+            expiry,
+            Some(::transparent::bundle::Bundle {
+                vin: vec![::transparent::bundle::TxIn::from_parts(
+                    OutPoint::new([input; 32], 0),
+                    outputs[0].1.script().into(),
+                    u32::MAX,
+                )],
+                vout: outputs
+                    .iter()
+                    .map(|(v, to)| TxOut::new(Zatoshis::from_u64(*v).unwrap(), to.script().into()))
+                    .collect(),
+                authorization: ::transparent::bundle::Authorized,
+            }),
+            None,
+            None,
+            None,
+        )
+        .freeze()
+        .unwrap()
+    }
+
+    /// The root of the wallet's Sapling tree at its latest checkpoint.
+    fn wallet_sapling_root(db: &MemoryWalletDb<LocalNetwork>) -> Option<sapling::Node> {
+        let latest = db.pool_checkpoint_ids(ShieldedPool::Sapling).into_iter().max()?;
+        db.sapling.tree.root_at_checkpoint_id(&latest).ok().flatten()
+    }
+
+    /// Reviewers R2 and R3: a wallet a malicious server poisoned in every way the audit names
+    /// is usable again after the repair and a rescan against an honest server.
+    ///
+    /// The poison: a wrong subtree root (M9: the scan fails with TreeConflict once the
+    /// subtree completes, and the honest root is refused); a note above MAX_MONEY (M8);
+    /// phantom transparent outputs, one from a UTXO response and one whose transaction came
+    /// with crafted raw data (M3, R2: raw data does not make an output real); fake shielded
+    /// transactions with in-range notes that sum above MAX_MONEY (R3): one with raw data
+    /// saying it never expires, one claimed mined below the birthday, one seen in a fake block
+    /// at the tip and one in a fake block far above the real chain; and a fake spend that
+    /// hides a real note. The summary fails with ValueOutOfRange.
+    ///
+    /// After `reset_for_rescan` the summary no longer fails (there is none until the next
+    /// pass has put subtree roots; from then on it counts none of the poison); after the
+    /// rescan the wallet shows what the chain holds, its tree matches the chain's, and it
+    /// builds a transaction.
+    #[test]
+    fn audit_repair_drops_phantoms_even_with_raw() {
+        let shard = 1u64 << 16;
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(crate::testing::TestMemDbFactory::new())
+            .with_block_cache(crate::MemBlockCache::new())
+            .with_initial_chain_state(|rng, network| {
+                let birthday = network.activation_height(NetworkUpgrade::Nu5).unwrap() + 1000;
+                // Three notes short of completing Sapling subtree 0.
+                let (prior_sapling_roots, sapling_tree) =
+                    Frontier::random_with_prior_subtree_roots(rng, (shard - 3).into(), NonZeroU8::new(16).unwrap());
+                assert!(prior_sapling_roots.is_empty());
+                InitialChainState {
+                    chain_state: ChainState::new(
+                        birthday - 1,
+                        BlockHash([5; 32]),
+                        sapling_tree,
+                        Frontier::empty(),
+                        Frontier::empty(),
+                    ),
+                    prior_sapling_roots: vec![],
+                    prior_orchard_roots: vec![],
+                }
+            })
+            .with_account_having_current_birthday()
+            .build();
+        let account = st.test_account().cloned().unwrap();
+        let account_id = account.id();
+        let birthday = account.birthday().height();
+        let sapling_activation = st.sapling_activation_height();
+        let sapling_fvk = st.test_account_sapling().cloned().unwrap();
+        let orchard_fvk = st.test_account_orchard().cloned().unwrap();
+        let network = *st.network();
+        let zat = Zatoshis::const_from_u64;
+
+        // The malicious server's first pass stores a wrong root for subtree 0.
+        st.wallet_mut()
+            .put_sapling_subtree_roots(
+                0,
+                &[CommitmentTreeRoot::from_parts(birthday + 6, sapling::Node::empty_root(Level::from(16)))],
+            )
+            .expect("the wallet has no root of subtree 0 yet");
+
+        // Real funds: a Sapling and an Orchard note, and a transparent output.
+        let (h1, _, _) = st.generate_next_block(&sapling_fvk, AddressType::DefaultExternal, zat(300_000));
+        st.generate_next_block(&orchard_fvk, AddressType::DefaultExternal, zat(310_000));
+        for _ in 0..3 {
+            st.generate_empty_block();
+        }
+        assert_eq!(h1, birthday);
+        st.scan_cached_blocks(h1, 5);
+        let note_of = |st: &St, pool| {
+            st.wallet().received_notes.iter().find(|rn| rn.pool() == pool).map(|rn| rn.note_id()).unwrap()
+        };
+        let (sapling_note, orchard_note) = (note_of(&st, ShieldedPool::Sapling), note_of(&st, ShieldedPool::Orchard));
+        let taddr = *st
+            .wallet()
+            .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+            .unwrap()
+            .unwrap()
+            .transparent()
+            .unwrap();
+        let utxo = |txid: u8, value: u64, height: BlockHeight| {
+            WalletTransparentOutput::from_parts(
+                OutPoint::new([txid; 32], 0),
+                TxOut::new(Zatoshis::from_u64(value).unwrap(), taddr.script().into()),
+                Some(height),
+                Some(account_id),
+                Some(TransparentKeyScope::EXTERNAL),
+                None,
+            )
+            .unwrap()
+        };
+        // Each in a UTXO response of its own (what `sync::run` does before each query).
+        let put_utxo = |st: &mut St, output: &WalletTransparentOutput<AccountId>| {
+            let tip = st.latest_cached_block().unwrap().height();
+            st.wallet_mut().update_chain_tip(tip).unwrap();
+            st.wallet_mut().put_received_transparent_utxo(output).unwrap();
+        };
+        let tip = st.latest_cached_block().unwrap().height();
+        let honest_utxo = utxo(0xaa, 100_000_000, tip - 1);
+        put_utxo(&mut st, &honest_utxo);
+
+        // --- The poison. ---
+        // Phantom transparent outputs: one from a UTXO response, one whose transaction the
+        // server also served crafted raw data for.
+        let phantom = utxo(0xb1, MAX_MONEY, tip);
+        put_utxo(&mut st, &phantom);
+        let crafted = transparent_tx(&network, tip, tip + 40, 0xee, &[(MAX_MONEY, taddr)]);
+        decrypt_and_store_transaction(&network, st.wallet_mut(), &crafted, Some(tip)).unwrap();
+        let phantom_with_raw = OutPoint::new(*crafted.txid().as_ref(), 0);
+        assert!(st.wallet().transparent.get(&phantom_with_raw).is_some());
+        assert!(st.wallet().tx_table.get(&crafted.txid()).unwrap().raw().is_some());
+
+        // Fake shielded transactions, each holding two in-range notes that sum above
+        // MAX_MONEY, so that any one of them alone breaks the summary.
+        let half = MAX_MONEY / 2 + 1;
+        let never_expires = BlockHeight::from_u32(0);
+        // Raw data saying it never expires; never mined.
+        let f1 = transparent_tx(&network, tip, never_expires, 0xe1, &[(1, taddr)]);
+        let f1_id = st.wallet_mut().put_tx_data(&f1, None, None, None, tip + 1).unwrap();
+        // The same, claimed mined below the birthday, where no rescan looks.
+        let f2 = transparent_tx(&network, tip, never_expires, 0xe2, &[(1, taddr)]);
+        let f2_id = st.wallet_mut().put_tx_data(&f2, None, None, None, tip + 1).unwrap();
+        WalletWrite::set_transaction_status(st.wallet_mut(), f2_id, TransactionStatus::Mined(birthday - 3)).unwrap();
+        // No raw data: seen in a fake block at the tip, and in one far above the real chain
+        // (a server that inflated the tip).
+        let (f3_id, f4_id) = (TxId::from_bytes([0xf3; 32]), TxId::from_bytes([0xf4; 32]));
+        st.wallet_mut().tx_table.put_tx_meta(f3_id, 1, tip, true);
+        st.wallet_mut().tx_table.put_tx_meta(f4_id, 1, tip + 500_000, false);
+        // A fake transaction "spending" the real Orchard note, which hides it.
+        let fake_spender = TxId::from_bytes([0x5e; 32]);
+        st.wallet_mut().tx_table.put_tx_meta(fake_spender, 2, tip, true);
+        let mut fake_notes = vec![];
+        {
+            let db = st.wallet_mut();
+            for tx in [f1_id, f2_id] {
+                let tx_row = db.tx_table.get(&tx).unwrap();
+                assert_eq!(tx_row.expiry_height(), Some(never_expires));
+                assert!(tx_row.created().is_none());
+            }
+            for (i, (tx, template)) in
+                [(f1_id, sapling_note), (f2_id, orchard_note), (f3_id, sapling_note), (f4_id, orchard_note)]
+                    .into_iter()
+                    .enumerate()
+            {
+                for output in 0..2u16 {
+                    let nf_byte = 0x10 + (i as u8) * 2 + output as u8;
+                    fake_notes.push(inject_into(db, template, tx, output, half, nf_byte));
+                }
+            }
+            let nf = *db.received_notes.get(&orchard_note).unwrap().nullifier().unwrap();
+            assert!(db.received_notes.mark_spent(&nf, fake_spender, &db.tx_table).unwrap());
+        }
+        // A note above MAX_MONEY, as the live build stored it (M8).
+        let over_range = inject(st.wallet_mut(), sapling_note, u64::MAX, 0x30);
+
+        // The poisoned wallet: its summary fails, and the scan is stuck at the block that
+        // completes the poisoned subtree.
+        for policy in [ConfirmationsPolicy::MIN, ConfirmationsPolicy::default()] {
+            let e = st.wallet().get_wallet_summary(policy).expect_err("impossible amounts");
+            assert_eq!(e.code(), Some("ValueOutOfRange"), "{e}");
+        }
+        let other = SaplingPoolTester::sk_to_fvk(&SaplingPoolTester::sk(&[0xf5; 32]));
+        let (h_other, _, _) = st.generate_next_block(&other, AddressType::DefaultExternal, zat(7_000));
+        let (h_complete, _, _) = st.generate_next_block(&sapling_fvk, AddressType::DefaultExternal, zat(50_000));
+        for _ in 0..2 {
+            st.generate_empty_block();
+        }
+        let tip = st.latest_cached_block().unwrap().height();
+        match st.try_scan_cached_blocks(h_other, 4) {
+            Err(ChainError::Wallet(e)) => assert_eq!(e.code(), Some("TreeConflict"), "{e}"),
+            other => panic!("expected the wallet's TreeConflict, got {other:?}"),
+        }
+        // The honest server's root of subtree 0 (from the chain state of the block that
+        // completed it) is refused too.
+        let complete = st.latest_cached_block().unwrap().chain_state().final_sapling_tree().clone();
+        assert_eq!(complete.tree_size(), shard);
+        let honest_root = CommitmentTreeRoot::from_parts(
+            h_complete,
+            complete.value().unwrap().root(Some(Level::from(16))),
+        );
+        let e = st
+            .wallet_mut()
+            .put_sapling_subtree_roots(0, std::slice::from_ref(&honest_root))
+            .expect_err("the honest root conflicts with the poisoned one");
+        assert!(crate::is_tree_conflict(&e), "{e:?}");
+        let before_counts = row_counts(st.wallet());
+        // The wallet's own chain tip: the last one a pass set before the scan got stuck.
+        let stuck_tip = st.wallet().chain_tip_height().unwrap();
+        assert!(stuck_tip < tip);
+        // The poisoned wallet still opens (constraint 1): repair is an offer, not a condition.
+        assert_writes_v1(st.wallet());
+
+        // --- The repair. ---
+        let reset = st.wallet_mut().reset_for_rescan().expect("the repair");
+        assert_eq!(
+            reset,
+            RescanReset {
+                rescan_from: birthday,
+                dropped_notes: 1,
+                // The honest output too: the next UTXO query brings it back.
+                dropped_transparent_outputs: 3,
+                dropped_transactions: 3,
+            }
+        );
+        {
+            let db = st.wallet();
+            assert_chain_state_discarded(db);
+            assert_eq!(
+                db.scan_queue.0,
+                vec![
+                    (sapling_activation, birthday, ScanPriority::Ignored),
+                    (birthday, stuck_tip + 1, ScanPriority::Historic),
+                ],
+                "below the birthday stays ignored; from it to the wallet's tip is queued"
+            );
+            assert!(db.received_notes.get(&over_range).is_none(), "the note above MAX_MONEY is gone");
+            assert_eq!(db.transparent.iter().count(), 0, "no transparent output is left");
+            for txid in [*phantom.outpoint().txid(), crafted.txid(), *honest_utxo.outpoint().txid()] {
+                assert!(db.tx_table.get(&txid).is_none(), "{txid}");
+            }
+            // The request for the crafted transaction's input went with it.
+            assert!(db.tx_retrieval_queue.iter().all(|(_, _, dep)| dep != Some(&crafted.txid())));
+            assert_eq!(
+                row_counts(db),
+                RowCounts {
+                    received_notes: before_counts.received_notes - 1,
+                    sent_outputs: 0,
+                    transactions: before_counts.transactions - 3,
+                    transparent_outputs: 0,
+                }
+            );
+            // The fake notes are still rows (the wallet cannot tell them from real ones it
+            // has not found again yet). The summary no longer fails: as for a wallet that has
+            // not synced yet there is none until the next pass has put subtree roots.
+            for id in &fake_notes {
+                assert!(db.received_notes.get(id).is_some());
+            }
+            for policy in [ConfirmationsPolicy::MIN, ConfirmationsPolicy::default()] {
+                assert!(matches!(db.get_wallet_summary(policy), Ok(None)));
+            }
+        }
+        assert_writes_v1(st.wallet());
+
+        // --- An honest sync pass. ---
+        st.wallet_mut()
+            .put_sapling_subtree_roots(0, std::slice::from_ref(&honest_root))
+            .expect("the honest root goes into the empty tree");
+        // With the roots there is a summary again, and before any block is scanned it counts
+        // nothing: none of the fake notes, and the real ones not until they are found again.
+        for policy in [ConfirmationsPolicy::MIN, ConfirmationsPolicy::default()] {
+            let summary = st.wallet().get_wallet_summary(policy).expect("the summary works").unwrap();
+            let balance = summary.account_balances().get(&account_id).unwrap();
+            assert_eq!(balance.total(), Zatoshis::ZERO, "nothing counts before the rescan");
+        }
+        assert_eq!(st.wallet().utxo_query_height(account_id).unwrap(), birthday);
+        put_utxo(&mut st, &honest_utxo);
+        rescan(&mut st, birthday, h_other, tip);
+
+        let db = st.wallet();
+        assert!(db.suggest_scan_ranges().unwrap().is_empty(), "the rescan is complete");
+        // What the chain holds: the two notes of before, the new one, the honest output.
+        let summary = db.get_wallet_summary(ConfirmationsPolicy::MIN).unwrap().unwrap();
+        let balance = summary.account_balances().get(&account_id).unwrap();
+        assert_eq!(balance.sapling_balance().spendable_value(), zat(350_000));
+        assert_eq!(balance.orchard_balance().spendable_value(), zat(310_000), "the hidden note is back");
+        assert_eq!(balance.unshielded_balance().total(), zat(100_000_000));
+        assert_eq!(balance.total(), zat(100_660_000));
+        // The wallet's tree is the chain's.
+        assert_eq!(
+            wallet_sapling_root(db),
+            Some(st.latest_cached_block().unwrap().chain_state().final_sapling_tree().root()),
+            "the Sapling tree matches the chain"
+        );
+        // Still none of the fake rows counts, and they are not selected for spending.
+        for id in &fake_notes {
+            let note = db
+                .get_spendable_note(id.txid(), id.protocol(), u32::from(id.output_index()), TargetHeight::from(tip + 1), LockFilter::Unfiltered)
+                .unwrap();
+            assert!(note.is_none(), "{id:?}");
+        }
+        assert_writes_v1(db);
+
+        // And it builds a transaction from its real notes.
+        let to = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[0xf6; 32]));
+        let request = TransactionRequest::new(vec![Payment::without_memo(
+            to.to_zcash_address(&network),
+            zat(200_000),
+        )])
+        .unwrap();
+        let change = single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Sapling);
+        let proposal = st
+            .propose_transfer(account_id, &GreedyInputSelector::new(), &change, request, ConfirmationsPolicy::MIN)
+            .expect("a send is proposed from the real notes");
+        st.create_proposed_transactions::<Infallible, _, Infallible, _>(account.usk(), OvkPolicy::Sender, &proposal)
+            .expect("the send is built");
+    }
 }

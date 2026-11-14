@@ -9,7 +9,7 @@
 //! leave zcash_client_sqlite's database. A half-applied `put_blocks` must never be persisted.
 
 use std::cmp::{max, min};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use incrementalmerkletree::{Marking, Retention};
@@ -155,7 +155,63 @@ enum TreeTruncation {
     DivergedCheckpoints,
 }
 
+/// What [`MemoryWalletDb::reset_for_rescan`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RescanReset {
+    /// The height the rescan starts at: the wallet birthday (the earliest account birthday).
+    pub rescan_from: BlockHeight,
+    /// Received notes removed: those above MAX_MONEY, which no chain holds.
+    pub dropped_notes: usize,
+    /// Transparent outputs removed: those with no recorded spend that the wallet did not
+    /// create. The really unspent ones come back with the next UTXO query.
+    pub dropped_transparent_outputs: usize,
+    /// Transactions removed: those the wallet did not create that nothing refers to any
+    /// more.
+    pub dropped_transactions: usize,
+}
+
 impl<P: consensus::Parameters> MemoryWalletDb<P> {
+    /// The repair rescan the app offers when the wallet holds what no valid chain can give
+    /// it (audit 2026-11-14, REPAIR; codes `TreeConflict` and `ValueOutOfRange`). Only ever
+    /// run because the user accepted it: it is a full rescan from the wallet birthday. It
+    /// does not sync; the next sync pass does the scanning.
+    ///
+    /// Discarded: the note commitment trees (checkpoints and subtree roots included), the
+    /// scanned blocks, the spend maps, the mined state of every transaction, the nullifiers
+    /// and tree positions of received notes, the expiry height and first observation height
+    /// of transactions the wallet did not create (reviewer R3), notes above MAX_MONEY (M8),
+    /// transparent outputs with no recorded spend that the wallet did not create (reviewer
+    /// R2), and transactions the wallet did not create that nothing refers to any more.
+    ///
+    /// Kept: accounts and birthdays, addresses and their exposure, received notes with their
+    /// memos, change flags and recorded spends, sent outputs with their memos, transactions
+    /// with their raw data and fees, transparent outputs the wallet created or has a spend
+    /// recorded for, the transaction retrieval queue, the remaining output locks and the
+    /// anchor retention interval. The blocks from the birthday to the chain tip are queued
+    /// for scanning, overriding `Scanned`.
+    ///
+    /// During the rescan the balance drops and rebuilds: every transaction is unmined, one
+    /// the wallet did not create does not count until its block is scanned again, and one
+    /// it created counts only while its expiry height has not passed. A note can look unspent
+    /// until the block of the transaction spending it is scanned again, and nothing is
+    /// spendable until the notes have their positions back: spend only once the rescan has
+    /// completed. A sync pass puts the subtree roots again (honest roots insert into the
+    /// empty trees), re-adds the unspent transparent outputs from the birthday, and asks
+    /// again for the status of the wallet's unmined transactions. Until that pass has put
+    /// subtree roots or scanned a block, `get_wallet_summary` returns `None`, as for a wallet
+    /// that has not synced yet: there is nothing to estimate the tree sizes from.
+    ///
+    /// What it cannot undo: a note the server attached to a transaction that the chain
+    /// really holds and the rescan finds again (a crafted output under a real txid) stays
+    /// and counts again with that transaction.
+    ///
+    /// All or nothing: on an error the wallet is as it was. The result is ordinary wallet
+    /// data: [`Self::encode`] writes it in serialization format version 1, which an older
+    /// build decodes and goes on rescanning.
+    pub fn reset_for_rescan(&mut self) -> Result<RescanReset, Error> {
+        self.transactionally(|db| db.reset_for_rescan_internal())
+    }
+
     /// A full copy of the wallet.
     pub(crate) fn snapshot(&self) -> Self {
         Self {
@@ -652,6 +708,128 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             self.spend_maps.truncate_above(truncation_height);
         }
         Ok(truncation_height)
+    }
+
+    /// The repair rescan (audit 2026-11-14, REPAIR): see [`MemoryWalletDb::reset_for_rescan`].
+    /// Runs inside `transactionally`, so an error leaves the wallet as it was.
+    fn reset_for_rescan_internal(&mut self) -> Result<RescanReset, Error> {
+        let birthday = self.wallet_birthday().ok_or_else(|| {
+            Error::Missing("an account: a wallet without one has nothing to rescan".to_string())
+        })?;
+        let tip = self.chain_tip_height();
+
+        // Everything derived from the chain goes: the note commitment trees with their
+        // checkpoints and subtree roots (a poisoned root, M9, can only be cleared this way:
+        // truncation keeps the cap), the scanned blocks and the spend maps. A sync pass puts
+        // the roots again, and `put_blocks` inserts the frontier of the chain state it is
+        // given, as for a new wallet.
+        let max_checkpoints = self.max_checkpoints;
+        self.sapling = PoolTree::new(ShardTree::new(MemoryShardStore::empty(), max_checkpoints));
+        #[cfg(feature = "orchard")]
+        {
+            self.orchard = PoolTree::new(ShardTree::new(MemoryShardStore::empty(), max_checkpoints));
+            self.ironwood = PoolTree::new(ShardTree::new(MemoryShardStore::empty(), max_checkpoints));
+        }
+        self.blocks.clear();
+        self.spend_maps = crate::types::nullifier::SpendMaps::new();
+
+        // Nothing counts as mined or as observed unspent any more: every such fact came from
+        // a block that is no longer stored, or from the server's word (a status answer, a
+        // UTXO response, the height sent with a raw transaction). That includes heights
+        // below the birthday, which only the server's word can have set and which
+        // truncation to the birthday would keep.
+        self.tx_table.reset_for_rescan();
+        for o in self.transparent.outputs.values_mut() {
+            o.max_observed_unspent_height = None;
+        }
+        self.utxo_response_totals.clear();
+
+        // Notes forget their nullifiers and positions, which the rescan derives again;
+        // impossible ones go (M8), with their locks.
+        let dropped_notes = self.received_notes.reset_for_rescan();
+        for id in &dropped_notes {
+            self.output_locks.0.remove(&Self::note_lock_key(id));
+        }
+
+        // Reviewer R2: every transparent output with no recorded spend that the wallet did
+        // not create goes, whatever raw data, block or height it came with: a server can
+        // supply each of them, and an honest output another device has spent since would
+        // otherwise count for good. The mined state is not consulted (it was just cleared;
+        // testing it here was the ordering fault of the first design). The really unspent
+        // outputs come back with the next sync pass's UTXO query, which starts from the
+        // birthday again: no address has a mined use any more (`utxo_query_height_for`).
+        let foreign = |db: &Self, txid: &TxId| db.tx_table.get(txid).is_none_or(|t| t.created().is_none());
+        let dropped_outputs: Vec<_> = self
+            .transparent
+            .iter()
+            .filter(|o| self.transparent.spends_of(&o.outpoint).next().is_none())
+            .filter(|o| foreign(self, o.outpoint.txid()))
+            .map(|o| o.outpoint.clone())
+            .collect();
+        for op in &dropped_outputs {
+            self.transparent.outputs.remove(op);
+            self.output_locks
+                .0
+                .remove(&(*op.txid(), zcash_protocol::PoolType::Transparent, op.n()));
+            #[cfg(feature = "transparent-inputs")]
+            self.transparent_spend_search_queue.remove(op.txid(), op.n());
+        }
+
+        // Transactions the wallet did not create that nothing refers to any more (typically
+        // those of the dropped outputs and notes) go; one a later pass reports again comes
+        // back. A queued request for the transaction's own data or status counts as a
+        // reference: its answer may restore the transaction's outputs. Such a transaction has
+        // no note, output, sent output or spend, so what goes with its row is what
+        // `remove_transaction` would still find: the requests it caused for other
+        // transactions' data, the prevouts it was recorded as spending
+        // (`transparent_spend_map`), and locks under its txid. In one pass over each table:
+        // a wallet can hold many such transactions.
+        let mut referenced: BTreeSet<TxId> = BTreeSet::new();
+        referenced.extend(self.received_notes.iter().map(|rn| rn.txid()));
+        referenced.extend(self.received_notes.all_spends().flat_map(|(_, txs)| txs.iter().copied()));
+        referenced.extend(self.transparent.iter().map(|o| *o.outpoint.txid()));
+        referenced.extend(self.transparent.spends.values().flatten().copied());
+        referenced.extend(self.sent_notes.iter().map(|(id, _)| *id.txid()));
+        referenced.extend(self.tx_retrieval_queue.iter().map(|(txid, _, _)| *txid));
+        #[cfg(feature = "transparent-inputs")]
+        referenced.extend(self.transparent_spend_search_queue.0.keys().map(|(txid, _)| *txid));
+        let dropped_txs: BTreeSet<TxId> = self
+            .tx_table
+            .iter()
+            .filter(|(txid, tx)| tx.created().is_none() && !referenced.contains(*txid))
+            .map(|(txid, _)| *txid)
+            .collect();
+        self.tx_table.0.retain(|txid, _| !dropped_txs.contains(txid));
+        self.tx_retrieval_queue
+            .0
+            .retain(|_, dependent| dependent.is_none_or(|d| !dropped_txs.contains(&d)));
+        self.transparent.spend_map.retain(|(spender, _)| !dropped_txs.contains(spender));
+        self.output_locks.0.retain(|(txid, _, _), _| !dropped_txs.contains(txid));
+
+        // The scan queue. Below the birthday it stays, except that ranges an explicit rescan
+        // had queued or scanned there are to be scanned again (their blocks are gone too).
+        // From the birthday to the tip everything is to be scanned again.
+        self.scan_queue.trim_to(birthday - 1);
+        for (_, _, priority) in self.scan_queue.0.iter_mut() {
+            if *priority != ScanPriority::Ignored {
+                *priority = ScanPriority::Historic;
+            }
+        }
+        if let Some(tip) = tip.filter(|t| *t >= birthday) {
+            let range = birthday..(tip + 1);
+            self.scan_queue.replace_queue_entries(
+                &range,
+                std::iter::once(ScanRange::from_parts(range.clone(), ScanPriority::Historic)),
+                true,
+            )?;
+        }
+
+        Ok(RescanReset {
+            rescan_from: birthday,
+            dropped_notes: dropped_notes.len(),
+            dropped_transparent_outputs: dropped_outputs.len(),
+            dropped_transactions: dropped_txs.len(),
+        })
     }
 
     /// The least checkpoint of `pool`'s tree at or above `height` (`min_checkpoint_id_at_or_above`).

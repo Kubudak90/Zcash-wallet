@@ -342,6 +342,34 @@ impl TransactionTable {
         }
     }
 
+    /// The transaction part of the repair rescan (audit 2026-11-14, REPAIR).
+    ///
+    /// Every transaction is un-mined, whatever its height: a mined height comes from a
+    /// scanned block (all discarded) or from the server's word, which can also name a height
+    /// below the birthday that no rescan would ever check.
+    ///
+    /// A transaction this wallet did not create also forgets when it may still be mined
+    /// (reviewer R3). Its expiry height came from raw data the server supplied (0: never
+    /// expires), and its first observation from the height the server reported it at (an
+    /// inflated tip puts that far above the real chain). Either would keep the notes of a
+    /// transaction that does not exist counted, and the notes it claims to spend hidden,
+    /// after the repair: so the expiry becomes unknown and the first observation height 0,
+    /// which together read as "expired" (`is_mined_or_unexpired_for`) until the rescan finds
+    /// the transaction in a block again (`put_tx_meta`); raw data fetched again restores the
+    /// expiry (`put_tx_data`). Transactions the wallet created keep both: it built them, and
+    /// one still in the mempool must keep its inputs spent.
+    pub(crate) fn reset_for_rescan(&mut self) {
+        for entry in self.0.values_mut() {
+            entry.block = None;
+            entry.mined_height = None;
+            entry.tx_index = None;
+            if entry.created.is_none() {
+                entry.expiry_height = None;
+                entry.min_observed_height = BlockHeight::from_u32(0);
+            }
+        }
+    }
+
     /// Un-mines every transaction mined above `height` (chain truncation): their block,
     /// mined height and index are cleared, as zcash_client_sqlite's `truncate_to_height`
     /// does, and the transactions stay in the wallet as unmined.

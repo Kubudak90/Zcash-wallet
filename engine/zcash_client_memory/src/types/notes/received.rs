@@ -367,6 +367,29 @@ impl ReceivedNoteTable {
         }
     }
 
+    /// The note part of the repair rescan (audit 2026-11-14, REPAIR): every note forgets its
+    /// nullifier and its tree position, which the rescan derives again from the chain; the
+    /// memo, change flag, address, key scope and recorded spends stay. Notes above MAX_MONEY
+    /// (M8), which no chain holds, are removed with their spends. Returns the removed notes.
+    pub(crate) fn reset_for_rescan(&mut self) -> Vec<NoteId> {
+        let dropped: Vec<NoteId> = self
+            .notes
+            .values()
+            .filter(|rn| rn.value().is_none())
+            .map(|rn| rn.note_id)
+            .collect();
+        for id in &dropped {
+            self.notes.remove(id);
+            self.spends.remove(id);
+        }
+        self.by_nf.clear();
+        for rn in self.notes.values_mut() {
+            rn.nf = None;
+            rn.commitment_tree_position = None;
+        }
+        dropped
+    }
+
     /// Every recorded spend: note, and the transactions revealing its nullifier.
     pub(crate) fn all_spends(&self) -> impl Iterator<Item = (&NoteId, &BTreeSet<TxId>)> {
         self.spends.iter()
