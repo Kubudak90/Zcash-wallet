@@ -12,8 +12,8 @@
 //   node config.mjs diff        <expected.json> <live.json>     field by field; exit 1 on any difference
 //   node config.mjs html-handling <wrangler.toml>               the html_handling verify-live maps paths with
 
-import { readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import { readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 const KEY = /^[A-Za-z0-9_-]+$/;
 
@@ -97,6 +97,9 @@ const NOT_FOUND = ['single-page-application', '404-page', 'none'];
  * Cloudflare API and from read-only requests to the live site (deploy/lib.sh, live_config), so the
  * two can be compared field by field. Settings this file does not state are refused rather than
  * left to wrangler's defaults: the comparison must know what the deploy will set.
+ * assets.run_worker_first is not compared (the API does not show it, and the engines it lists
+ * have no static asset, so the Worker answers them either way); checkEngines checks it against
+ * engines.json instead.
  */
 export function expectedConfig(toml) {
   const t = toml.data ?? toml;
@@ -141,7 +144,6 @@ export function expectedConfig(toml) {
       .sort(),
     html_handling: a.html_handling === 'none' ? 'none' : 'redirects',
     not_found_handling: a.not_found_handling,
-    run_worker_first: [...a.run_worker_first].sort(),
   };
 }
 
@@ -231,7 +233,10 @@ function main(argv) {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+// Run as a program (not imported): compared through realpath, since a temporary directory can
+// sit behind a symlink (macOS /var), and a silent no-op here would pass every check.
+const invoked = process.argv[1] ? realpathSync(process.argv[1]) : '';
+if (invoked === realpathSync(fileURLToPath(import.meta.url))) {
   try {
     process.exitCode = main(process.argv.slice(2));
   } catch (e) {

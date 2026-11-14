@@ -1,0 +1,451 @@
+#!/usr/bin/env bash
+# Checks deploy/release.sh (audit 2026-11-14, H1.3, H1.6; reviewer R1, R2, R8, R14, R15) in a
+# throwaway repository, with stand-ins for gh, wrangler, npm, the Cloudflare API, R2 and the live
+# site: nothing goes to the network, nothing is deployed. Each case changes one thing of a
+# release that passes, and checks what the script refused and which outside calls it made.
+# Needs bash >= 4.4, git, jq, node, xxd, ssh-keygen.
+#
+# Usage: tests/scripts/test-release.sh     (exit status 0 only if every case passes)
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+passed=0
+failed=0
+export WRANGLER_SEND_METRICS=false GIT_CONFIG_NOSYSTEM=1 HOME="$tmp/home"
+mkdir -p "$HOME" "$tmp/bin"
+git config --global init.defaultBranch main
+git config --global user.name t
+git config --global user.email t@example.invalid
+git config --global advice.detachedHead false
+
+if ! command -v sha256sum >/dev/null; then
+  printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' >"$tmp/bin/sha256sum"
+  chmod +x "$tmp/bin/sha256sum"
+fi
+export PATH="$tmp/bin:$PATH"
+san() { printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'; }
+export -f san
+
+## Stand-ins. Every call is logged to $FAKE/calls as "<program> <args>".
+
+cat >"$tmp/bin/fake-gh" <<'EOF'
+#!/usr/bin/env bash
+printf 'gh %s\n' "$*" >>"$FAKE/calls"
+case "$1 $2" in
+  "api -X") cat "$FAKE/gh/runs" ;;
+  "run download")
+    dir=""
+    while [ "$#" -gt 0 ]; do [ "$1" = -D ] && dir="$2"; shift; done
+    mkdir -p "$dir" && cp -R "$FAKE/gh/artifact/." "$dir/"
+    ;;
+  "attestation verify")
+    [ "$3" = --help ] && { echo "      --source-digest string"; exit 0; }
+    # A signature over the list CI made: any other bytes, or a failing verification, fail.
+    [ ! -f "$FAKE/gh/attest_fail" ] && cmp -s "$3" "$FAKE/gh/signed_list" || { echo "verification failed" >&2; exit 1; }
+    ;;
+  *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
+esac
+EOF
+
+cat >"$tmp/bin/fake-cf-api" <<'EOF'
+#!/usr/bin/env bash
+printf 'cf-api %s\n' "$1" >>"$FAKE/calls"
+f="$FAKE/cf/$(san "$1")"
+[ -f "$f" ] || { echo '{"success": false, "errors": [{"message": "not found"}]}'; exit 0; }
+cat "$f"
+EOF
+
+# The R2 bucket: <key>.bytes and <key>.sum (the stored SHA-256, base64; empty = none stored).
+cat >"$tmp/bin/fake-r2" <<'EOF'
+#!/usr/bin/env bash
+printf 'r2 %s\n' "$*" >>"$FAKE/calls"
+k="$FAKE/r2/$(san "$2")"
+case "$1" in
+  head) if [ -f "$k.bytes" ]; then echo "200 $(wc -c <"$k.bytes" | tr -d ' ') $(cat "$k.sum")"; else echo "404 0"; fi ;;
+  get) cp "$k.bytes" "$3" ;;
+  put)
+    [ ! -f "$k.bytes" ] || { echo "precondition failed" >&2; exit 1; }
+    cp "$3" "$k.bytes"
+    printf '%s' "$4" | xxd -r -p | base64 | tr -d '\n' >"$k.sum"
+    ;;
+esac
+EOF
+
+# The live site: answers the two preflight probes from $FAKE/site/{nf,ix}.{code,headers}.
+cat >"$tmp/bin/fake-curl" <<'EOF'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >>"$FAKE/calls"
+body="" hdrs="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) body="$2"; shift ;; -D) hdrs="$2"; shift ;; -w | -H | --proto | --max-redirs) shift ;;
+    https://*) url="$1" ;;
+  esac
+  shift
+done
+case "$url" in
+  */.well-known/celari-preflight-*) p=nf ;; */index.html) p=ix ;; *) p=other ;;
+esac
+cp "$FAKE/site/$p.headers" "$hdrs" 2>/dev/null || printf 'content-type: text/plain\n' >"$hdrs"
+: >"$body"
+cat "$FAKE/site/$p.code" 2>/dev/null || printf 404
+EOF
+
+cat >"$tmp/bin/fake-npm" <<'EOF'
+#!/usr/bin/env bash
+printf 'npm %s\n' "$*" >>"$FAKE/calls"
+EOF
+
+# wrangler: records what it would upload (files over 25 MiB in site/, the engines it bundles).
+cat >"$tmp/bin/fake-wrangler" <<'EOF'
+#!/usr/bin/env bash
+printf 'wrangler %s\n' "$*" >>"$FAKE/calls"
+find site -type f -size +26214400c >"$FAKE/wrangler-big"
+cp engines.json "$FAKE/wrangler-engines.json"
+if [ "$2" = --dry-run ]; then mkdir -p "$4"; exit 0; fi
+echo "Uploaded celari-app"
+echo "Current Version ID: 22222222-2222-4222-8222-222222222222"
+EOF
+chmod +x "$tmp/bin/"fake-*
+export GH="$tmp/bin/fake-gh" CF_API="$tmp/bin/fake-cf-api" R2="$tmp/bin/fake-r2" CURL="$tmp/bin/fake-curl" \
+  NPM="$tmp/bin/fake-npm" WRANGLER="$tmp/bin/fake-wrangler" CLOUDFLARE_ACCOUNT_ID=acct FAKE="$tmp/fake"
+
+## The repository: main with two commits (the last release, tagged, and the one to release).
+
+ssh-keygen -q -t ed25519 -N '' -C release -f "$tmp/key"
+ssh-keygen -q -t ed25519 -N '' -C other -f "$tmp/otherkey"
+R="$tmp/repo"
+mkdir -p "$R/deploy/cloudflare" "$R/public" "$R/scripts" "$R/.github"
+cp "$ROOT/deploy/release.sh" "$ROOT/deploy/lib.sh" "$R/deploy/"
+for f in handler.js worker.js config.mjs package.json package-lock.json; do cp "$ROOT/deploy/cloudflare/$f" "$R/deploy/cloudflare/"; done
+cp "$ROOT/public/_headers" "$R/public/_headers"
+printf '# test signers\nrelease@example.invalid namespaces="git" %s\n' "$(cut -d ' ' -f 1,2 "$tmp/key.pub")" >"$R/.github/allowed_signers"
+
+# The build: an engine over 25 MiB, a small wasm, a script, the page with its CSP.
+NEW_PATH=/assets/webzjs_wallet_bg-N3wN3wN3.wasm
+OLD_PATH=/assets/webzjs_wallet_bg-0ld0ld00.wasm
+D="$tmp/dist"
+mkdir -p "$D/assets" "$D/.well-known"
+{ head -c 26214400 /dev/zero; printf 'engine'; } >"$D$NEW_PATH"
+printf 'small wasm' >"$D/assets/webzjs_keys_bg-K3ysK3ys.wasm"
+printf 'console.log("app")\n' >"$D/assets/index-AAAAAAAA.js"
+printf 'Contact: x\n' >"$D/.well-known/security.txt"
+cp "$ROOT/public/_headers" "$D/_headers"
+CSP="$(sed -n 's/^  Content-Security-Policy: //p' "$ROOT/public/_headers")"
+CSP="${CSP%; frame-ancestors \'none\'}"
+printf '<!doctype html>\n<meta charset="UTF-8" />\n    <meta http-equiv="Content-Security-Policy" content="%s" />\n<script type="module" src="/assets/index-AAAAAAAA.js"></script>\n' "$CSP" >"$D/index.html"
+sha() { sha256sum "$1" | cut -c 1-64; }
+size() { wc -c <"$1" | tr -d ' '; }
+NEW_SHA="$(sha "$D$NEW_PATH")" NEW_SIZE="$(size "$D$NEW_PATH")"
+printf 'old engine' >"$tmp/old.wasm"
+OLD_SHA="$(sha "$tmp/old.wasm")" OLD_SIZE="$(size "$tmp/old.wasm")"
+printf '%s  ./webzjs-keys/webzjs_keys_bg.wasm\n%s  ./webzjs-wallet/webzjs_wallet_bg.wasm\n' \
+  "$(sha "$D/assets/webzjs_keys_bg-K3ysK3ys.wasm")" "$NEW_SHA" >"$R/scripts/webzjs-vendor.sha256"
+
+engine() { printf '{"path": "%s", "size": %s, "sha256": "%s"}' "$1" "$2" "$3"; }
+OLD_ENGINE="$(engine "$OLD_PATH" "$OLD_SIZE" "$OLD_SHA")"
+NEW_ENGINE="$(engine "$NEW_PATH" "$NEW_SIZE" "$NEW_SHA")"
+# wrangler.toml as committed, with the marks removed and the test engines routed.
+toml() {
+  sed -e 's/ *# UNCONFIRMED.*$//' \
+    -e "s|^run_worker_first = .*|run_worker_first = [$(printf '"%s", ' "$@" | sed 's/, $//')]|" \
+    "$ROOT/deploy/cloudflare/wrangler.toml" >"$R/deploy/cloudflare/wrangler.toml"
+}
+
+toml "$OLD_PATH"
+printf '[%s]\n' "$OLD_ENGINE" >"$R/deploy/cloudflare/engines.json"
+git -C "$R" init -q
+git -C "$R" add -A
+git -C "$R" commit -q -m "last release"
+git -C "$R" tag -a -m "last release" app-2026-11-01-0000000
+toml "$OLD_PATH" "$NEW_PATH"
+printf '[%s, %s]\n' "$OLD_ENGINE" "$NEW_ENGINE" >"$R/deploy/cloudflare/engines.json"
+git -C "$R" add -A
+git -C "$R" commit -q -m "new engine"
+C="$(git -C "$R" rev-parse HEAD)"
+git clone -q --bare "$R" "$tmp/origin.git"
+git -C "$R" remote add origin "$tmp/origin.git"
+git -C "$R" fetch -q origin
+git -C "$R" config gpg.format ssh
+git -C "$R" config user.signingkey "$tmp/key"
+# A commit that is not on main.
+git -C "$R" checkout -q -b side
+git -C "$R" commit -q --allow-empty -m side
+SIDE="$(git -C "$R" rev-parse HEAD)"
+git -C "$R" checkout -q main
+
+## The fakes for a release that passes.
+
+LIVE_SETTINGS='{"success": true, "result": {"compatibility_date": "2026-11-09", "compatibility_flags": [], "bindings": [{"type": "r2_bucket", "name": "WASM", "bucket_name": "celari-app-wasm"}], "logpush": false, "observability": {"enabled": false}}}'
+cfput() { printf '%s\n' "$2" >"$FAKE/cf/$(san "$1")"; }
+fresh() {
+  rm -rf "$FAKE"
+  mkdir -p "$FAKE/gh/artifact/release" "$FAKE/cf" "$FAKE/r2" "$FAKE/site"
+  cp -R "$D" "$FAKE/gh/artifact/dist"
+  (cd "$FAKE/gh/artifact/dist" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$FAKE/gh/artifact/release/celari-dist.sha256"
+  cp "$FAKE/gh/artifact/release/celari-dist.sha256" "$FAKE/gh/signed_list"
+  runs "$C"
+  cfput accounts/acct/workers/scripts/celari-app/settings "$LIVE_SETTINGS"
+  cfput accounts/acct/workers/scripts/celari-app/subdomain '{"success": true, "result": {"enabled": true, "previews_enabled": true}}'
+  cfput 'accounts/acct/workers/domains?service=celari-app' '{"success": true, "result": [{"hostname": "app.celariwallet.com", "service": "celari-app"}, {"hostname": "celariwallet.com", "service": "celari-site"}]}'
+  cfput 'zones?account.id=acct&per_page=50' '{"success": true, "result": [{"id": "z1"}]}'
+  cfput zones/z1/workers/routes '{"success": true, "result": [{"pattern": "other.example/*", "script": "something-else"}]}'
+  cfput accounts/acct/workers/scripts/celari-app/deployments '{"success": true, "result": {"deployments": [{"versions": [{"version_id": "11111111-1111-4111-8111-111111111111", "percentage": 100}]}]}}'
+  cfput accounts/acct/workers/scripts '{"success": true, "result": [{"id": "celari-app", "tag": "tag1"}]}'
+  cfput accounts/acct/builds/workers/tag1/triggers '{"success": true, "result": []}'
+  printf 404 >"$FAKE/site/nf.code"
+  printf 'content-type: text/plain\n' >"$FAKE/site/nf.headers"
+  printf 307 >"$FAKE/site/ix.code"
+  printf 'location: /\n' >"$FAKE/site/ix.headers"
+  r2store "$OLD_PATH" "$tmp/old.wasm" "$OLD_SHA"
+  git -C "$R" config user.signingkey "$tmp/key"
+  git -C "$R" config gpg.format ssh
+  for t in $(git -C "$R" tag --list 'app-*'); do [ "$t" = app-2026-11-01-0000000 ] || git -C "$R" tag -d "$t" >/dev/null; done
+}
+runs() { printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n' "$1" >"$FAKE/gh/runs"; }
+# r2store <path> <file> <sha hex or "none">
+r2store() {
+  local k="$FAKE/r2/$(san "${1#/}")"
+  cp "$2" "$k.bytes"
+  if [ "$3" = none ]; then : >"$k.sum"; else printf '%s' "$3" | xxd -r -p | base64 | tr -d '\n' >"$k.sum"; fi
+}
+relist() { (cd "$FAKE/gh/artifact/dist" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$FAKE/gh/artifact/release/celari-dist.sha256"; cp "$FAKE/gh/artifact/release/celari-dist.sha256" "$FAKE/gh/signed_list"; }
+
+release() { bash "$R/deploy/release.sh" "$@"; }
+calls() { if [ -f "$FAKE/calls" ]; then grep -c "^$1 " "$FAKE/calls"; else echo 0; fi; }
+called() { [ "$(calls "$1")" -gt 0 ]; }
+not_called() { [ "$(calls "$1")" = 0 ]; }
+no_put() { ! grep -q '^r2 put' "$FAKE/calls" 2>/dev/null; }
+no_deploy() { ! grep -q '^wrangler deploy --message' "$FAKE/calls" 2>/dev/null; }
+
+# expect <exit status> <name> <pattern the output must match, or ""> <command...>
+expect() {
+  local want="$1" name="$2" pat="$3" out got
+  shift 3
+  out="$("$@" 2>&1)"
+  got=$?
+  if [ "$got" = "$want" ] && { [ -z "$pat" ] || grep -q -E -- "$pat" <<<"$out"; }; then
+    echo "ok      $name"
+    passed=$((passed + 1))
+  else
+    echo "FAILED  $name: exit $got, expected $want${pat:+, output matching /$pat/}"
+    printf '%s\n' "$out" | tail -n 25 | sed 's/^/        /'
+    failed=$((failed + 1))
+  fi
+}
+check() {
+  local name="$1"
+  shift
+  if "$@" >/dev/null 2>&1; then
+    echo "ok      $name"
+    passed=$((passed + 1))
+  else
+    echo "FAILED  $name"
+    failed=$((failed + 1))
+  fi
+}
+
+TAG="app-$(date -u +%Y-%m-%d)-${C:0:7}"
+
+## (j, k) A release that passes, then the cases that must be refused.
+
+fresh
+expect 0 "(j) a good release deploys" "Worker version: +22222222" release "$C"
+check "(j) ... after one bundle (--dry-run) and one deploy" test "$(grep -c '^wrangler deploy' "$FAKE/calls")" = 2
+check "(j) ... the bundle came first" test "$(grep '^wrangler' "$FAKE/calls" | head -n 1 | cut -d ' ' -f 3)" = --dry-run
+check "(j) ... npm ci --ignore-scripts installed the pinned wrangler" grep -q '^npm ci --ignore-scripts' "$FAKE/calls"
+check "(j) ... site/ held no file over 25 MiB" test ! -s "$FAKE/wrangler-big"
+check "(j) ... with the commit's engines.json, both engines" cmp -s "$FAKE/wrangler-engines.json" <(git -C "$R" show "$C:deploy/cloudflare/engines.json")
+check "(i3) ... the absent engine was uploaded once, with its SHA-256" test "$(grep -c "^r2 put assets/webzjs_wallet_bg-N3wN3wN3.wasm .* $NEW_SHA\$" "$FAKE/calls")" = 1
+check "(i3) ... and checked again after the upload" test "$(grep -c '^r2 head assets/webzjs_wallet_bg-N3wN3wN3.wasm' "$FAKE/calls")" = 2
+check "(i3) ... the R2 object now carries the checksum" test "$(cat "$FAKE/r2/$(san assets/webzjs_wallet_bg-N3wN3wN3.wasm).sum")" = "$(printf '%s' "$NEW_SHA" | xxd -r -p | base64)"
+check "(i) ... the engine of the last release was checked, not uploaded" bash -c '! grep -q "^r2 put assets/webzjs_wallet_bg-0ld0ld00" "$1"' _ "$FAKE/calls"
+printf '# test signers\nrelease@example.invalid namespaces="git" %s\n' "$(cut -d ' ' -f 1,2 "$tmp/key.pub")" >"$tmp/signers"
+check "(k) the signed tag verifies with .github/allowed_signers" git -C "$R" -c gpg.ssh.allowedSignersFile="$tmp/signers" tag -v "$TAG"
+check "(k) ... and names the run, the list's hash and the versions" bash -c '
+  m="$(git -C "$1" tag -l --format="%(contents)" "$2")"
+  grep -q "actions/runs/901" <<<"$m" && grep -q "celari-dist.sha256: $(sha256sum "$3" | cut -c 1-64)" <<<"$m" &&
+    grep -q "Worker version: 22222222" <<<"$m" && grep -q "Previous version: 11111111" <<<"$m"' _ "$R" "$TAG" "$FAKE/gh/signed_list"
+check "(k) ... it points at the released commit" test "$(git -C "$R" rev-parse "$TAG^{commit}")" = "$C"
+check "(k) ... no test tag left behind" test -z "$(git -C "$R" tag --list 'celari-release-signing-test-*')"
+
+fresh
+expect 0 "(i3) --dry-run: everything checks out" "would upload" release "$C" --dry-run
+check "(i3) --dry-run: ... no upload" no_put
+check "(i3) --dry-run: ... no deploy, but a bundle" bash -c 'grep -q "^wrangler deploy --dry-run" "$1" && ! grep -q "^wrangler deploy --message" "$1"' _ "$FAKE/calls"
+check "(i3) --dry-run: ... no tag" test -z "$(git -C "$R" tag --list "$TAG")"
+
+fresh
+expect 1 "(a) a commit that is not on main" "not on origin/main" release "$SIDE"
+check "(a) ... no gh call" not_called gh
+
+fresh
+git -C "$R" config --unset user.signingkey
+expect 1 "(n) no signing key" "must be signed" release "$C"
+check "(n) ... refused before any gh, R2 or wrangler call" bash -c '! grep -q -E "^(gh|r2|wrangler|cf-api) " "$1" 2>/dev/null' _ "$FAKE/calls"
+check "(n) ... and no tag" test -z "$(git -C "$R" tag --list "$TAG")"
+
+fresh
+git -C "$R" config user.signingkey "$tmp/otherkey"
+expect 1 "(n) a signing key .github/allowed_signers does not trust" "not one .github/allowed_signers trusts" release "$C"
+check "(n) ... no R2 or wrangler call" bash -c '! grep -q -E "^(r2|wrangler) " "$1" 2>/dev/null' _ "$FAKE/calls"
+
+fresh
+git -C "$R" config gpg.format openpgp
+expect 1 "(n) a GPG signing setup (tags are checked against SSH allowed_signers)" "not ssh" release "$C"
+
+fresh
+printf '901\tpull_request\tfeature\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n902\tpush\tother\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n903\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tsomeone/fork\t2026-11-14T10:00:00Z\n' "$C" "$C" "$C" >"$FAKE/gh/runs"
+expect 1 "(b) only a pull request run, a push of another branch and a fork's run" "no successful push run" release "$C"
+check "(b) ... nothing downloaded" bash -c '! grep -q "^gh run download" "$1"' _ "$FAKE/calls"
+
+fresh
+printf '901\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T10:00:00Z\n905\tpush\tmain\t%s\tsuccess\t.github/workflows/ci.yml\tKubudak90/Zcash-wallet\t2026-11-14T12:00:00Z\n' "$C" "$C" >"$FAKE/gh/runs"
+expect 0 "several push runs (re-runs): the newest is used, all are printed" "several successful push runs" release "$C" --dry-run
+check "... run 905 was downloaded" grep -q '^gh run download 905 ' "$FAKE/calls"
+
+fresh
+touch "$FAKE/gh/attest_fail"
+expect 1 "(c) the attestation does not verify" "does not verify" release "$C"
+check "(c) ... wrangler never called, R2 never read" bash -c '! grep -q -E "^(wrangler|r2) " "$1"' _ "$FAKE/calls"
+
+fresh
+printf 'x\n' >>"$FAKE/gh/artifact/release/celari-dist.sha256"
+expect 1 "(c) the list was changed after it was signed" "does not verify" release "$C"
+
+fresh
+printf 'extra' >"$FAKE/gh/artifact/dist/assets/extra.js"
+expect 1 "(d) a dist/ file that is not in the signed list" "does not match release/celari-dist.sha256" release "$C"
+check "(d) ... no deploy" no_deploy
+
+fresh
+ln -s index.html "$FAKE/gh/artifact/dist/link.html"
+expect 1 "(e) a symlink in dist/" "not regular files" release "$C"
+
+fresh
+printf 'console.log("app!")\n' >"$FAKE/gh/artifact/dist/assets/index-AAAAAAAA.js"
+expect 1 "(f) one changed byte of a script" "does not match release/celari-dist.sha256" release "$C"
+
+fresh
+mkdir "$FAKE/gh/artifact/extra"
+expect 1 "(g) an extra top-level directory in the artifact" "exactly dist/ and release" release "$C"
+
+fresh
+printf 'other wasm' >"$FAKE/gh/artifact/dist/assets/webzjs_keys_bg-K3ysK3ys.wasm"
+relist
+expect 1 "(h) a wasm that is not in the commit's scripts/webzjs-vendor.sha256 (list signed)" "not in scripts/webzjs-vendor.sha256" release "$C"
+check "(h) ... no R2 or wrangler call" bash -c '! grep -q -E "^(r2|wrangler) " "$1"' _ "$FAKE/calls"
+
+fresh
+sed -i.bak 's/frame-ancestors/frame-ancestors-x/' "$FAKE/gh/artifact/dist/_headers"
+relist
+expect 1 "dist/_headers that is not the commit's public/_headers" "_headers is not public/_headers" release "$C"
+
+fresh
+{ head -c 26214400 /dev/zero; printf 'enginf'; } >"$tmp/other.wasm"
+r2store "$NEW_PATH" "$tmp/other.wasm" "$(sha "$tmp/other.wasm")"
+expect 1 "(i) the R2 key exists with other bytes (and their own checksum)" "another SHA-256 checksum" release "$C"
+check "(i) ... nothing uploaded" no_put
+check "(i) ... no deploy" no_deploy
+
+fresh
+r2store "$NEW_PATH" "$tmp/other.wasm" "$NEW_SHA"
+expect 1 "(i) the R2 key has the right size and checksum but other bytes" "do not hash to" release "$C"
+check "(i) ... nothing uploaded" no_put
+
+fresh
+r2store "$NEW_PATH" "$D$NEW_PATH" none
+expect 1 "(i2) the R2 key has the right bytes but no SHA-256 checksum" "without a SHA-256 checksum" release "$C"
+check "(i2) ... nothing uploaded, no deploy" bash -c '! grep -q -E "^(r2 put|wrangler deploy --message)" "$1"' _ "$FAKE/calls"
+
+fresh
+r2store "$NEW_PATH" "$D$NEW_PATH" "$NEW_SHA"
+expect 0 "(i) the R2 key already holds this engine: checked, not uploaded again" "R2 ok +assets/webzjs_wallet_bg-N3wN3wN3" release "$C"
+check "(i) ... no put" no_put
+
+fresh
+rm "$FAKE/r2/$(san "${OLD_PATH#/}").bytes"
+expect 1 "an engine of an earlier release is missing from R2" "from an earlier release\) is missing" release "$C"
+
+fresh
+cfput accounts/acct/workers/scripts/celari-app/settings "$(jq -c '.result.compatibility_date = "2025-01-01"' <<<"$LIVE_SETTINGS")"
+expect 1 "(l) the live compatibility_date differs" "DIFFERS +compatibility_date" release "$C"
+check "(l) ... nothing uploaded, no deploy" bash -c '! grep -q -E "^(r2 put|wrangler)" "$1"' _ "$FAKE/calls"
+fresh
+cfput accounts/acct/workers/scripts/celari-app/settings "$(jq -c '.result.compatibility_date = "2025-01-01"' <<<"$LIVE_SETTINGS")"
+expect 0 "(l) ... deployed with --accept-config-change" "accept-config-change" release "$C" --accept-config-change
+
+fresh
+printf 'content-type: text/html\n' >"$FAKE/site/nf.headers"
+expect 1 "(l) the live not_found_handling differs (a 404 page)" "DIFFERS +not_found_handling" release "$C"
+
+fresh
+printf 200 >"$FAKE/site/nf.code"
+expect 1 "(l) the live not_found_handling differs (SPA fallback)" 'not_found_handling: live "single-page-application"' release "$C"
+
+fresh
+cfput accounts/acct/workers/scripts/celari-app/subdomain '{"success": true, "result": {"enabled": false, "previews_enabled": false}}'
+expect 1 "(l) workers.dev differs, and it is not undone by a rollback" "workers_dev: live false.*NOT restore" release "$C"
+
+fresh
+cfput 'accounts/acct/workers/domains?service=celari-app' '{"success": true, "result": []}'
+cfput zones/z1/workers/routes '{"success": true, "result": [{"pattern": "app.celariwallet.com/*", "script": "celari-app"}]}'
+expect 1 "(l) a zone route instead of the custom domain" "DIFFERS +routes" release "$C"
+
+fresh
+cfput accounts/acct/builds/workers/tag1/triggers '{"success": true, "result": [{"trigger_uuid": "t", "branch_includes": ["main"]}]}'
+expect 1 "(m) the Worker is connected to Workers Builds (Git)" "Workers Builds" release "$C"
+check "(m) ... nothing uploaded, no deploy" bash -c '! grep -q -E "^(r2 put|wrangler)" "$1"' _ "$FAKE/calls"
+fresh
+rm "$FAKE/cf/$(san accounts/acct/builds/workers/tag1/triggers)"
+expect 1 "(m) the Workers Builds triggers cannot be read" "could not read the Workers Builds triggers" release "$C" --accept-config-change
+
+fresh
+cfput accounts/acct/workers/scripts/celari-app/deployments '{"success": true, "result": {"deployments": [{"versions": [{"version_id": "a", "percentage": 50}, {"version_id": "b", "percentage": 50}]}]}}'
+expect 1 "a gradual deployment in progress" "gradual deployment" release "$C"
+
+# Commits on main that change deploy/cloudflare/. Each needs its own run and artifact.
+commit_on_main() {
+  git -C "$R" add -A
+  git -C "$R" commit -q -m "$1"
+  git -C "$R" push -q origin main
+  git -C "$R" rev-parse HEAD
+}
+reset_main() {
+  git -C "$R" reset -q --hard "$C"
+  git -C "$R" push -q -f origin main
+}
+
+fresh
+sed -i.bak 's/^compatibility_date = "\(.*\)"$/compatibility_date = "\1" # UNCONFIRMED/' "$R/deploy/cloudflare/wrangler.toml"
+rm "$R/deploy/cloudflare/wrangler.toml.bak"
+U="$(commit_on_main "unconfirmed")"
+runs "$U"
+expect 1 "wrangler.toml still has UNCONFIRMED settings" "UNCONFIRMED" release "$U" --accept-config-change
+check "... no R2 or wrangler call" bash -c '! grep -q -E "^(r2|wrangler) " "$1"' _ "$FAKE/calls"
+fresh
+runs "$U"
+expect 1 "--dry-run with UNCONFIRMED settings: reports it, still bundles, exits 1" "WOULD REFUSE: wrangler.toml" release "$U" --dry-run
+check "... and it bundled" grep -q '^wrangler deploy --dry-run' "$FAKE/calls"
+reset_main
+
+fresh
+toml "$NEW_PATH"
+printf '[%s]\n' "$NEW_ENGINE" >"$R/deploy/cloudflare/engines.json"
+X="$(commit_on_main "drop the old engine")"
+runs "$X"
+expect 1 "(R15) engines.json dropped an engine of the last release" "only grows" release "$X"
+reset_main
+
+fresh
+toml "$OLD_PATH"
+printf '[%s]\n' "$OLD_ENGINE" >"$R/deploy/cloudflare/engines.json"
+Y="$(commit_on_main "engine not listed")"
+runs "$Y"
+expect 1 "the engine of this build is not in engines.json: refused, with the entry to add" "add \{\"path\": \"$NEW_PATH\", \"size\": $NEW_SIZE" release "$Y"
+reset_main
+
+echo "$passed passed, $failed failed"
+[ "$failed" = 0 ]

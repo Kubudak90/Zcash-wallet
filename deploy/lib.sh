@@ -1,0 +1,288 @@
+# Shared by deploy/release.sh and scripts/verify-live.sh (audit 2026-11-14, H1.3, H1.5): finding
+# CI's push run of a commit, downloading and verifying its signed release artifact, and talking
+# to Cloudflare (API, R2, the live site). Sourced, not run.
+#
+# Every outside program can be replaced, so tests/scripts/ can run both scripts with stand-ins
+# and no network: GH (gh), CURL (curl, for the live site), CF_API (a command that prints the JSON
+# of one Cloudflare API path), R2 (a command that implements r2_s3 below), NPM, WRANGLER.
+
+REPO=Kubudak90/Zcash-wallet
+CI_WORKFLOW=.github/workflows/ci.yml
+R2_BUCKET=celari-app-wasm
+# Cloudflare's limit for one static asset; larger files (the engine wasm) are served from R2.
+STATIC_LIMIT=$((25 * 1024 * 1024))
+EMPTY_SHA256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+
+GH="${GH:-gh}"
+CURL="${CURL:-curl}"
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+say() { printf '%s\n' "$*" >&2; }
+
+# mapfile, and "${a[@]}" of an empty array under set -u: bash 4.4 or later (macOS ships 3.2).
+need_bash44() {
+  if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
+    die "needs bash 4.4 or later (this is $BASH_VERSION; on macOS: brew install bash, then run it with that bash)"
+  fi
+}
+
+need_tools() {
+  local t
+  for t in "$@"; do command -v "$t" >/dev/null || die "$t not found"; done
+}
+
+if command -v sha256sum >/dev/null; then SHA256SUM=(sha256sum); else SHA256SUM=(shasum -a 256); fi
+
+sha256_of() { "${SHA256SUM[@]}" <"$1" | cut -c 1-64; }
+
+# The hash list CI writes for dist/ (and scripts/webzjs-vendor.sha256 for vendor/).
+hash_list() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r "${SHA256SUM[@]}"); }
+
+file_size() { wc -c <"$1" | tr -d ' '; }
+
+hex_to_base64() { printf '%s' "$1" | xxd -r -p | base64 | tr -d '\n'; }
+
+# gh must know `attestation verify --source-digest` (gh 2.6x and later).
+need_gh_attestation() {
+  "$GH" attestation verify --help 2>&1 | grep -q -- '--source-digest' ||
+    die "this gh cannot check an attestation's source commit (attestation verify --source-digest); update gh"
+}
+
+# find_push_run <commit>: the id of CI's successful push run of <commit> on main in this
+# repository. Several (re-runs): the newest; all are printed.
+find_push_run() {
+  local commit="$1" lines line id event branch sha conclusion path repo created
+  lines="$("$GH" api -X GET "repos/$REPO/actions/workflows/ci.yml/runs" \
+    -f event=push -f branch=main -f head_sha="$commit" -f status=success -f per_page=100 \
+    --jq '.workflow_runs[] | [.id, .event, .head_branch, .head_sha, .conclusion, .path, .head_repository.full_name, .created_at] | @tsv')" ||
+    die "could not list the CI runs of $commit"
+  local ok=()
+  while IFS=$'\t' read -r id event branch sha conclusion path repo created; do
+    [ -n "$id" ] || continue
+    if [[ "$id" =~ ^[0-9]+$ ]] && [ "$event" = push ] && [ "$branch" = main ] && [ "$sha" = "$commit" ] &&
+      [ "$conclusion" = success ] && [ "$path" = "$CI_WORKFLOW" ] && [ "$repo" = "$REPO" ]; then
+      ok+=("$created"$'\t'"$id")
+    else
+      say "not used: run $id ($event of $branch at $sha, $conclusion, $path, $repo)"
+    fi
+  done <<<"$lines"
+  [ "${#ok[@]}" -gt 0 ] || die "no successful push run of $commit on main ($CI_WORKFLOW in $REPO); push it to main and wait for CI"
+  if [ "${#ok[@]}" -gt 1 ]; then
+    say "several successful push runs of $commit; using the newest:"
+    printf '  %s\n' "${ok[@]}" >&2
+  fi
+  printf '%s\n' "${ok[@]}" | LC_ALL=C sort -r | head -n 1 | cut -f 2
+}
+
+# download_release <run id> <dir>: the run's celari-release artifact, into <dir> (made here).
+download_release() {
+  "$GH" run download "$1" -R "$REPO" -n celari-release -D "$2" ||
+    die "could not download celari-release of run $1 (artifacts expire after 90 days: re-run it with gh run rerun $1 -R $REPO, then try again)"
+}
+
+# verify_attestation <list file> <commit>: the list was signed by this repository's CI workflow,
+# on GitHub's runners, for a push of <commit> to main.
+verify_attestation() {
+  "$GH" attestation verify "$1" -R "$REPO" \
+    --signer-workflow "$REPO/$CI_WORKFLOW" \
+    --source-ref refs/heads/main \
+    --source-digest "$2" \
+    --deny-self-hosted-runners ||
+    die "the attestation of $(basename "$1") does not verify for $2 (signed by $REPO/$CI_WORKFLOW on refs/heads/main)"
+}
+
+# check_release_tree <artifact dir> <commit>: the artifact is exactly dist/ and
+# release/celari-dist.sha256, and dist/ is what the (attested) list says; its wasm files are the
+# commit's pinned engine, its CSP and _headers are the commit's.
+check_release_tree() {
+  local a="$1" commit="$2" odd top inner
+  odd="$(find "$a" ! -type f ! -type d -exec ls -ldb -- {} + 2>&1)" || odd="${odd:-the artifact cannot be listed}"
+  [ -z "$odd" ] || die "the artifact holds entries that are not regular files or directories: $(printf '%s' "$odd" | cat -v)"
+  top="$(cd "$a" && find . -mindepth 1 -maxdepth 1 -print | LC_ALL=C sort)"
+  inner="$(cd "$a" && find release -mindepth 1 -print 2>/dev/null)"
+  [ "$top" = $'./dist\n./release' ] && [ "$inner" = release/celari-dist.sha256 ] && [ -d "$a/dist" ] ||
+    die "the artifact must hold exactly dist/ and release/celari-dist.sha256; it holds: $(printf '%s ' $top $inner | cat -v)"
+  hash_list "$a/dist" | cmp -s - "$a/release/celari-dist.sha256" ||
+    die "dist/ does not match release/celari-dist.sha256: $(hash_list "$a/dist" | diff "$a/release/celari-dist.sha256" - | cat -v | head -n 20)"
+
+  local pinned wasm sum
+  pinned="$(git -C "$ROOT" show "$commit:scripts/webzjs-vendor.sha256")" || die "no scripts/webzjs-vendor.sha256 at $commit"
+  wasm="$(grep -E '\.wasm$' "$a/release/celari-dist.sha256" | cut -c 1-64)"
+  [ -n "$wasm" ] || die "release/celari-dist.sha256 lists no .wasm"
+  for sum in $wasm; do
+    grep -q "^$sum  \./" <<<"$pinned" || die "a wasm of dist/ ($sum) is not in scripts/webzjs-vendor.sha256 at $commit"
+  done
+
+  local headers csp meta
+  headers="$(git -C "$ROOT" show "$commit:public/_headers")" || die "no public/_headers at $commit"
+  cmp -s <(printf '%s\n' "$headers") "$a/dist/_headers" || die "dist/_headers is not public/_headers of $commit"
+  csp="$(sed -n 's/^  Content-Security-Policy: //p' <<<"$headers")"
+  csp="${csp%; frame-ancestors \'none\'}"
+  [ -n "$csp" ] || die "no Content-Security-Policy in public/_headers at $commit"
+  meta="$(sed -n 's|.*<meta http-equiv="Content-Security-Policy" content="\([^"]*\)" />.*|\1|p' "$a/dist/index.html")"
+  [ "$meta" = "$csp" ] || die "the CSP <meta> of dist/index.html is not the CSP of $commit"
+}
+
+# The Cloudflare API: cf_api <path> prints the JSON of GET /client/v4/<path>, and fails unless
+# Cloudflare answered success.
+cf_api() {
+  local out
+  if [ -n "${CF_API:-}" ]; then
+    out="$("$CF_API" "$1")" || return 1
+  else
+    [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || die "set CLOUDFLARE_API_TOKEN (and CLOUDFLARE_ACCOUNT_ID); see deploy/README.md"
+    out="$(curl --proto =https --tlsv1.2 -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+      "https://api.cloudflare.com/client/v4/$1")" || return 1
+  fi
+  jq -e '.success == true' >/dev/null <<<"$out" || { say "Cloudflare API $1: $(jq -c '.errors // .' <<<"$out" 2>/dev/null)"; return 1; }
+  printf '%s\n' "$out"
+}
+
+# R2 through its S3 API, so an upload carries its SHA-256 (the Worker serves only objects with
+# one; R2 computes none itself) and is a single PUT (multipart objects have none either):
+#   r2 head <key>                 prints "<http status> <size> <x-amz-checksum-sha256, base64>"
+#   r2 get <key> <file>
+#   r2 put <key> <file> <sha256>  a single-part PUT with x-amz-checksum-sha256, only if the key is absent
+r2() {
+  if [ -n "${R2:-}" ]; then "$R2" "$@"; else r2_s3 "$@"; fi
+}
+
+r2_s3() {
+  local op="$1" key="$2" url hdr code
+  for v in CLOUDFLARE_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+    [ -n "${!v:-}" ] || die "set $v (an R2 API token for $R2_BUCKET; see deploy/README.md)"
+  done
+  url="https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com/$R2_BUCKET/$key"
+  local s3=(--proto =https --tlsv1.2 -sS --aws-sigv4 "aws:amz:auto:s3" --user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY")
+  case "$op" in
+    head)
+      hdr="$(mktemp)"
+      code="$(curl "${s3[@]}" -I -H 'x-amz-checksum-mode: ENABLED' -H "x-amz-content-sha256: $EMPTY_SHA256" \
+        -D "$hdr" -o /dev/null -w '%{http_code}' "$url")" || { rm -f "$hdr"; return 1; }
+      printf '%s %s %s\n' "$code" \
+        "$(tr -d '\r' <"$hdr" | sed -n 's/^[Cc]ontent-[Ll]ength: *//p' | tail -n 1)" \
+        "$(tr -d '\r' <"$hdr" | sed -n 's/^[Xx]-[Aa]mz-[Cc]hecksum-[Ss][Hh][Aa]256: *//p' | tail -n 1)"
+      rm -f "$hdr"
+      ;;
+    get)
+      curl "${s3[@]}" -f -H "x-amz-content-sha256: $EMPTY_SHA256" -o "$3" "$url"
+      ;;
+    put)
+      curl "${s3[@]}" -f -X PUT -H 'Content-Type: application/wasm' -H 'If-None-Match: *' \
+        -H "x-amz-checksum-sha256: $(hex_to_base64 "$4")" -H "x-amz-content-sha256: $4" \
+        --upload-file "$3" "$url" -o /dev/null
+      ;;
+    *) die "r2: unknown operation $op" ;;
+  esac
+}
+
+# r2_check <key> <size> <sha256 hex> <scratch file>: "absent", or "ok" when the object is what
+# the Worker checks (size and stored SHA-256) and its bytes hash the same; anything else stops.
+r2_check() {
+  local key="$1" size="$2" sha="$3" tmp="$4" head code have_size have_sum
+  head="$(r2 head "$key")" || die "R2: could not read $key"
+  read -r code have_size have_sum <<<"$head"
+  case "$code" in
+    404) echo absent; return 0 ;;
+    200) ;;
+    *) die "R2: HEAD $key answered $code" ;;
+  esac
+  [ "$have_size" = "$size" ] || die "R2: $key exists with $have_size bytes, not $size; refusing (an engine key is never overwritten)"
+  [ -n "$have_sum" ] || die "R2: $key exists without a SHA-256 checksum, so the Worker would answer 503; refusing (it is never overwritten: give the engine a new name, or delete the object by hand after checking it)"
+  [ "$have_sum" = "$(hex_to_base64 "$sha")" ] || die "R2: $key exists with another SHA-256 checksum; refusing"
+  r2 get "$key" "$tmp" || die "R2: could not download $key"
+  [ "$(sha256_of "$tmp")" = "$sha" ] || die "R2: the bytes of $key do not hash to $sha; refusing"
+  rm -f "$tmp"
+  echo ok
+}
+
+# http_get <url> <body file> <headers file> [header...]: one request to the live site, no
+# redirect followed (a 3xx is an answer, never content); prints the status.
+http_get() {
+  local url="$1" body="$2" hdrs="$3" extra=() h
+  shift 3
+  for h in "$@"; do extra+=(-H "$h"); done
+  "$CURL" --proto =https --tlsv1.2 -sS --max-redirs 0 "${extra[@]}" -D "$hdrs" -o "$body" -w '%{http_code}' "$url"
+}
+
+# header_value <headers file> <name>: the last value of a response header (case-insensitive).
+header_value() {
+  tr -d '\r' <"$1" | awk -v n="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" '
+    { i = index($0, ":"); if (i > 0 && tolower(substr($0, 1, i - 1)) == n) { v = substr($0, i + 1); sub(/^[ \t]+/, "", v); out = v } }
+    END { if (out != "") print out }'
+}
+
+# live_config <expected.json> <origin> <scratch dir>: the live Worker's settings in the shape of
+# config.mjs expectedConfig (read-only). From the API: compatibility date and flags, bindings,
+# workers.dev and preview URLs, logpush, observability, custom domains and zone routes. From
+# requests to the site: not_found_handling (a navigation to a path that does not exist) and
+# whether html_handling redirects (/index.html). Also writes <scratch>/version (the deployed
+# version id) and <scratch>/builds (the Workers Builds triggers: Git integration).
+live_config() {
+  local want="$1" origin="$2" s="$3" acc name settings sub domains zones routes z tag deps nf html code ctype
+  acc="${CLOUDFLARE_ACCOUNT_ID:?set CLOUDFLARE_ACCOUNT_ID}"
+  name="$(jq -r .name "$want")"
+  settings="$(cf_api "accounts/$acc/workers/scripts/$name/settings")" || die "could not read the settings of $name"
+  sub="$(cf_api "accounts/$acc/workers/scripts/$name/subdomain")" || die "could not read the workers.dev setting of $name"
+  domains="$(cf_api "accounts/$acc/workers/domains?service=$name")" || die "could not read the custom domains"
+  routes="$(jq -c '[.result[]? | select(.service == $n) | "custom_domain \(.hostname)"]' --arg n "$name" <<<"$domains")"
+  zones="$(cf_api "zones?account.id=$acc&per_page=50")" || die "could not list the zones"
+  for z in $(jq -r '.result[]?.id' <<<"$zones"); do
+    local zr
+    zr="$(cf_api "zones/$z/workers/routes")" || die "could not read the Worker routes of zone $z"
+    routes="$(jq -c --argjson have "$routes" --arg n "$name" '$have + [.result[]? | select(.script == $n) | "route \(.pattern)"]' <<<"$zr")"
+  done
+
+  deps="$(cf_api "accounts/$acc/workers/scripts/$name/deployments")" || die "could not read the deployments of $name"
+  jq -r '.result.deployments[0].versions // [] | if length == 1 and .[0].percentage == 100 then .[0].version_id else "split" end' \
+    <<<"$deps" >"$s/version"
+  [ "$(cat "$s/version")" != split ] || die "$name is in a gradual deployment (several versions); finish or roll it back first"
+
+  tag="$(cf_api "accounts/$acc/workers/scripts" | jq -r --arg n "$name" '.result[]? | select(.id == $n) | .tag')" ||
+    die "could not list the Worker scripts"
+  if [ -n "$tag" ] && cf_api "accounts/$acc/builds/workers/$tag/triggers" >"$s/builds.json"; then
+    jq -r '.result // [] | length' "$s/builds.json" >"$s/builds"
+  else
+    echo unknown >"$s/builds"
+  fi
+
+  code="$(http_get "$origin/.well-known/celari-preflight-$RANDOM$RANDOM" "$s/nf.body" "$s/nf.h" \
+    'Sec-Fetch-Mode: navigate' 'Sec-Fetch-Dest: document')" || die "could not reach $origin"
+  ctype="$(header_value "$s/nf.h" content-type)"
+  case "$code" in
+    200) nf=single-page-application ;;
+    404) if [[ "$ctype" == text/html* ]]; then nf=404-page; else nf=none; fi ;;
+    *) nf="unknown (HTTP $code)" ;;
+  esac
+  code="$(http_get "$origin/index.html" "$s/ix.body" "$s/ix.h" 'Sec-Fetch-Mode: navigate' 'Sec-Fetch-Dest: document')" ||
+    die "could not reach $origin"
+  case "$code" in
+    200) html=none ;;
+    307 | 308) if [ "$(header_value "$s/ix.h" location)" = / ]; then html=redirects; else html="unknown (HTTP $code to $(header_value "$s/ix.h" location))"; fi ;;
+    *) html="unknown (HTTP $code)" ;;
+  esac
+
+  jq -n --arg name "$name" --argjson s "$settings" --argjson sub "$sub" --argjson routes "$routes" \
+    --arg nf "$nf" --arg html "$html" '{
+      name: $name,
+      compatibility_date: $s.result.compatibility_date,
+      compatibility_flags: ($s.result.compatibility_flags // [] | sort),
+      bindings: ([$s.result.bindings[]? | "\(.type) \(.name)" + (if .bucket_name then " \(.bucket_name)" else "" end)] | sort),
+      workers_dev: $sub.result.enabled,
+      preview_urls: $sub.result.previews_enabled,
+      logpush: ($s.result.logpush // false),
+      observability: ($s.result.observability.enabled // false),
+      routes: ($routes | sort),
+      html_handling: $html,
+      not_found_handling: $nf
+    }'
+}
+
+# newest_release_tag: the newest app-* tag reachable from origin/main, or nothing.
+newest_release_tag() {
+  git -C "$ROOT" tag --merged origin/main --sort=-creatordate --list 'app-*' | head -n 1
+}

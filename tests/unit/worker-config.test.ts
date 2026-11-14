@@ -52,7 +52,8 @@ describe('deploy/cloudflare/wrangler.toml', () => {
   });
 
   it('routes exactly the engines of engines.json to the Worker', () => {
-    expect(cfg.run_worker_first).toEqual(ENGINES.map((e) => e.path).sort());
+    const assets = parseToml(TOML).data.assets as { run_worker_first: string[] };
+    expect([...assets.run_worker_first].sort()).toEqual(ENGINES.map((e) => e.path).sort());
     expect(() => checkEngines(parseToml(TOML), ENGINES)).not.toThrow();
   });
 });

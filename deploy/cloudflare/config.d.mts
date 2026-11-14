@@ -19,7 +19,6 @@ export interface ExpectedConfig {
   routes: string[];
   html_handling: 'none' | 'redirects';
   not_found_handling: 'single-page-application' | '404-page' | 'none';
-  run_worker_first: string[];
 }
 
 export function parseToml(text: string): ParsedToml;
