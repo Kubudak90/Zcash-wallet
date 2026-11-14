@@ -400,3 +400,43 @@ test('a version 2 wallet without its database still rebuilds without asking', as
   await expect(page.getByTestId('rebuild-consent')).toHaveCount(0);
   await expect(page.getByTestId('vault-v1-notice')).toHaveCount(0);
 });
+
+// Audit 2026-11-14, M1.1: the version 3 upgrade is dormant (VAULT_WRITE_VERSION stays 2), so no
+// flow of the app reaches storage.upgradeVaultAndDb yet, and the unit tests run it over a mock.
+// Here it runs over the browser's IndexedDB, loaded from the dev server like the app's own copy.
+test('the dormant version 3 upgrade stores the vault and its blobs in one transaction, or nothing', async ({ page }) => {
+  await createWallet(page);
+  // On the lock screen nothing saves meanwhile.
+  await lock(page);
+  const vault = (await idb(page, 'vault')) as { v: number; kdf: { salt: string } };
+  const db = (await idb(page, 'db')) as { iv: string; ct: string };
+  // A removed wallet's leftover, which the upgrade does not name (reviewer D4-R10).
+  const leftover = { iv: 'bGVmdG92ZXI=', ct: 'AAAA' };
+  await idbPut(page, 'db-legacy', leftover);
+  const upgrade = (salt: string, expectedIv: string) =>
+    page.evaluate(
+      async ([path, record, s, iv]) => {
+        const { storage } = (await import(/* @vite-ignore */ path)) as typeof import('../../src/lib/storage');
+        const next = { ...record, v: 3, kdf: { ...record.kdf, salt: s } } as Parameters<typeof storage.upgradeVaultAndDb>[0];
+        return storage.upgradeVaultAndDb(next, { db: { iv: 'cmVzZWFsZWQ=', ct: 'BBBB' } }, s, { db: iv });
+      },
+      ['/src/lib/storage.ts', vault, salt, expectedIv] as const,
+    );
+  const unchanged = async () => {
+    expect(await idb(page, 'vault')).toEqual(vault);
+    expect(await idb(page, 'db')).toEqual(db);
+    expect(await idb(page, 'db-legacy')).toEqual(leftover);
+  };
+
+  // The database was saved again since it was read (another IV): nothing is written.
+  expect(await upgrade(vault.kdf.salt, 'c3RhbGU=')).toBe(false);
+  await unchanged();
+  // The stored vault is another wallet's (another salt): nothing is written.
+  expect(await upgrade('AAAAAAAAAAAAAAAAAAAAAA==', db.iv)).toBe(false);
+  await unchanged();
+  // Unchanged since: the vault and the database go in together, the leftover stays.
+  expect(await upgrade(vault.kdf.salt, db.iv)).toBe(true);
+  expect(await idb(page, 'vault')).toEqual({ ...vault, v: 3 });
+  expect(await idb(page, 'db')).toEqual({ iv: 'cmVzZWFsZWQ=', ct: 'BBBB' });
+  expect(await idb(page, 'db-legacy')).toEqual(leftover);
+});
