@@ -159,6 +159,13 @@ jobs:
     # wasm; the wasm records the compiler's version, so it is part of what
     # scripts/webzjs-vendor.sha256 pins (22.04's default clang is 14).
     runs-on: ubuntu-24.04
+    # What the attest job may sign (review of the release pipeline, item 1): the artifact this
+    # job uploaded, by its id, and the SHA-256 of the hash list as this job wrote it, before
+    # any test tooling ran. An artifact's name says nothing about who uploaded it: another job
+    # of the run, or a later step of this one, could upload something else under it.
+    outputs:
+      release_artifact_id: ${{ steps.upload_release.outputs.artifact-id }}
+      release_list_sha256: ${{ steps.release_list.outputs.sha256 }}
     env:
       # From github.com/wasm-bindgen/wasm-pack/releases. The release publishes
       # no checksum file; this hash was computed from repeated downloads of the
@@ -398,27 +405,13 @@ jobs:
           done < <(find dist -type f -size +26214400c -print0)
       # The security contact (audit 2026-11-14, L13; RFC 9116). Vite copies public/.well-known/
       # into dist/; the release upload keeps it with include-hidden-files, and the attest job
-      # checks that it arrived. An Expires 30 days away or less fails here, so it is renewed
-      # (public/ and landing/public/, see SECURITY.md) before it lapses on the live site.
+      # checks that it arrived. scripts/security-txt.mjs: the file is there, has the site's
+      # Canonical line and one Expires. From 60 days before Expires this step warns (an
+      # annotation), so the file is renewed in time (public/ and landing/public/, SECURITY.md);
+      # it fails only once the date has passed. This job is one a release needs, and a near
+      # date must not keep an urgent fix from shipping (review of the release pipeline, item 17).
       - name: dist/.well-known/security.txt is current
-        run: |
-          f=dist/.well-known/security.txt
-          [ -f "$f" ] || { echo "::error title=security.txt::$f is missing"; exit 1; }
-          grep -q -x -F 'Canonical: https://app.celariwallet.com/.well-known/security.txt' "$f" ||
-            { echo "::error title=security.txt::$f has no Canonical line for app.celariwallet.com"; exit 1; }
-          expires="$(sed -n 's/^Expires: //p' "$f")"
-          [ "$(printf '%s\n' "$expires" | grep -c .)" = 1 ] || { echo "::error title=security.txt::$f needs exactly one Expires"; exit 1; }
-          node -e '
-            const t = Date.parse(process.argv[1]);
-            const left = (t - Date.now()) / 86400000;
-            if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(process.argv[1]) || Number.isNaN(t)) {
-              console.log(`::error title=security.txt::Expires is not an RFC 3339 UTC time: ${process.argv[1]}`); process.exit(1);
-            }
-            if (left <= 30) {
-              console.log(`::error title=security.txt::Expires ${process.argv[1]} is ${Math.floor(left)} days away: renew public/ and landing/public/.well-known/security.txt (SECURITY.md)`); process.exit(1);
-            }
-            console.log(`security.txt expires on ${process.argv[1]}, in ${Math.floor(left)} days`);
-          ' "$expires"
+        run: node scripts/security-txt.mjs dist/.well-known/security.txt https://app.celariwallet.com
 
       # The release artifact (audit 2026-11-14, H1.1). Right after the build, before any test
       # tooling runs, dist/ is copied out of the workspace and its hash list is written next
@@ -431,6 +424,7 @@ jobs:
       # list only once this whole job passed (needs: webzjs), so a failed smoke test means no
       # attestation, and deploy/release.sh deploys only attested runs.
       - name: Hash list of dist/
+        id: release_list
         run: |
           # Files and directories only, since the list only covers files; names go to the
           # log through ls -b / cat -v, as in the vendor/ checks above.
@@ -451,8 +445,11 @@ jobs:
           [ -s "$list" ] || { echo "::error::dist/ has no files"; exit 1; }
           echo "SHA-256 of dist/ ($(wc -l < "$list") files):"
           cat -v "$list"
-          echo "SHA-256 of the list: $(sha256sum "$list" | cut -d ' ' -f 1)"
+          list_sha256="$(sha256sum "$list" | cut -d ' ' -f 1)"
+          echo "SHA-256 of the list: $list_sha256"
+          echo "sha256=$list_sha256" >> "$GITHUB_OUTPUT"
       - name: Upload the release artifact (push to main, built from source)
+        id: upload_release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.plan.outputs.from_source == 'true' && steps.plan.outputs.have_list == 'true' && steps.check.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -476,7 +473,9 @@ jobs:
   # A job of its own so that only it holds id-token: write and attestations: write, and it
   # runs no repository or third-party code besides the two pinned actions: no checkout, the
   # pinned vendor list is fetched as one file through the API. needs: webzjs, so it runs only
-  # when the build, the list, the upload and the smoke test all succeeded.
+  # when the build, the list, the upload and the smoke test all succeeded. It downloads the
+  # artifact the build job uploaded by its id, not by its name, and signs the list only if it
+  # hashes to what the build job wrote (review of the release pipeline, item 1).
   attest:
     name: Attest the release hash list
     needs: webzjs
@@ -490,13 +489,32 @@ jobs:
       run:
         shell: bash
     steps:
+      # Without an id the download below would take every artifact of the run.
+      - name: The build job named its artifact and its hash list
+        env:
+          ARTIFACT_ID: ${{ needs.webzjs.outputs.release_artifact_id }}
+          LIST_SHA256: ${{ needs.webzjs.outputs.release_list_sha256 }}
+        run: |
+          if [[ ! "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || [[ ! "$LIST_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error title=celari-release::the build job gave no artifact id or no SHA-256 of the hash list; nothing is signed"
+            exit 1
+          fi
+          echo "artifact $ARTIFACT_ID, release/celari-dist.sha256 $LIST_SHA256"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: celari-release
+          artifact-ids: ${{ needs.webzjs.outputs.release_artifact_id }}
           path: ${{ runner.temp }}/rel
       - name: Check the artifact against its hash list
         working-directory: ${{ runner.temp }}/rel
+        env:
+          LIST_SHA256: ${{ needs.webzjs.outputs.release_list_sha256 }}
         run: |
+          # The list in the downloaded artifact is the one the build job wrote.
+          got="$(sha256sum release/celari-dist.sha256 2>/dev/null | cut -d ' ' -f 1)" || got=""
+          if [ -z "$LIST_SHA256" ] || [ "$got" != "$LIST_SHA256" ]; then
+            echo "::error title=celari-release::release/celari-dist.sha256 of the downloaded artifact hashes to '$got'; the build job wrote $LIST_SHA256. Nothing is signed."
+            exit 1
+          fi
           odd="$(find . ! -type f ! -type d -exec ls -ldb -- {} +)" || odd="the artifact cannot be listed"
           if [ -n "$odd" ]; then
             printf 'Not a regular file or directory:\n%s\n' "$odd" | cat -v
