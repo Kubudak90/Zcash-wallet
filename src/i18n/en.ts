@@ -122,6 +122,18 @@ export const en = {
     'Celari could not read this wallet’s saved data, so it changed nothing. Reload the page and try again. If it keeps failing, you can remove the wallet from this browser and add it again with your viewing key (uview1…).',
   'unlock.dbNewer':
     'This wallet was saved by a newer version of Celari than the one running now, which cannot open it. Nothing was changed and your funds are safe. Reload the page to get the newer version.',
+  'unlock.walletMismatch':
+    'The wallet data saved in this browser does not belong together: it was replaced, maybe by someone else. Nothing was opened or changed. Remove the wallet from this browser and restore it from your own recovery phrase.',
+  'unlock.walletMismatchView':
+    'The wallet data saved in this browser does not belong together: it was replaced, maybe by someone else. Nothing was opened or changed. Remove the wallet from this browser and add it again with your own viewing key (uview1…).',
+  'unlock.rebuildTitle': 'Rebuild this wallet?',
+  'unlock.rebuildMissing': 'This wallet’s saved data is missing.',
+  'unlock.rebuildOldFormat': 'This wallet’s saved data was written by an older version of Celari.',
+  'unlock.rebuildConsent':
+    'Celari can rebuild it from the recovery phrase stored with the wallet and rescan the chain from block {height}, which can take an hour or more. If you did not expect this, someone may have replaced this wallet: do not rebuild it; remove it and restore it from your own recovery phrase. To rebuild, enter your password again.',
+  'unlock.rebuildConsentView':
+    'Celari can rebuild it from the viewing key stored with the wallet and rescan the chain from block {height}, which can take an hour or more. If you did not expect this, someone may have replaced this wallet: do not rebuild it; remove it and add it again with your own viewing key. To rebuild, enter your password again.',
+  'unlock.rebuildButton': 'Rebuild and rescan',
 
   'upgrade.rescanning':
     'Celari was updated for the new Zcash network rules and is rescanning this wallet from its starting block. This can take a while, an hour or more for an older wallet, and it runs only while Celari is unlocked: it pauses whenever the wallet locks (after {minutes} minutes without activity, or 1 minute in a background tab) and goes on when you unlock. Keep this tab open and in front, or raise the auto-lock time in Settings until it is done. Your funds are safe; the balance and history fill in as the scan goes on.',

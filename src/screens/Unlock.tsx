@@ -10,12 +10,24 @@ import { DEFAULT_SERVER } from '../lib/settings';
 import { UnsupportedVaultError, WrongPasswordError } from '../lib/vault';
 import { clearAutoLocked, useAutoLockReason } from '../state/autoLockNotice';
 import { useIdle } from '../state/useIdle';
-import { OtherTabError, WalletDataError } from '../state/controller';
+import { OtherTabError, RebuildConsentError, WalletDataError, WalletMismatchError } from '../state/controller';
 import { useController, useWallet } from '../state/wallet';
 import { EngravedC } from './AccountLayout';
 import { LanguageSwitch } from './LanguageSwitch';
 import { NetworkBanner } from './NetworkBanner';
 import { WipeWallet } from './Settings';
+
+/**
+ * The message for an unlock that failed without changing anything stored, so the screen can say
+ * that rather than only that it failed; null for any other error.
+ */
+function openFailureKey(error: unknown, view: boolean): MessageKey | null {
+  if (error instanceof OtherTabError) return 'common.otherTab';
+  if (error instanceof NewerDatabaseFormatError || error instanceof UnsupportedVaultError) return 'unlock.dbNewer';
+  if (error instanceof WalletDataError) return view ? 'unlock.dbUnreadableView' : 'unlock.dbUnreadable';
+  if (error instanceof WalletMismatchError) return view ? 'unlock.walletMismatchView' : 'unlock.walletMismatch';
+  return null;
+}
 
 export function Unlock() {
   const { t } = useI18n();
@@ -23,6 +35,8 @@ export function Unlock() {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  // Unlocking asked before rebuilding the database (audit 2026-11-14, M1.3).
+  const [consent, setConsent] = useState<RebuildConsentError | null>(null);
   const [forgot, setForgot] = useState(false);
   const { meta, softLocked, upgradeRescan, settings, settingsInvalid } = useWallet();
   const autoLocked = useAutoLockReason();
@@ -61,8 +75,13 @@ export function Unlock() {
       // read by whoever comes to the screen next. Flows that ask again after a failure (a
       // rebuild or repair consent) take it in their own field, cleared when they close.
       setPassword('');
-      setError(err);
       setBusy(false);
+      if (err instanceof RebuildConsentError) {
+        setError(null);
+        setConsent(err);
+        return;
+      }
+      setError(err);
     }
   }
 
@@ -88,17 +107,7 @@ export function Unlock() {
   }
 
   const wrongPassword = error instanceof WrongPasswordError;
-  // Unlocking changed nothing stored in these cases; say so rather than only that it failed.
-  const openFailure: MessageKey | null =
-    error instanceof OtherTabError
-      ? 'common.otherTab'
-      : error instanceof NewerDatabaseFormatError || error instanceof UnsupportedVaultError
-      ? 'unlock.dbNewer'
-      : error instanceof WalletDataError
-        ? meta?.kind === 'view'
-          ? 'unlock.dbUnreadableView'
-          : 'unlock.dbUnreadable'
-        : null;
+  const openFailure = openFailureKey(error, meta?.kind === 'view');
 
   // "Press Enter ↵ to unlock", with the key set as a key cap.
   const [hintBefore, hintAfter = ''] = t('unlock.enterHint', { key: '\u0000' }).split('\u0000');
@@ -162,45 +171,56 @@ export function Unlock() {
               <p data-testid="upgrade-rescan-locked">{t('unlock.upgradeRescan')}</p>
             </Notice>
           )}
-          <form className="stack lock-form" onSubmit={submit}>
-            <PasswordField
-              ref={field}
-              label={t('common.password')}
-              name="password"
-              value={password}
-              onChange={setPassword}
-              autoFocus
-              invalid={wrongPassword}
-              describedBy={wrongPassword ? errorId : undefined}
+          {/* One password field at a time: the consent takes the lock form's place (not `hidden`,
+              which .stack's display would undo), and closing it mounts the form again, focused. */}
+          {consent ? (
+            <RebuildConsent
+              consent={consent}
+              view={meta?.kind === 'view'}
+              autoLockMinutes={settings.autoLockMinutes}
+              onClose={() => setConsent(null)}
             />
-            {wrongPassword && (
-              <Notice tone="error">
-                <p id={errorId}>{t('unlock.wrongPassword')}</p>
-              </Notice>
-            )}
-            {error != null && !wrongPassword && (
-              <Notice tone="error">
-                {openFailure ? <p>{t(openFailure)}</p> : t('common.genericError')}
-                <ErrorDetails error={error} />
-              </Notice>
-            )}
-            {/* aria-disabled while busy: a disabled button would drop focus to <body>. */}
-            <button type="submit" className="primary" disabled={password === ''} aria-disabled={busy || undefined}>
-              {busy ? (
-                <>
-                  <Spinner /> {t('unlock.unlocking')}
-                </>
-              ) : (
-                t('unlock.button')
+          ) : (
+            <form className="stack lock-form" onSubmit={submit}>
+              <PasswordField
+                ref={field}
+                label={t('common.password')}
+                name="password"
+                value={password}
+                onChange={setPassword}
+                autoFocus
+                invalid={wrongPassword}
+                describedBy={wrongPassword ? errorId : undefined}
+              />
+              {wrongPassword && (
+                <Notice tone="error">
+                  <p id={errorId}>{t('unlock.wrongPassword')}</p>
+                </Notice>
               )}
-            </button>
-            {/* For the eye only: the form says it already, and screen readers know Enter. */}
-            <p className="lock-hint" aria-hidden="true">
-              {hintBefore}
-              <kbd>Enter ↵</kbd>
-              {hintAfter}
-            </p>
-          </form>
+              {error != null && !wrongPassword && (
+                <Notice tone="error">
+                  {openFailure ? <p>{t(openFailure)}</p> : t('common.genericError')}
+                  <ErrorDetails error={error} />
+                </Notice>
+              )}
+              {/* aria-disabled while busy: a disabled button would drop focus to <body>. */}
+              <button type="submit" className="primary" disabled={password === ''} aria-disabled={busy || undefined}>
+                {busy ? (
+                  <>
+                    <Spinner /> {t('unlock.unlocking')}
+                  </>
+                ) : (
+                  t('unlock.button')
+                )}
+              </button>
+              {/* For the eye only: the form says it already, and screen readers know Enter. */}
+              <p className="lock-hint" aria-hidden="true">
+                {hintBefore}
+                <kbd>Enter ↵</kbd>
+                {hintAfter}
+              </p>
+            </form>
+          )}
           <button
             type="button"
             className="link lock-forgot"
@@ -224,5 +244,97 @@ export function Unlock() {
         </p>
       </footer>
     </div>
+  );
+}
+
+/**
+ * Asks before unlocking rebuilds the database under a version 1 vault (audit 2026-11-14, M1.3):
+ * says why, from which block it rescans, and that an unexpected rebuild can mean a replaced
+ * wallet. The password is asked again here (the lock screen's field is cleared on every failure,
+ * L10) and cleared on every failure, after the idle time, and when the panel closes.
+ */
+function RebuildConsent({
+  consent,
+  view,
+  autoLockMinutes,
+  onClose,
+}: {
+  consent: RebuildConsentError;
+  view: boolean;
+  autoLockMinutes: number;
+  onClose: () => void;
+}) {
+  const { t, lang } = useI18n();
+  const controller = useController();
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const titleId = useId();
+  const errorId = useId();
+  useIdle(true, autoLockMinutes, () => setPassword(''), { hidden: true });
+
+  async function confirm(e: FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await controller.unlock(password, { rebuild: true });
+      clearAutoLocked();
+    } catch (err) {
+      setPassword('');
+      setError(err);
+      setBusy(false);
+    }
+  }
+
+  const height = consent.birthday.toLocaleString(lang === 'tr' ? 'tr-TR' : 'en-US');
+  const wrongPassword = error instanceof WrongPasswordError;
+  const openFailure = openFailureKey(error, view);
+  return (
+    <form className="stack danger-panel" data-testid="rebuild-consent" aria-labelledby={titleId} onSubmit={confirm}>
+      <h2 id={titleId}>{t('unlock.rebuildTitle')}</h2>
+      <p>{t(consent.reason === 'missing' ? 'unlock.rebuildMissing' : 'unlock.rebuildOldFormat')}</p>
+      <p>{t(view ? 'unlock.rebuildConsentView' : 'unlock.rebuildConsent', { height })}</p>
+      <PasswordField
+        label={t('common.password')}
+        name="rebuild-password"
+        value={password}
+        onChange={setPassword}
+        autoFocus
+        invalid={wrongPassword}
+        describedBy={wrongPassword ? errorId : undefined}
+      />
+      {wrongPassword && (
+        <Notice tone="error">
+          <p id={errorId}>{t('unlock.wrongPassword')}</p>
+        </Notice>
+      )}
+      {error != null && !wrongPassword && (
+        <Notice tone="error">
+          {openFailure ? <p>{t(openFailure)}</p> : t('common.genericError')}
+          <ErrorDetails error={error} />
+        </Notice>
+      )}
+      <button type="submit" className="primary" disabled={password === ''} aria-disabled={busy || undefined}>
+        {busy ? (
+          <>
+            <Spinner /> {t('unlock.unlocking')}
+          </>
+        ) : (
+          t('unlock.rebuildButton')
+        )}
+      </button>
+      <button
+        type="button"
+        className="secondary"
+        onClick={() => {
+          setPassword('');
+          onClose();
+        }}
+      >
+        {t('common.cancel')}
+      </button>
+    </form>
   );
 }

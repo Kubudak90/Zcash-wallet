@@ -293,8 +293,30 @@ function putV1Vault(page: Page, secret: object): Promise<void> {
   );
 }
 
+/** Deletes a key of Celari's IndexedDB store. */
+function idbDelete(page: Page, key: string): Promise<void> {
+  return page.evaluate(
+    (k) =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open('celari');
+        open.onsuccess = () => {
+          const tx = open.result.transaction('kv', 'readwrite');
+          tx.objectStore('kv').delete(k);
+          tx.oncomplete = () => {
+            open.result.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+      }),
+    key,
+  );
+}
+
 const V1_NOTICE =
   'Celari updated how this wallet’s recovery phrase is stored. You see this once, only if the wallet was created with Celari before 31 October 2026 and has not been opened since. If you have opened this wallet in this browser after 31 October 2026, someone may have replaced it: compare the Receive address with one you used before, or remove the wallet and restore it from your own recovery phrase.';
+const MISMATCH =
+  'The wallet data saved in this browser does not belong together: it was replaced, maybe by someone else. Nothing was opened or changed. Remove the wallet from this browser and restore it from your own recovery phrase.';
 
 test('a version 1 vault an older Celari stored opens with a one-time notice, then as version 2', async ({ page }) => {
   const words = await createWallet(page);
@@ -312,5 +334,69 @@ test('a version 1 vault an older Celari stored opens with a one-time notice, the
   await lock(page);
   await unlock(page);
   await expect(page.getByTestId('balance-total')).toContainText('1.75');
+  await expect(page.getByTestId('vault-v1-notice')).toHaveCount(0);
+});
+
+test('a vault replaced by another wallet\'s phrase is refused, and nothing is written', async ({ page }) => {
+  await createWallet(page);
+  const db = await idb(page, 'db');
+  await putV1Vault(page, {
+    kind: 'seed',
+    phrase: 'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote',
+  });
+  const forged = await idb(page, 'vault');
+  await lock(page);
+  await unlock(page);
+  await expect(page.getByText(MISMATCH)).toBeVisible();
+  await expect(lockScreen(page)).toBeVisible();
+  expect(await idb(page, 'vault')).toEqual(forged);
+  expect(await idb(page, 'db')).toEqual(db);
+});
+
+test('a version 1 vault without its database asks before rebuilding, with the password again', async ({ page }) => {
+  const words = await createWallet(page);
+  await putV1Vault(page, { kind: 'seed', phrase: words.join(' ') });
+  const meta = (await idb(page, 'meta')) as { birthday: number };
+  await idbDelete(page, 'db');
+  await lock(page);
+  await unlock(page);
+  const consent = page.getByTestId('rebuild-consent');
+  await expect(consent).toContainText('This wallet’s saved data is missing.');
+  await expect(consent).toContainText(`from block ${en(meta.birthday)}`);
+  // Nothing was written. The consent takes the lock form's place: one password field, its own, empty.
+  expect(await idb(page, 'db')).toBeUndefined();
+  expect(await idb(page, 'vault')).toMatchObject({ v: 1 });
+  await expect(page.getByRole('button', { name: 'Unlock' })).toHaveCount(0);
+  await expect(page.getByLabel('Password')).toHaveCount(1);
+  await expect(consent.getByLabel('Password')).toHaveValue('');
+  await expect(consent.getByLabel('Password')).toBeFocused();
+
+  // Cancel goes back to the lock screen, its field empty and focused.
+  await consent.getByLabel('Password').fill('typed, then cancelled');
+  await consent.getByRole('button', { name: 'Cancel' }).click();
+  await expect(consent).toHaveCount(0);
+  await expect(page.getByLabel('Password')).toHaveValue('');
+  await expect(page.getByLabel('Password')).toBeFocused();
+  await unlock(page);
+  await expect(consent).toBeVisible();
+  await consent.getByLabel('Password').fill('wrong password here');
+  await consent.getByRole('button', { name: 'Rebuild and rescan' }).click();
+  await expect(consent.getByText('Wrong password.')).toBeVisible();
+  await expect(consent.getByLabel('Password')).toHaveValue('');
+  await consent.getByLabel('Password').fill(PASSWORD);
+  await consent.getByRole('button', { name: 'Rebuild and rescan' }).click();
+  await expect(page.getByTestId('vault-v1-notice')).toBeVisible();
+  await expect(status(page)).toHaveText(`Up to date · block ${en(TIP)}`, { timeout: 20_000 });
+  expect(await idb(page, 'vault')).toMatchObject({ v: 2 });
+  expect(await idb(page, 'db')).toBeDefined();
+});
+
+test('a version 2 wallet without its database still rebuilds without asking', async ({ page }) => {
+  await createWallet(page);
+  await idbDelete(page, 'db');
+  await lock(page);
+  await unlock(page);
+  await expect(status(page)).toHaveText(`Up to date · block ${en(TIP)}`, { timeout: 20_000 });
+  await expect(page.getByTestId('rebuild-consent')).toHaveCount(0);
   await expect(page.getByTestId('vault-v1-notice')).toHaveCount(0);
 });

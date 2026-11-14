@@ -124,6 +124,18 @@ export const tr: Record<MessageKey, string> = {
     'Celari bu cüzdanın kayıtlı verilerini okuyamadı, bu yüzden hiçbir şeyi değiştirmedi. Sayfayı yenileyip tekrar dene. Sorun sürerse cüzdanı bu tarayıcıdan silip görüntüleme anahtarınla (uview1…) yeniden ekleyebilirsin.',
   'unlock.dbNewer':
     'Bu cüzdan, şu an çalışan sürümden daha yeni bir Celari sürümüyle kaydedilmiş; bu sürüm onu açamıyor. Hiçbir şey değiştirilmedi, paran güvende. Yeni sürümü almak için sayfayı yenile.',
+  'unlock.walletMismatch':
+    'Bu tarayıcıda kayıtlı cüzdan verileri birbiriyle uyuşmuyor: değiştirilmiş, belki başka biri tarafından. Hiçbir şey açılmadı ya da değiştirilmedi. Cüzdanı bu tarayıcıdan silip kendi kurtarma kelimelerinle yeniden yükle.',
+  'unlock.walletMismatchView':
+    'Bu tarayıcıda kayıtlı cüzdan verileri birbiriyle uyuşmuyor: değiştirilmiş, belki başka biri tarafından. Hiçbir şey açılmadı ya da değiştirilmedi. Cüzdanı bu tarayıcıdan silip kendi görüntüleme anahtarınla (uview1…) yeniden ekle.',
+  'unlock.rebuildTitle': 'Bu cüzdan yeniden oluşturulsun mu?',
+  'unlock.rebuildMissing': 'Bu cüzdanın kayıtlı verileri eksik.',
+  'unlock.rebuildOldFormat': 'Bu cüzdanın kayıtlı verileri Celari’nin eski bir sürümüyle yazılmış.',
+  'unlock.rebuildConsent':
+    'Celari bunu cüzdanla birlikte saklanan kurtarma kelimelerinden yeniden oluşturup zinciri {height}. bloktan itibaren yeniden tarayabilir; bu bir saati aşabilir. Bunu beklemiyorsan biri bu cüzdanı değiştirmiş olabilir: yeniden oluşturma; cüzdanı silip kendi kurtarma kelimelerinle yeniden yükle. Yeniden oluşturmak için şifreni tekrar gir.',
+  'unlock.rebuildConsentView':
+    'Celari bunu cüzdanla birlikte saklanan görüntüleme anahtarından yeniden oluşturup zinciri {height}. bloktan itibaren yeniden tarayabilir; bu bir saati aşabilir. Bunu beklemiyorsan biri bu cüzdanı değiştirmiş olabilir: yeniden oluşturma; cüzdanı silip kendi görüntüleme anahtarınla yeniden ekle. Yeniden oluşturmak için şifreni tekrar gir.',
+  'unlock.rebuildButton': 'Yeniden oluştur ve tara',
 
   'upgrade.rescanning':
     'Celari yeni Zcash ağ kuralları için güncellendi ve bu cüzdanı başlangıç bloğundan itibaren yeniden tarıyor. Bu biraz sürebilir, eski bir cüzdanda bir saati aşabilir; tarama yalnızca Celari’nin kilidi açıkken ilerler: cüzdan kilitlendiğinde ({minutes} dakika işlem yapılmayınca ya da sekme 1 dakika arka planda kalınca) durur, kilidi açınca devam eder. Bitene kadar bu sekmeyi açık ve önde tut ya da Ayarlar’dan otomatik kilit süresini uzat. Paran güvende; bakiye ve geçmiş tarama ilerledikçe tamamlanır.',
