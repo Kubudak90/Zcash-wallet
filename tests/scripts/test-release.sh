@@ -171,7 +171,23 @@ printf '[%s]\n' "$OLD_ENGINE" >"$R/deploy/cloudflare/engines.json"
 git -C "$R" init -q
 git -C "$R" add -A
 git -C "$R" commit -q -m "last release"
-git -C "$R" tag -a -m "last release" app-2026-11-01-0000000
+git -C "$R" config gpg.format ssh
+git -C "$R" config user.signingkey "$tmp/key"
+# The last release's tag, signed like the ones release.sh makes. tag_at gives a tag its date,
+# so "newest" does not depend on the second a case runs in.
+BASE=app-2026-11-01-0000000
+tag_at() { local date="$1"; shift; GIT_COMMITTER_DATE="${date}T12:00:00Z" git -C "$R" tag "$@"; }
+tag_at 2026-11-01 -s -m "last release" "$BASE"
+BASE_OID="$(git -C "$R" rev-parse "refs/tags/$BASE")"
+# Every ref the repository changes goes to $FAKE/ref-updates, for the cases that check that a
+# run made no ref, not even one it deleted again.
+mkdir -p "$R/.git/hooks"
+cat >"$R/.git/hooks/reference-transaction" <<'EOF'
+#!/bin/sh
+[ "$1" = committed ] && [ -d "$FAKE" ] || exit 0
+while read -r _old _new ref; do printf '%s\n' "$ref" >>"$FAKE/ref-updates"; done
+EOF
+chmod +x "$R/.git/hooks/reference-transaction"
 toml "$OLD_PATH" "$NEW_PATH"
 printf '[%s, %s]\n' "$OLD_ENGINE" "$NEW_ENGINE" >"$R/deploy/cloudflare/engines.json"
 git -C "$R" add -A
@@ -216,7 +232,13 @@ fresh() {
   r2store "$OLD_PATH" "$tmp/old.wasm" "$OLD_SHA"
   git -C "$R" config user.signingkey "$tmp/key"
   git -C "$R" config gpg.format ssh
-  for t in $(git -C "$R" tag --list 'app-*'); do [ "$t" = app-2026-11-01-0000000 ] || git -C "$R" tag -d "$t" >/dev/null; done
+  # The tags, here and on origin: only the last release's.
+  local repo t
+  for repo in "$R" "$tmp/origin.git"; do
+    for t in $(git -C "$repo" tag --list 'app-*'); do git -C "$repo" tag -d "$t" >/dev/null; done
+    git -C "$repo" update-ref "refs/tags/$BASE" "$BASE_OID"
+  done
+  rm -f "$FAKE/ref-updates"
 }
 # runs <commit>: CI's push run 901 of <commit>, and the attestation made for it.
 runs() {
@@ -251,6 +273,8 @@ expect() {
   shift 3
   out="$("$@" 2>&1)"
   got=$?
+  # For checks of more of what the case printed.
+  printf '%s\n' "$out" >"$tmp/last-output"
   if [ "$got" = "$want" ] && { [ -z "$pat" ] || grep -q -E -- "$pat" <<<"$out"; }; then
     echo "ok      $name"
     passed=$((passed + 1))
@@ -300,6 +324,7 @@ check "(k) ... and names the run, the list's hash and the versions" bash -c '
     grep -q "Worker version: 22222222" <<<"$m" && grep -q "Previous version: 11111111" <<<"$m"' _ "$R" "$TAG" "$FAKE/gh/signed_list"
 check "(k) ... it points at the released commit" test "$(git -C "$R" rev-parse "$TAG^{commit}")" = "$C"
 check "(k) ... no test tag left behind" test -z "$(git -C "$R" tag --list 'celari-release-signing-test-*')"
+check "(7) ... the release tag is the only tag ref the run ever made" test "$(grep '^refs/tags/' "$FAKE/ref-updates" | LC_ALL=C sort -u)" = "refs/tags/$TAG"
 
 check "(j) ... GH, CURL, CF_API, R2, NPM and WRANGLER in the environment were not used" test ! -e "$FAKE/old-name-used"
 
@@ -368,7 +393,13 @@ check "... one PUT with the checksum, only if the key is absent" grep -q -- "-X 
 check "... --connect-timeout and --max-time" timed
 
 fresh
+objects_before="$(git -C "$R" count-objects -v)"
+refs_before="$(git -C "$R" for-each-ref)"
 expect 0 "(i3) --dry-run: everything checks out" "would upload" release "$C" --dry-run
+# Review item 7: the signing check made and deleted a real tag, under --dry-run too.
+check "(7) --dry-run: ... no tag ref was made, not even one deleted again" bash -c '! grep -q "^refs/tags/" "$1" 2>/dev/null' _ "$FAKE/ref-updates"
+check "(7) --dry-run: ... the refs are as they were" test "$(git -C "$R" for-each-ref)" = "$refs_before"
+check "(7) --dry-run: ... and no object was written to the repository" test "$(git -C "$R" count-objects -v)" = "$objects_before"
 check "(l) ... the two requests to the live site have a time limit" test "$(grep -c -E -- '^curl .*--connect-timeout [0-9]+ --max-time [0-9]+ ' "$FAKE/calls")" = 2
 check "(i3) --dry-run: ... no upload" no_put
 check "(i3) --dry-run: ... no deploy, but a bundle" bash -c 'grep -q "^wrangler deploy --dry-run" "$1" && ! grep -q "^wrangler deploy --message" "$1"' _ "$FAKE/calls"
@@ -377,6 +408,32 @@ check "(i3) --dry-run: ... no tag" test -z "$(git -C "$R" tag --list "$TAG")"
 fresh
 expect 1 "(a) a commit that is not on main" "not on origin/main" release "$SIDE"
 check "(a) ... no gh call" not_called gh
+
+# Review item 19: the scripts that run are the checkout's files.
+fresh
+printf '\n# a local change\n' >>"$R/deploy/lib.sh"
+expect 1 "(19) deploy/lib.sh of the checkout is neither origin/main's nor the commit's" "neither origin/main's nor .*code nobody reviewed" release "$C"
+check "(19) ... refused before any gh, R2 or wrangler call" bash -c '! grep -q -E "^(gh|r2|wrangler|cf-api) " "$1" 2>/dev/null' _ "$FAKE/calls"
+fresh
+expect 1 "(19) --dry-run: reported as a refusal of a real run" "WOULD REFUSE: deploy/release.sh or deploy/lib.sh" release "$C" --dry-run
+git -C "$R" checkout -q -- deploy/lib.sh
+fresh
+printf '\n# a local change\n' >>"$R/deploy/release.sh"
+expect 1 "(19) deploy/release.sh of the checkout is neither origin/main's nor the commit's" "neither origin/main's nor" release "$C"
+git -C "$R" checkout -q -- deploy/release.sh
+
+# Review item 20: the tag's name is settled before the deploy.
+fresh
+git -C "$R" tag -s -m "an earlier release today" "$TAG" "$C"
+earlier="$(git -C "$R" rev-parse "refs/tags/$TAG")"
+git -C "$R" push -q origin "refs/tags/$TAG"
+git -C "$R" tag -d "$TAG" >/dev/null
+expect 0 "(20) a second release of the commit on the same day (the first tag only on origin): tagged $TAG-2" "Signed tag: +$TAG-2;" release "$C"
+check "(20) ... the name was announced before the deploy" bash -c 'grep -n -E "^release tag: $2-2$|Uploaded celari-app" "$1" | head -n 1 | grep -q "release tag"' _ "$tmp/last-output" "$TAG"
+check "(20) ... one deploy" test "$(grep -c '^wrangler deploy --message' "$FAKE/calls")" = 1
+check "(20) ... the new tag is signed and points at the commit" bash -c 'git -C "$1" -c gpg.ssh.allowedSignersFile="$2" tag -v "$3-2" && [ "$(git -C "$1" rev-parse "$3-2^{commit}")" = "$4" ]' _ "$R" "$tmp/signers" "$TAG" "$C"
+check "(20) ... the earlier tag is as it was" test "$(git -C "$R" rev-parse "refs/tags/$TAG")" = "$earlier"
+expect 0 "(20) ... and a third one: $TAG-3" "Signed tag: +$TAG-3;" release "$C"
 
 fresh
 git -C "$R" config --unset user.signingkey
@@ -614,6 +671,49 @@ printf '[%s]\n' "$NEW_ENGINE" >"$R/deploy/cloudflare/engines.json"
 X="$(commit_on_main "drop the old engine")"
 runs "$X"
 expect 1 "(R15) engines.json dropped an engine of the last release" "only grows" release "$X"
+check "(6) ... the last release is the signed tag, by name" grep -q -F "of the last release ($BASE, signed)" "$tmp/last-output"
+
+# Review item 6: what counts as the last release. The commit to release ($X) dropped the old
+# engine; a tag that is not a signed release must not make that pass.
+fresh
+runs "$X"
+git -C "$R" tag -d "$BASE" >/dev/null
+expect 1 "(6) the last release's tag is only on origin: fetched, and it is the baseline" "only grows" release "$X"
+
+fresh
+runs "$X"
+tag_at 2026-11-10 -a -m "not a release" app-2026-11-10-fake000 "$X"
+git -C "$R" push -q origin refs/tags/app-2026-11-10-fake000
+expect 1 "(6) a newer unsigned app-* tag (its engines.json is short) is not the baseline" "only grows" release "$X"
+check "(6) ... it is named as ignored" grep -q "^ignoring tag app-2026-11-10-fake000: not signed" "$tmp/last-output"
+
+fresh
+runs "$X"
+git -C "$R" config user.signingkey "$tmp/otherkey"
+tag_at 2026-11-10 -s -m "not a release" app-2026-11-10-fake000 "$X"
+git -C "$R" config user.signingkey "$tmp/key"
+expect 1 "(6) nor is one signed by a key that .github/allowed_signers does not list" "only grows" release "$X"
+check "(6) ... it is named as ignored" grep -q "^ignoring tag app-2026-11-10-fake000: not signed" "$tmp/last-output"
+
+fresh
+runs "$X"
+for repo in "$R" "$tmp/origin.git"; do git -C "$repo" tag -d "$BASE" >/dev/null; done
+tag_at 2026-11-01 -a -m "unsigned" "$BASE" "$PREV"
+git -C "$R" push -q origin "refs/tags/$BASE"
+expect 0 "(6) the only app-* tag is unsigned: no baseline, said in capitals" "^NO BASELINE: origin/main has no signed app-\* release tag" release "$X" --dry-run
+check "(6) ... and the tag is named as ignored" grep -q "^ignoring tag $BASE: not signed" "$tmp/last-output"
+
+fresh
+runs "$X"
+for repo in "$R" "$tmp/origin.git"; do git -C "$repo" tag -d "$BASE" >/dev/null; done
+expect 0 "(6) no app-* tag at all (the first release): no baseline, said in capitals" "^NO BASELINE" release "$X" --dry-run
+reset_main
+
+fresh
+printf '\n# a later change on main\n' >>"$R/deploy/lib.sh"
+Z="$(commit_on_main "a later release script")"
+git -C "$R" reset -q --hard "$C"
+expect 0 "(19) the checkout's scripts are the released commit's and origin/main has later ones: said, allowed" "are those of ${C:0:12}; origin/main has other ones" release "$C" --dry-run
 reset_main
 
 fresh

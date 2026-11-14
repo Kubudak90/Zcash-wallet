@@ -6,8 +6,10 @@
 #   deploy/release.sh --show-live            the live Worker's settings (read-only), for wrangler.toml
 #
 # In order, stopping at the first refusal:
-#  1. <commit> is on origin/main; git can make an SSH-signed tag with a key that
-#     .github/allowed_signers (at <commit>) trusts (checked before anything remote is changed).
+#  1. <commit> is on origin/main; deploy/release.sh and deploy/lib.sh of this checkout are those
+#     of origin/main (or of <commit>); the release tag's name is free; git can sign with an SSH
+#     key that .github/allowed_signers (at <commit>) trusts. All before anything remote is
+#     changed, and without writing anything to the repository.
 #  2. CI's push run of <commit> on main whose release jobs passed (tests, build and smoke test,
 #     attestation; not the advisory audit, deploy/lib.sh); its celari-release artifact, downloaded into
 #     a temporary directory; the build provenance attestation of release/celari-dist.sha256
@@ -15,8 +17,9 @@
 #  3. The whole tree: dist/ and the list only, regular files only, dist/ equal to the list, its
 #     wasm in scripts/webzjs-vendor.sha256, its CSP and _headers those of <commit>.
 #  4. deploy/cloudflare/ of <commit>: no UNCONFIRMED setting left, engines.json only grew since
-#     the last release tag and lists exactly assets.run_worker_first, and every file over 25 MiB
-#     in dist/ (the engine) is listed with its size and SHA-256.
+#     the last signed release tag (it says so when there is none) and lists exactly
+#     assets.run_worker_first, and every file over 25 MiB in dist/ (the engine) is listed with
+#     its size and SHA-256.
 #  5. The live Worker (read-only): its settings compared field by field with wrangler.toml, no
 #     Workers Builds (Git) connection, one version deployed (the rollback point).
 #  6. R2 (add-only): every listed engine is present with its size and SHA-256 checksum and its
@@ -25,7 +28,8 @@
 #  7. The pinned wrangler (deploy/cloudflare/package.json, npm ci --ignore-scripts) bundles the
 #     Worker of <commit> with site/ (dist/ without the files over 25 MiB) and deploys it; it
 #     prints the new version, the previous one and the rollback command; then the signed tag
-#     app-<date>-<short sha> (pushing it is yours).
+#     app-<date>-<short sha> (with -2, -3, ... for another release of the commit on the same
+#     day; pushing it is yours).
 # --dry-run does all the checks and the bundle, uploads and deploys nothing, and lists every
 # refusal a real run would make. Needs bash 4.4+, git, gh, jq, node, npm, curl, and the
 # Cloudflare credentials of deploy/README.md. tests/scripts/test-release.sh runs it with stand-ins
@@ -83,16 +87,43 @@ refuse() {
   fi
 }
 
-## 1. The commit and the signing key (local only).
+## 1. The commit, the scripts, the tag's name and the signing key (local only).
 commit="$(git -C "$ROOT" rev-parse --verify --quiet "$commit_arg^{commit}")" || die "$commit_arg is not a commit"
-git -C "$ROOT" fetch --quiet origin main || die "git fetch origin main failed"
+# The tags too: the name of this release's tag and the last release's engines (step 4) are
+# decided by what origin has, not by what this checkout happens to hold.
+git -C "$ROOT" fetch --quiet --tags origin main ||
+  die "git fetch --tags origin main failed (a local tag that differs from origin's stops it too: compare them)"
 git -C "$ROOT" merge-base --is-ancestor "$commit" origin/main || die "$commit is not on origin/main; only main is released"
 short="${commit:0:12}"
 say "release $commit"
 
+# The scripts that run are this checkout's files, not the commit's (review item 19): they must
+# be the reviewed ones, origin/main's, or those of the commit being released.
+scripts=(deploy/release.sh deploy/lib.sh)
+if same_as origin/main "${scripts[@]}"; then
+  :
+elif same_as "$commit" "${scripts[@]}"; then
+  say "deploy/release.sh and deploy/lib.sh of this checkout are those of $short; origin/main has other ones"
+else
+  refuse "deploy/release.sh or deploy/lib.sh of this checkout is neither origin/main's nor $short's, so the release would run code nobody reviewed: run it from a clean checkout of origin/main (git diff origin/main -- deploy/)"
+fi
+
+# The tag's name, decided before anything is deployed (review item 20): a second release of
+# the same commit on the same day (after a rollback, say) gets -2, -3, ...
+tag="app-$(date -u +%Y-%m-%d)-${commit:0:7}"
+if git -C "$ROOT" rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+  n=2
+  while git -C "$ROOT" rev-parse -q --verify "refs/tags/$tag-$n" >/dev/null; do n=$((n + 1)); done
+  tag="$tag-$n"
+fi
+say "release tag: $tag"
+
 # signing_ready: git signs with an SSH key that the commit's .github/allowed_signers trusts.
+# It signs a scratch commit object (of the commit's tree) in a temporary object directory:
+# nothing is written to the repository and no ref is made, so a --dry-run or an interrupted
+# run leaves nothing behind (review item 7; this used to make and delete a real tag).
 signing_ready() {
-  local fmt key signers test="celari-release-signing-test-$$"
+  local fmt key signers objects obj
   fmt="$(git -C "$ROOT" config gpg.format || true)"
   key="$(git -C "$ROOT" config user.signingkey || true)"
   [ "$fmt" = ssh ] || { say "git config gpg.format is '${fmt:-openpgp}', not ssh"; return 1; }
@@ -100,13 +131,13 @@ signing_ready() {
   signers="$work/allowed_signers"
   git -C "$ROOT" show "$commit:.github/allowed_signers" >"$signers" 2>/dev/null || { say "no .github/allowed_signers at $commit"; return 1; }
   grep -q -v -E '^[[:space:]]*(#|$)' "$signers" || { say ".github/allowed_signers at $commit lists no key yet (see the file)"; return 1; }
-  git -C "$ROOT" tag -s -m "signing test" "$test" "$commit" >/dev/null 2>&1 || { say "git tag -s failed with the configured key"; return 1; }
-  if ! git -C "$ROOT" -c gpg.ssh.allowedSignersFile="$signers" tag -v "$test" >/dev/null 2>&1; then
-    git -C "$ROOT" tag -d "$test" >/dev/null
-    say "the signing key is not one .github/allowed_signers trusts"
-    return 1
-  fi
-  git -C "$ROOT" tag -d "$test" >/dev/null
+  objects="$(cd "$ROOT" && cd "$(git rev-parse --git-path objects)" && pwd)" || { say "the repository's object directory was not found"; return 1; }
+  mkdir -p "$work/objects"
+  obj="$(GIT_OBJECT_DIRECTORY="$work/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" \
+    git -C "$ROOT" commit-tree -S -m "signing test" "$commit^{tree}" 2>/dev/null)" || { say "git could not sign with the configured key"; return 1; }
+  GIT_OBJECT_DIRECTORY="$work/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" \
+    git -C "$ROOT" -c gpg.ssh.allowedSignersFile="$signers" verify-commit "$obj" >/dev/null 2>&1 ||
+    { say "the signing key is not one .github/allowed_signers trusts"; return 1; }
 }
 signing_ready || refuse "release tags must be signed (audit H1.6): set up an SSH signing key listed in .github/allowed_signers (deploy/README.md)"
 
@@ -137,16 +168,20 @@ unconfirmed="$(node "$d/config.mjs" unconfirmed "$d/wrangler.toml")" || die "dep
 node "$d/config.mjs" expected "$d/wrangler.toml" >"$work/expected.json" && [ -s "$work/expected.json" ] ||
   die "deploy/cloudflare/wrangler.toml at $commit is not usable"
 
-prev_engines=/dev/null
-last_tag="$(newest_release_tag)"
-if [ -n "$last_tag" ] && git -C "$ROOT" show "$last_tag:deploy/cloudflare/engines.json" >"$work/prev-engines.json" 2>/dev/null; then
-  prev_engines="$work/prev-engines.json"
-  say "engines of the last release ($last_tag) must all still be listed"
-fi
-if [ "$prev_engines" = /dev/null ]; then
-  engines_tsv="$(node "$d/config.mjs" engines "$d/wrangler.toml" "$d/engines.json")" || die "deploy/cloudflare/engines.json at $commit is not usable"
+# The last release (review item 6): the newest app-* tag of origin/main (fetched in step 1)
+# that is signed by a key origin/main lists today, as scripts/verify-live.sh requires of the
+# tag it checks. An unsigned tag is no baseline: anyone who can make a tag could make one whose
+# engines.json is short.
+main_signers "$work/main_signers"
+last_tag="$(newest_signed_release_tag "$work/main_signers")"
+if [ -n "$last_tag" ]; then
+  git -C "$ROOT" show "$last_tag:deploy/cloudflare/engines.json" >"$work/prev-engines.json" 2>/dev/null ||
+    die "the last release ($last_tag) has no deploy/cloudflare/engines.json"
+  say "engines.json must still list every engine of the last release ($last_tag, signed)"
+  engines_tsv="$(node "$d/config.mjs" engines "$d/wrangler.toml" "$d/engines.json" "$work/prev-engines.json")" || die "deploy/cloudflare/engines.json at $commit is not usable"
 else
-  engines_tsv="$(node "$d/config.mjs" engines "$d/wrangler.toml" "$d/engines.json" "$prev_engines")" || die "deploy/cloudflare/engines.json at $commit is not usable"
+  say "NO BASELINE: origin/main has no signed app-* release tag, so engines.json was NOT compared with an earlier release (\"it only grows\"). Expected for the first release through this script only; otherwise find out where the tags went before you go on."
+  engines_tsv="$(node "$d/config.mjs" engines "$d/wrangler.toml" "$d/engines.json")" || die "deploy/cloudflare/engines.json at $commit is not usable"
 fi
 [ -n "$engines_tsv" ] || die "deploy/cloudflare/config.mjs listed no engine"
 
@@ -228,7 +263,6 @@ printf '%s\n' "$out" >&2
 version="$(sed -n 's/.*Current Version ID: *\([0-9a-f-]\{36\}\).*/\1/p' <<<"$out" | tail -n 1)"
 [ -n "$version" ] || die "wrangler deployed but printed no version id; check with wrangler deployments list (previous: $previous)"
 
-tag="app-$(date -u +%Y-%m-%d)-${commit:0:7}"
 git -C "$ROOT" tag -s "$tag" "$commit" -F - <<MSG || die "deployed $version, but the tag could not be made (make it by hand)"
 Release $short to app.celariwallet.com
 

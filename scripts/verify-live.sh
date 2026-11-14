@@ -5,7 +5,8 @@
 #   scripts/verify-live.sh [--commit <sha>] [--origin <https://...>]
 #
 # Without --commit it checks the newest app-* tag reachable from origin/main, which must be
-# signed by a key in .github/allowed_signers (deploy/release.sh makes these tags). Then, like
+# signed, under its own name, by a key in origin/main's .github/allowed_signers
+# (deploy/release.sh makes these tags). Then, like
 # deploy/release.sh (deploy/lib.sh): CI's push run of that commit, its celari-release artifact,
 # the attestation of release/celari-dist.sha256 (nothing is fetched from the site unless it
 # verifies), and the tree check. Then every listed file is fetched with no redirect followed (a
@@ -56,8 +57,9 @@ if [ -n "$commit_arg" ]; then
 else
   tag="$(newest_release_tag)"
   [ -n "$tag" ] || die "no app-* release tag on origin/main yet; name the live commit with --commit"
-  git -C "$ROOT" -c gpg.ssh.allowedSignersFile="$ROOT/.github/allowed_signers" tag -v "$tag" >/dev/null 2>&1 ||
-    die "release tag $tag is not signed by a key in .github/allowed_signers"
+  main_signers "$work/signers"
+  tag_signed "$tag" "$work/signers" ||
+    die "release tag $tag is not signed, under this name, by a key in .github/allowed_signers of origin/main"
   commit="$(git -C "$ROOT" rev-parse "$tag^{commit}")"
   echo "commit $commit (signed tag $tag)"
 fi

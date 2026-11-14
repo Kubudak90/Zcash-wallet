@@ -359,7 +359,54 @@ live_config() {
     }'
 }
 
-# newest_release_tag: the newest app-* tag reachable from origin/main, or nothing.
+# release_tags: the app-* tags reachable from origin/main, newest first (fetch them first:
+# git fetch --tags origin main).
+release_tags() {
+  git -C "$ROOT" tag --merged origin/main --sort=-creatordate --list 'app-*'
+}
+
+# newest_release_tag: the newest of them, or nothing.
 newest_release_tag() {
-  git -C "$ROOT" tag --merged origin/main --sort=-creatordate --list 'app-*' | head -n 1
+  release_tags | head -n 1
+}
+
+# main_signers <file>: .github/allowed_signers of origin/main, the keys that may sign release
+# tags today (a key removed there no longer counts, whatever the checkout holds).
+main_signers() {
+  git -C "$ROOT" show origin/main:.github/allowed_signers >"$1" 2>/dev/null || : >"$1"
+}
+
+# tag_signed <tag> <allowed signers file>: <tag> is an annotated tag signed by a listed key,
+# and the signed object carries this very name (a signed tag copied under another name, an old
+# release presented as the newest, does not count).
+tag_signed() {
+  local tag="$1" signers="$2" oid
+  oid="$(git -C "$ROOT" rev-parse -q --verify "refs/tags/$tag")" || return 1
+  [ "$(git -C "$ROOT" cat-file -t "$oid")" = tag ] || return 1
+  [ "$(git -C "$ROOT" cat-file tag "$oid" | sed -n -e '/^$/q' -e 's/^tag //p')" = "$tag" ] || return 1
+  git -C "$ROOT" -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$oid" >/dev/null 2>&1
+}
+
+# newest_signed_release_tag <allowed signers file>: the newest release tag that tag_signed
+# accepts, or nothing; every newer tag it passes over is named.
+newest_signed_release_tag() {
+  local signers="$1" t
+  while IFS= read -r t; do
+    [ -n "$t" ] || continue
+    if tag_signed "$t" "$signers"; then
+      printf '%s\n' "$t"
+      return 0
+    fi
+    say "ignoring tag $t: not signed, under this name, by a key in .github/allowed_signers of origin/main"
+  done < <(release_tags)
+}
+
+# same_as <rev> <file>...: each file of the checkout is byte for byte the one of <rev>.
+same_as() {
+  local rev="$1" f
+  shift
+  for f in "$@"; do
+    git -C "$ROOT" cat-file -e "$rev:$f" 2>/dev/null || return 1
+    git -C "$ROOT" show "$rev:$f" | cmp -s - "$ROOT/$f" || return 1
+  done
 }

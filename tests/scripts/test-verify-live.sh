@@ -227,17 +227,36 @@ fresh
 printf 'other' >"$FAKE/live/404.html"
 expect 1 "(g) /404 serving other bytes fails" "/404 \(404.html\): serves" verify
 
+# A signed release tag under another name (an old release presented as the newest) is not one.
+fresh
+T="app-2026-11-14-${C:0:7}"
+signed="$(git -C "$R" rev-parse "refs/tags/$T")"
+git -C "$R" update-ref refs/tags/app-2026-11-20-0000000 "$signed"
+git -C "$R" tag -d "$T" >/dev/null
+git -C "$R" push -q origin ":refs/tags/$T" refs/tags/app-2026-11-20-0000000
+expect 1 "a signed release tag copied under another name" "app-2026-11-20-0000000 is not signed, under this name, by a key" verify
+check "... nothing was fetched or downloaded" bash -c '! grep -q -E "^(curl|gh run download) " "$1" 2>/dev/null' _ "$FAKE/calls"
+git -C "$R" tag -d app-2026-11-20-0000000 >/dev/null
+git -C "$R" update-ref "refs/tags/$T" "$signed"
+git -C "$R" push -q origin ":refs/tags/app-2026-11-20-0000000" "refs/tags/$T"
+
+# The keys are origin/main's, not the checkout's file.
+fresh
+printf 'other namespaces="git" %s\n' "$(cut -d ' ' -f 1,2 "$tmp/otherkey.pub")" >"$R/.github/allowed_signers"
+expect 0 "the checkout's .github/allowed_signers lists another key: origin/main's file decides" "signed tag $T" verify
+git -C "$R" checkout -q -- .github/allowed_signers
+
 fresh
 git -C "$R" tag -d app-2026-11-14-"${C:0:7}" >/dev/null
 git -C "$R" config user.signingkey "$tmp/otherkey"
 git -C "$R" tag -s -m "Release" app-2026-11-14-"${C:0:7}"
 git -C "$R" push -q -f origin "refs/tags/app-2026-11-14-${C:0:7}"
-expect 1 "a release tag signed by a key not in .github/allowed_signers" "not signed by a key in .github/allowed_signers" verify
+expect 1 "a release tag signed by a key not in .github/allowed_signers" "not signed, under this name, by a key in .github/allowed_signers" verify
 check "... nothing was fetched or downloaded" bash -c '! grep -q -E "^(curl|gh run download) " "$1" 2>/dev/null' _ "$FAKE/calls"
 git -C "$R" tag -d app-2026-11-14-"${C:0:7}" >/dev/null
 git -C "$R" tag -a -m "Release" app-2026-11-14-"${C:0:7}"
 git -C "$R" push -q -f origin "refs/tags/app-2026-11-14-${C:0:7}"
-expect 1 "an unsigned release tag" "not signed by a key" verify
+expect 1 "an unsigned release tag" "not signed, under this name, by a key" verify
 
 fresh
 git -C "$R" tag -d app-2026-11-14-"${C:0:7}" >/dev/null
