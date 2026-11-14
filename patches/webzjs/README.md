@@ -30,6 +30,7 @@ Each file starts with a description; the diff follows.
 | `0002-memo.patch` | `WebWallet.pczt_create(account, to, value, memo?)`: an optional UTF-8 text memo (at most 512 bytes) for shielded recipients. A memo to a transparent or TEX address is rejected, as ZIP 321 requires. | `WebzjsEngine.send(..., memo)` |
 | `0003-librustzcash-2026-10.patch` | Manifests, toolchain and cargo configuration: the librustzcash crates of 2026-10 from crates.io (NU6.2, NU6.3 Ironwood, NU7), `zcash_client_memory` from `../engine`, wasm-bindgen 0.2.129 and tonic-web-wasm-client 0.9.2, `nightly-2026-10-28`, the shared-memory linker flags. Builds only together with 0004. | the whole engine |
 | `0004-ironwood-nu7.patch` | The Rust side of the same move: Ironwood balances, spends (proposal, PCZT, signing, proving with the branch's Orchard circuit, extraction), change to Ironwood from NU6.3, v6 transactions from NU7; per-pool counts in `sync_progress()`. Review round 3: NU7 boundary rules for building and sending PCZTs, history of rescanned sends, sync passes that free each batch and end after a time budget (`set_sync_pass_seconds`, `sync_progress().ended_early`), serving of the wallet's transaction data requests after each pass (`pending_data_requests()`), `AccountBalance.unshielded_pending`, `get_next_shielded_address`. Review round 5: batches bounded by the bytes of their compact blocks (`sync_progress().batch_blocks`, `batches_abandoned`, `largest_batch_bytes`), the tip read again under the database lock before a PCZT is stored, no build or send for an upgrade's activation block, `GetStatus` answers checked against the requested txid, an exactly sized `db_to_bytes`. Round 6: what is left to scan without waiting for a pass (`sync_progress().unscanned_blocks`, `wallet_tip`, `unscanned_visited`, from the memory backend's scan queue observer), history enhancement that can be turned off (`set_history_enhancement`) and status checks spaced out (`set_status_check_seconds`, default 300 s; `sync_progress().data_requests_skipped`), and the send refusals with a stable `code` (`UpgradePending`, `PcztWrongBranch`, `PcztExpired`; also the start of the message). Round 7: no `tracing-web` performance layer (its `performance.mark()`/`measure()` entries, several per scanned block, stayed in the browser until a reload) and one sync worker for every `sync()` call instead of a new Web Worker per call that was never closed. Native tests in `crates/webzjs-wallet/src/tests/`. | `WebzjsEngine` (balances, send, shield, sync loop, Receive), the network check |
+| `0005-audit-2026-11.patch` | Security audit of 2026-11-14, glue part (`webzjs-wallet` only, no new dependency). The wallet database's coded errors reach JavaScript with a `code` property and the code at the start of the message, like the send refusals: `TreeConflict` and `ValueOutOfRange` (from `sync`, also across the sync worker, `get_wallet_summary` and every other database call). `WebWallet.reset_for_rescan()`, the opt-in repair rescan for those two (refused with code `WalletBusy` while a pass or a payment holds the database; it does not sync). `WebWallet.get_account_ufvks()`: every account id with its viewing key, also for a database that has never synced. `get_current_address`, `get_current_address_transparent` and `get_next_shielded_address` hand out an address only if the account's viewing key derives it at its recorded index (code `AddressMismatch` otherwise). The history leaves out a note above the money supply instead of panicking, and a fetched transaction holding such a note is not stored. | `WebzjsEngine.repair()`, `accountViewingKeys()`, `addresses()`, `walletError` (`src/engine/webzjs-errors.ts`), the unlock check in `src/state/controller.ts` |
 
 ## Native tests
 
@@ -56,7 +57,9 @@ scripts/test-engine-native.sh -- mainnet_blocks --nocapture          # a filter,
 - The glue suite (`crates/webzjs-wallet/src/tests/` after 0004) tests the history, the
   NU7 boundary rules, the sync passes and the serving of data requests against a mock
   lightwalletd and the same test vectors (read as
-  `../../../engine/zcash_client_memory/testdata/` from the crate).
+  `../../../engine/zcash_client_memory/testdata/` from the crate); after 0005 also the
+  error codes, the repair rescan and the address check, the last one over the golden
+  wallets in `testdata/golden/`.
 - Both build into `.webzjs/target/native-tests` (a few GB; remove it when done).
 - CI does not run them yet (see `docs/engine-port.md`, Deferred).
 
@@ -72,7 +75,8 @@ bash scripts/build-webzjs.sh            # checkout + patches + lockfile + build
 cd .webzjs
 git add -A && git commit -qm base       # the current patches as one commit
 # ...edit...
-git diff -- . ':!Cargo.lock' > ../patches/webzjs/0005-something.patch   # then put a description on top
+git add -A                               # new files count too
+git diff --cached -- . ':!Cargo.lock' > ../patches/webzjs/0006-something.patch   # then put a description on top
 cp Cargo.lock ../engine/webzjs.Cargo.lock                            # if dependencies changed
 ```
 
