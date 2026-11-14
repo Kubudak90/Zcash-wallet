@@ -585,6 +585,9 @@ version_known "$V0"
 printf '\n# a local change\n' >>"$R/deploy/lib.sh"
 expect 1 "(19) --rollback from a checkout whose scripts are not origin/main's" "not origin/main's, so the rollback would run code nobody reviewed" release --rollback "$V0"
 check "(19) ... npm and wrangler were not called" bash -c '! grep -q -E "^(npm|wrangler) " "$1" 2>/dev/null' _ "$FAKE/calls"
+fresh
+expect 1 "(19) --publish from a checkout whose scripts are not origin/main's" "not origin/main's: run it from a clean checkout of origin/main" release --publish "$BASE"
+check "(19) ... gh was not called, nothing pushed" bash -c '! grep -q "^gh " "$1" 2>/dev/null' _ "$FAKE/calls"
 git -C "$R" checkout -q -- deploy/lib.sh
 # A release, then a rollback to the version before it, then forward again to the release's.
 fresh

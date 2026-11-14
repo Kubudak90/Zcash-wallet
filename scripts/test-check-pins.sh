@@ -182,7 +182,13 @@ expect 1 "check-pins: build-webzjs.sh without WEBZJS_COMMIT" pins
 pins_checkout "$rev"
 printf 'main %s identical\n' "$T" >>"$tmp/gh/compare"
 expect 0 "check-pins: the real pins on the default branch" pins
-check "check-pins: ... a pin named twice is asked about once" test "$(grep -c "compare/main\.\.\.$W" "$tmp/gh/calls")" = 1
+
+# The same commit in both lockfiles (two crates of one repository) is one pin.
+pins_checkout "$rev" "$rev
+"
+printf 'main %s identical\n' "$T" >>"$tmp/gh/compare"
+expect 0 "check-pins: a commit that both lockfiles pin" pins
+check "check-pins: ... is asked about once, and reported once" bash -c '[ "$(grep -c "compare/main\.\.\.$2" "$1")" = 1 ] && [ "$(bash "$3" 2>/dev/null | grep -c "^ok .* $2 ")" = 1 ]' _ "$tmp/gh/calls" "$T" "$tmp/pins/scripts/check-pins.sh"
 
 # Review of the release pipeline, item 9: the stand-in for gh is named and announced.
 check "check-pins: GH in the environment is not read" test ! -e "$tmp/old-name-used"

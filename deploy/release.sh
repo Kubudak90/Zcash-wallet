@@ -4,7 +4,7 @@
 #
 #   deploy/release.sh <commit> [--dry-run] [--accept-config-change]
 #   deploy/release.sh --rollback <version id> [--dry-run]    back to an earlier version of the Worker
-#   deploy/release.sh --publish <tag> [--dry-run]            step 8 again, for a release whose step 8 failed
+#   deploy/release.sh --publish <tag> [--dry-run]            the last step again (push the tag, its GitHub Release)
 #   deploy/release.sh --show-live            the live Worker's settings (read-only), for wrangler.toml
 #
 # In order, stopping at the first refusal:
@@ -42,7 +42,7 @@
 # origin/main), after checking that the Worker has that version, and confirms what is live
 # afterwards. It makes no tag.
 # --dry-run does all the checks and the bundle, uploads and deploys nothing, and lists every
-# refusal a real run would make. Needs bash 4.4+, git, gh, jq, node, npm, curl, and the
+# refusal a real run would make. Needs bash 4.4+, git, gh, jq, node, npm, curl, tar, and the
 # Cloudflare credentials of deploy/README.md. tests/scripts/test-release.sh runs it with stand-ins
 # for the outside programs (CELARI_TEST_*, deploy/lib.sh).
 set -euo pipefail

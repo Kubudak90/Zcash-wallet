@@ -208,11 +208,18 @@ fetch_release() {
 # before anything is unpacked: regular files and directories under dist/ only, so nothing can
 # land outside <artifact dir>, by a path or through a link.
 unpack_release() {
-  local assets="$1" a="$2" names kinds outside
+  local assets="$1" a="$2" names kinds outside="" n
   names="$(tar -tzf "$assets/$RELEASE_ARCHIVE" 2>/dev/null)" &&
     kinds="$(tar -tvzf "$assets/$RELEASE_ARCHIVE" 2>/dev/null | cut -c 1 | LC_ALL=C sort -u | tr -d '\n')" ||
     die "$RELEASE_ARCHIVE of the release cannot be read"
-  outside="$(awk '$0 !~ /^dist(\/|$)/ || $0 ~ /(^|\/)\.\.(\/|$)/' <<<"$names")"
+  # A member is dist itself or below it, and no part of its path is "..".
+  while IFS= read -r n; do
+    case "/$n/" in
+      */../*) outside+="$n"$'\n' ;;
+      /dist/*) ;;
+      *) outside+="$n"$'\n' ;;
+    esac
+  done <<<"$names"
   [ -n "$names" ] && [ -z "$outside" ] && [[ "$kinds" =~ ^[d-]+$ ]] ||
     die "$RELEASE_ARCHIVE of the release may hold only regular files and directories under dist/; it holds entry types '$kinds'$(printf '%s' "${outside:+ and: $outside}" | tr '\n' ' ' | cat -v)"
   mkdir -p "$a/release"
