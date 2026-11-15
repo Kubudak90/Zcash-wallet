@@ -82,12 +82,23 @@ export const VAULT_WRITE_VERSION: VaultVersion = 2;
  * never finds the payments below it. Older vaults have none (read it with sealedBirthday). The
  * live build (8de9946) parses the sealed JSON and reads only kind and phrase or ufvk, so the
  * extra field does not change what it opens (tests/unit/vault.test.ts).
+ *
+ * Residual (audit 2026-11-14, L4.4, accepted): a vault created before this build has no sealed
+ * birthday and never gets one. An unlock that upgrades such a vault seals the same secret again,
+ * as it is; adding the birthday then would only seal whatever meta.birthday holds at that moment,
+ * the value this is meant not to trust, and would rewrite version 2 vaults that an unlock
+ * otherwise leaves untouched. So for those wallets a rebuild still starts from meta.birthday
+ * (the controller's openDatabase says what the user sees of it).
  */
 export type Secret =
   | { kind: 'seed'; phrase: string; birthday?: number }
   | { kind: 'ufvk'; ufvk: string; birthday?: number };
 
-/** The birthday sealed in `secret`, or null when there is none or it is not a block height. */
+/**
+ * The birthday sealed in `secret`, or null when there is none or it is not a block height. Null
+ * for every vault created before 2026-11: callers fall back to the plaintext meta.birthday (see
+ * the residual above).
+ */
 export function sealedBirthday(secret: Secret): number | null {
   const b: unknown = secret.birthday;
   return typeof b === 'number' && Number.isSafeInteger(b) && b >= 0 && b <= 0xffff_ffff ? b : null;

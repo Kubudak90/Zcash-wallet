@@ -331,6 +331,8 @@ describe('the birthday sealed with the secret (audit 2026-11-14, L4.4)', () => {
     expect(h.engine.addSeedAccount).toHaveBeenCalledWith(PHRASE, 3_500_000);
   });
 
+  // The accepted residual of L4.4: vaults created before this build seal no birthday, and their
+  // rebuild still trusts the plaintext one (lib/vault.ts Secret; the controller's openDatabase).
   it('a vault without one rebuilds from the metadata, as before', async () => {
     await storeWallet({ meta: { kind: 'seed', birthday: 3_400_000, createdAt: 1_800_000_000_000, accountId: 0 }, db: null });
     await controller.boot();

@@ -740,6 +740,7 @@ export class WalletController {
           // Never without being asked (audit 2026-11-14, REPAIR). Nothing is open in the engine,
           // so its repair() cannot run: with the consent, the database is rebuilt below.
           const reason = repairable.reason === 'conflict' ? 'conflict' : 'range';
+          // The block the rebuild below will start from (the same fallback, with its residual).
           if (!repair) throw new RepairConsentError(reason, sealedBirthday(secret) ?? meta.birthday, { cause: e });
           console.warn('the engine refuses the wallet database; rebuilding it as the repair asked for', e);
           repairing = true;
@@ -777,6 +778,20 @@ export class WalletController {
       // Missing, or in an older engine's format: rebuild it from the secret (bound by construction).
       // The birthday sealed with the secret when the vault has one: meta.birthday is plaintext,
       // and a raised one would skip every payment below it (audit 2026-11-14, L4.4).
+      //
+      // Residual, accepted: a vault created before this build seals no birthday (lib/vault.ts
+      // Secret), so its rebuild still trusts meta.birthday, which anyone who can write the
+      // origin's storage can raise. What the user sees of the block it starts from:
+      // - a version 1 vault, and any repair, asks first and names the block (RebuildConsentError,
+      //   RepairConsentError: both carry this same value);
+      // - a version 2 or 3 vault rebuilds without asking. For an older engine's database the
+      //   upgrade notice shows (upgradeRescan), which does not name the block; for a missing
+      //   database nothing shows. No notice Celari has reads true for these two ("repaired and
+      //   scanned again from block N" is the repair's), so naming the block there needs a new
+      //   one, left for a later change.
+      // The scan then starts where the rebuilt database says, and a repair rescans from there
+      // too: payments under a raised birthday come back only by removing the wallet and
+      // restoring it from the phrase with the right month.
       const birthday = sealedBirthday(secret) ?? meta.birthday;
       // The repair's own consent stands for this one: it says what is rebuilt, and from where.
       if (record.v === 1 && !rebuild && !repairing) throw new RebuildConsentError(oldFormat ? 'oldFormat' : 'missing', birthday);
