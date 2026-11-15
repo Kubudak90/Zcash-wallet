@@ -25,6 +25,7 @@ import {
   type AddressKind,
   type PaymentRequest,
 } from '../lib/address';
+import { earlierPayments, earlierPaymentsFingerprint, type EarlierPayment } from '../lib/earlierPayments';
 import { memoBytes, memoProblem } from '../lib/memo';
 import { olderPoolSpent } from '../lib/poolCrossing';
 import { fittingAmount } from '../lib/spendRefusal';
@@ -32,6 +33,7 @@ import { spendingDisabled } from '../lib/network';
 import { AmountError, formatZec, formatZecInput, parseZec } from '../lib/zec';
 import { useController, useWallet } from '../state/wallet';
 import type { Tab } from './Main';
+import { EarlierPaymentsChanged, EarlierPaymentsNotice } from './EarlierPayments';
 import { disabledMessage, useNetworkView } from './NetworkBanner';
 import { SpendConfirm, UnsavedSpendNotice } from './SpendSteps';
 
@@ -45,6 +47,17 @@ interface Draft {
   memo?: string;
   /** As reviewed: the pools it may be paid from depend on the balances then, not after the send. */
   recipient: Recipient;
+}
+
+/**
+ * The earlier payments to the draft's recipient the confirm step shows (lib/earlierPayments.ts):
+ * taken from History when the step opens, and taken again, with `changed` set, whenever History
+ * gives other ones. `round` keys the confirmation: a new list asks for the password again.
+ */
+interface EarlierShown {
+  items: EarlierPayment[];
+  changed: boolean;
+  round: number;
 }
 
 /** What a payment link filled in, and for which recipient. */
@@ -170,7 +183,7 @@ function KindTag({ recipient, id }: { recipient: Recipient; id?: string }) {
 export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
   const { t, lang } = useI18n();
   const controller = useController();
-  const { summary, meta, spending, ironwood } = useWallet();
+  const { summary, meta, spending, ironwood, history } = useWallet();
   const network = useNetworkView();
   const balances = useHideBalances();
   const fmt = (z: bigint) => formatZec(z, { locale: lang });
@@ -184,6 +197,24 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
   const [amountError, setAmountError] = useState<MessageKey | null>(null);
   const [memoError, setMemoError] = useState<MessageKey | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [earlier, setEarlier] = useState<EarlierShown>({ items: [], changed: false, round: 0 });
+  // From the moment a payment starts until it fails with nothing sent: the list shown with it is
+  // not taken again meanwhile (the payment's own entry joins History once it is out).
+  const paying = useRef(false);
+  const [recheck, setRecheck] = useState(0);
+
+  // On the confirm step, the earlier payments as History gives them now. When they are not those
+  // shown, they are shown instead, the step says that they changed and the password is asked for
+  // again: the user never confirms a list that changed under their hands. The controller holds
+  // the payment to the same rule right before it is built and broadcast (controller.send).
+  const live = step === 'confirm' && draft ? earlierPayments(history, draft.to, Date.now()) : null;
+  const liveFingerprint = live && earlierPaymentsFingerprint(live);
+  const shownFingerprint = earlierPaymentsFingerprint(earlier.items);
+  useEffect(() => {
+    if (!live || liveFingerprint === shownFingerprint || paying.current) return;
+    setEarlier((e) => ({ items: live, changed: true, round: e.round + 1 }));
+    // `live` comes with its fingerprint; `spending` and `recheck` look again once a payment failed.
+  }, [liveFingerprint, shownFingerprint, spending, recheck]);
 
   const toId = useId();
   const toErrorId = useId();
@@ -301,6 +332,8 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
         memo: sendMemo,
         recipient: recipientOf(to.trim(), check.kind, fundsFor(zats)),
       });
+      paying.current = false;
+      setEarlier((e) => ({ items: earlierPayments(history, to.trim(), Date.now()), changed: false, round: e.round + 1 }));
       setStep('confirm');
       return;
     }
@@ -369,9 +402,12 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
           <div className="card spend-summary">
             <DraftSummary draft={draft} hero />
             {draft.kind === 'transparent' && <Notice tone="warn">{t('send.transparentWarn')}</Notice>}
+            <EarlierPaymentsNotice items={earlier.items} now={Date.now()} />
           </div>
           <div className="card confirm-panel">
+            {earlier.changed && <EarlierPaymentsChanged />}
             <SpendConfirm
+              key={earlier.round}
               submitLabel={t('send.sendNow')}
               submitIcon="send"
               disabledText={t('send.disabledOutdated')}
@@ -406,12 +442,29 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
               }
               onViewHistory={() => onNavigate('history')}
               run={async (password, onStage) => {
+                let broadcasting = false;
                 const stage = (s: SendStage) => {
                   // From here the payment may go out even if the step fails, so Back must not offer it again.
-                  if (s === 'broadcasting') clearForm();
+                  if (s === 'broadcasting') {
+                    clearForm();
+                    broadcasting = true;
+                  }
                   onStage(s);
                 };
-                await controller.send(draft.to, draft.zats, password, stage, draft.memo);
+                paying.current = true;
+                try {
+                  await controller.send(draft.to, draft.zats, password, stage, draft.memo, earlierPaymentsFingerprint(earlier.items));
+                } catch (e) {
+                  // Nothing went out before the broadcast: the list may be taken again (after an
+                  // `earlierPaymentsChanged` refusal the controller's History is the one it read),
+                  // and a render makes the step look. Once the broadcast started the step stays
+                  // as the confirmation shows it: the payment may be out and in History already.
+                  if (!broadcasting) {
+                    paying.current = false;
+                    setRecheck((n) => n + 1);
+                  }
+                  throw e;
+                }
                 setStep('done');
               }}
             />

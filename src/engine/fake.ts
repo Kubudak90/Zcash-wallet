@@ -8,6 +8,7 @@ import { blake2b } from '@noble/hashes/blake2';
 import { sha256 } from '@noble/hashes/sha256';
 
 import { acceptsMemo, checkAddress } from '../lib/address';
+import { recipientTag } from '../lib/earlierPayments';
 import { FAKE_ENGINE_MARKER } from './fake-marker';
 import { CrashWatch } from './webzjs-crash';
 import { buildError, sendError, walletError } from './webzjs-errors';
@@ -21,6 +22,7 @@ import type {
   SpendAuthority,
   Summary,
   SyncProgress,
+  TxStatus,
   ZcashEngine,
 } from './types';
 import {
@@ -235,6 +237,14 @@ export interface FakeKnobs {
    * read after the spend may (review round 8, F-03).
    */
   afterSpend?: { holdPass?: boolean; summaryFails?: boolean };
+  /**
+   * The wallet's payments to these addresses (keys) have this status, as a server makes them
+   * that reports a payment as mined after it showed as expired (lib/earlierPayments.ts): history()
+   * answers so from the moment this is set, which the controller's checks before the build and
+   * before the broadcast read at once, and the screens once the next pass has refreshed History.
+   * A 'confirmed' one is in the block under the tip.
+   */
+  sentStatus?: Record<string, TxStatus>;
 }
 const knobs = (): FakeKnobs => (globalThis as { __fakeEngine?: FakeKnobs }).__fakeEngine ?? {};
 const chainTip = () => TIP + (knobs().chainGrowth ?? 0);
@@ -748,9 +758,22 @@ export class FakeEngine implements ZcashEngine {
 
   async history(id: number, limit: number): Promise<HistoryItem[]> {
     this.crash.check();
+    const overrides = Object.entries(knobs().sentStatus ?? {}).map(([to, status]) => [recipientTag(to), status] as const);
     return this.account(id)
       .history.slice(0, limit)
-      .map((h) => ({ ...h, valueZats: BigInt(h.valueZats), feeZats: h.feeZats == null ? null : BigInt(h.feeZats) }));
+      .map((h) => {
+        const item: HistoryItem = { ...h, valueZats: BigInt(h.valueZats), feeZats: h.feeZats == null ? null : BigInt(h.feeZats) };
+        const status = overrides.find(([tag]) => h.type === 'sent' && h.recipientTags?.includes(tag))?.[1];
+        if (!status) return item;
+        const mined = status === 'confirmed';
+        return {
+          ...item,
+          status,
+          height: mined ? chainTip() - 1 : null,
+          confirmations: mined ? 2 : 0,
+          timestamp: mined ? Math.floor(Date.now() / 1000) - 75 : null,
+        };
+      });
   }
 
   private authorize(a: FakeAccount, auth: SpendAuthority) {
@@ -842,6 +865,8 @@ export class FakeEngine implements ZcashEngine {
         memo: memo || null,
         timestamp: null,
         pool: sentPool(to, change, ironwood),
+        // As a glue that reports the recorded recipient would (./webzjs-history.ts); the vendored one does not yet.
+        recipientTags: [recipientTag(to)],
       });
     };
     await this.stages(auth, { store, check, failAt: FAIL_AT.get(zats) });

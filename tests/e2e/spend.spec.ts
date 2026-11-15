@@ -35,6 +35,7 @@ type Knobs = {
   afterSpend?: { holdPass?: boolean; summaryFails?: boolean };
   incoming?: string[];
   incomingZats?: number;
+  sentStatus?: Record<string, 'pending' | 'confirmed' | 'expired'>;
 };
 
 /** Changes the fake engine's knobs (src/engine/fake.ts) on the running page. */
@@ -763,4 +764,52 @@ test('a send whose save fails says so on its result, until a later pass saves it
   await setKnobs(page, { holdPass: false });
   await expect(page.getByTestId('unsaved-spend')).toHaveCount(0, { timeout: 10_000 });
   await expect(await sentRowsAfterReload(page)).toHaveCount(1);
+});
+
+test('an earlier payment to the same address is shown, and one that changes while confirming is confirmed again', async ({ page }) => {
+  await createWallet(page);
+  await nav(page, 'Send');
+  await review(page, UA, '0.1');
+  await sendButton(page).click();
+  await expect(page.getByRole('heading', { name: '0.10 ZEC sent' })).toBeVisible({ timeout: 10_000 });
+
+  // To another address: nothing about the first payment.
+  await page.getByRole('button', { name: 'New payment' }).click();
+  await review(page, T1, '0.01');
+  await expect(page.getByTestId('earlier-payments')).toHaveCount(0);
+  await page.getByRole('button', { name: /Back/ }).click();
+
+  // To the same address: the first payment, as History shows it (the fake's amount carries the fee).
+  await review(page, UA, '0.1');
+  const earlier = page.getByTestId('earlier-payments');
+  await expect(earlier.locator('li')).toHaveCount(1);
+  await expect(earlier).toContainText('0.1001 ZEC · Not in a block · Pending');
+  await expect(page.getByTestId('earlier-changed')).toHaveCount(0);
+
+  // The server now reports it as expired: the check before the build sees it and nothing is
+  // built; the step shows the list as it is and asks for the password again.
+  await setKnobs(page, { sentStatus: { [UA]: 'expired' } });
+  await sendButton(page).click();
+  await expect(page.getByTestId('earlier-changed')).toBeVisible();
+  await expect(earlier).toContainText('Expired');
+  await expect(page.getByLabel('Enter your password to confirm')).toHaveValue('');
+
+  // Confirmed again; while it is proved, the server reports the expired payment as mined: the
+  // check before the broadcast sees it, and nothing goes out.
+  await setKnobs(page, { holdStage: 'proving' });
+  await page.getByLabel('Enter your password to confirm').fill(PASSWORD);
+  await sendButton(page).click();
+  await expect(page.locator('.stages li.current')).toContainText('Generating zero-knowledge proofs');
+  await setKnobs(page, { sentStatus: { [UA]: 'confirmed' }, holdStage: undefined });
+  await expect(earlier).toContainText('Confirmed');
+  await expect(page.getByTestId('earlier-changed')).toBeVisible();
+  await expect(page.getByLabel('Enter your password to confirm')).toHaveValue('');
+  await expect(page.getByRole('heading', { name: '0.10 ZEC sent' })).toHaveCount(0);
+
+  // Confirmed with the list as it is now: it goes out.
+  await page.getByLabel('Enter your password to confirm').fill(PASSWORD);
+  await sendButton(page).click();
+  await expect(page.getByRole('heading', { name: '0.10 ZEC sent' })).toBeVisible({ timeout: 10_000 });
+  await page.getByRole('button', { name: 'View in history' }).click();
+  await expect(page.getByTestId('history').locator('.tx-sent')).toHaveCount(2);
 });

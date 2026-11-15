@@ -366,6 +366,14 @@ export const en = {
     'Nothing was sent: an earlier payment that was not confirmed could still go through. To make sure only one of the two can, this payment has to use some of the same funds, and it cannot right now: they may be waiting for that payment to expire or for your last payment to confirm, or be too few for this amount. Try again in a few minutes, or with a smaller amount. If this goes on, choose another server you trust in Settings.',
   'send.refused.earlierSendBlocked':
     'Nothing was sent: an earlier payment that was not confirmed could still go through, and none of its funds can be used to rule that out (they were spent elsewhere). Until the network is surely past the point where that payment can go through, this wallet sends nothing, so that you cannot pay twice. By this device’s clock that is around {when} (an estimate); it may be sooner. Your funds are safe. If this seems wrong, choose another server you trust in Settings.',
+  // The confirm step's earlier payments to the same address (lib/earlierPayments.ts): what the
+  // conflict rule of M2 cannot cover, a payment the server reports as mined after it showed as expired.
+  'send.refused.earlierPaymentsChanged':
+    'Nothing was sent: an earlier payment to this address changed state while you were confirming. Check what is shown now, then confirm again.',
+  'send.earlier.title': 'You already sent to this address',
+  'send.earlier.check': 'Make sure this is not the same payment again.',
+  'send.earlier.changed':
+    'An earlier payment to this address changed state while you were confirming. Nothing was sent. Check what is shown now, then confirm with your password again.',
   // Review of the audit fixes (one block): a wallet that has not scanned up to its chain tip,
   // and a sync pass whose server sent what no chain contains (never a reason to repair).
   'send.refused.stillSyncing':

@@ -69,6 +69,8 @@ export function refusalText(refusal: SpendRefusal, t: Translate, lang: Lang): st
         return t('send.refused.earlierSendBlocked', { when: resumeTime(refusal.resumesAt, lang) });
       }
       return t('send.refused.earlierSendUnresolved');
+    case 'earlierPaymentsChanged':
+      return t('send.refused.earlierPaymentsChanged');
   }
 }
 

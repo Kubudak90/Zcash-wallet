@@ -367,6 +367,14 @@ export const tr: Record<MessageKey, string> = {
     'Hiçbir şey gönderilmedi: onaylanmamış önceki bir ödeme hâlâ gerçekleşebilir. İkisinden yalnızca birinin gerçekleşebilmesi için bu ödemenin aynı paranın bir kısmını kullanması gerekiyor ve şu an kullanamıyor: o para önceki ödemenin süresinin dolmasını ya da son ödemenin onaylanmasını bekliyor olabilir ya da bu tutar için yetersiz kalabilir. Birkaç dakika sonra ya da daha küçük bir tutarla tekrar dene. Böyle devam ederse Ayarlar’dan güvendiğin başka bir sunucu seç.',
   'send.refused.earlierSendBlocked':
     'Hiçbir şey gönderilmedi: onaylanmamış önceki bir ödeme hâlâ gerçekleşebilir ve bunu önlemek için o ödemenin parasından hiçbiri kullanılamıyor (başka bir yerde harcanmış). Ağın, o ödemenin gerçekleşebileceği noktayı kesin olarak geçtiği ana kadar bu cüzdan hiçbir şey göndermez; böylece iki kez ödeme yapamazsın. Bu cihazın saatine göre bu yaklaşık {when} (tahmini); daha erken de olabilir. Paran güvende. Bir yanlışlık varsa Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  // Onay adımında aynı adrese yapılmış önceki ödemeler (lib/earlierPayments.ts): M2'nin çakışma
+  // kuralının kapsayamadığı, süresi dolmuş görünüp sunucunun sonradan madenlendi dediği ödeme.
+  'send.refused.earlierPaymentsChanged':
+    'Hiçbir şey gönderilmedi: sen onaylarken bu adrese yapılmış önceki bir ödemenin durumu değişti. Şimdi gösterilene bak, sonra yeniden onayla.',
+  'send.earlier.title': 'Bu adrese daha önce gönderdin',
+  'send.earlier.check': 'Bunun aynı ödemenin tekrarı olmadığından emin ol.',
+  'send.earlier.changed':
+    'Sen onaylarken bu adrese yapılmış önceki bir ödemenin durumu değişti. Hiçbir şey gönderilmedi. Şimdi gösterilene bak, sonra şifrenle yeniden onayla.',
   // Denetim düzeltmelerinin incelemesi (tek blok): zincirin ucuna kadar taramamış cüzdan ve
   // sunucunun hiçbir zincirde bulunmayan veri gönderdiği eşitleme (asla onarım gerekçesi değil).
   'send.refused.stillSyncing':

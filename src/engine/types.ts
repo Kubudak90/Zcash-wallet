@@ -43,6 +43,13 @@ export interface HistoryItem {
    * See lib/privacy.ts.
    */
   pool: string;
+  /**
+   * The recipient addresses the wallet recorded for the transaction's outputs to others, as tags
+   * (lib/earlierPayments.ts recipientTag): what the confirm step compares a new payment's address
+   * with. Absent when the engine reports no recipients; the vendored WebZjs does not report them
+   * yet (./webzjs-history.ts).
+   */
+  recipientTags?: string[];
 }
 
 export interface Addresses {
@@ -325,13 +332,22 @@ export type SpendRefusal =
    * (ms; an estimate from the clock floor's inverse for `expiryHeight`, the height up to which
    * the earlier payment can be mined).
    */
-  | { reason: 'earlierSendUnresolved'; blocked: boolean; expiryHeight: number | null; resumesAt: number | null };
+  | { reason: 'earlierSendUnresolved'; blocked: boolean; expiryHeight: number | null; resumesAt: number | null }
+  /**
+   * Not the engine's: the wallet's core refuses the payment because its earlier payments to the
+   * same recipient are no longer what the confirm step showed (an entry came or went, or one
+   * changed state, e.g. from expired to confirmed), checked right before the payment is built
+   * and again right before it is broadcast (lib/earlierPayments.ts). The user looks at them
+   * again and confirms again.
+   */
+  | { reason: 'earlierPaymentsChanged' };
 
 /**
  * The engine refused a spend before storing or broadcasting anything: nothing left the
  * wallet and none of its funds is spent or held back, whichever stage the spend had reached
  * (WebZjs checks the branch and the expiry in pczt_send, before it stores the transaction).
- * Trying again builds a new transaction.
+ * Trying again builds a new transaction. The wallet's core raises it too, with the same
+ * guarantee, for `earlierPaymentsChanged`.
  */
 export class SpendRefusedError extends Error {
   readonly refusal: SpendRefusal;
