@@ -46,8 +46,9 @@ export interface HistoryItem {
   /**
    * The recipient addresses the wallet recorded for the transaction's outputs to others, as tags
    * (lib/earlierPayments.ts recipientTag): what the confirm step compares a new payment's address
-   * with. Absent when the engine reports no recipients; the vendored WebZjs does not report them
-   * yet (./webzjs-history.ts).
+   * with. Empty for an entry the engine reports none for (not a payment, or a payment whose
+   * outputs it does not know); absent when the engine does not report recipients at all (a WebZjs
+   * build before patches/webzjs/0009; ./webzjs-history.ts).
    */
   recipientTags?: string[];
 }

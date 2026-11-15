@@ -34,7 +34,9 @@ const encoder = new TextEncoder();
  * (trimmed, as Send drafts it and the engine is given it), lower-cased where the encoding is
  * bech32 or bech32m (unified, Sapling, TEX addresses). Those are case-insensitive and may be
  * written in capitals (a QR code's alphanumeric mode), and the engine records the lower-case
- * encoding of the address it paid. A transparent address is base58, where case matters: as it is.
+ * encoding of the address it paid. (The WebZjs engine does not parse a unified or Sapling address
+ * in capitals: such a payment is refused before anything is built, so none is recorded;
+ * patches/webzjs/0009.) A transparent address is base58, where case matters: as it is.
  */
 export function recipientKey(address: string): string {
   const trimmed = address.trim();

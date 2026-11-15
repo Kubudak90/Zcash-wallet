@@ -116,9 +116,15 @@ describe('historyFrom: the recipients a glue reports', () => {
     expect(earlierPayments([entry!], UA, NOW)).toHaveLength(1);
   });
 
-  it('has none where the glue reports none, as the vendored one: nothing ever matches', () => {
+  it('has none where the glue reports none (a WebZjs before patch 0009): nothing ever matches', () => {
     const [entry] = historyFrom([raw({})]);
     expect(entry).not.toHaveProperty('recipientTags');
+    expect(earlierPayments([entry!], UA, NOW)).toEqual([]);
+  });
+
+  it('keeps an empty list where the glue names no recipient (a receipt): nothing matches', () => {
+    const [entry] = historyFrom([raw({ tx_type: 'Received', value: 300_000, recipients: [] })]);
+    expect(entry!.recipientTags).toEqual([]);
     expect(earlierPayments([entry!], UA, NOW)).toEqual([]);
   });
 });
