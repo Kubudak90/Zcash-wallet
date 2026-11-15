@@ -127,7 +127,20 @@ pub(crate) fn copy_tree<H: incrementalmerkletree::Hashable + Clone + PartialEq, 
             ok(store.put_shard(shard));
         }
     }
-    ok(store.put_cap(ok(src.get_cap())));
+    let cap = ok(src.get_cap());
+    // In tests, every tree a wallet writes to is checked for what the decoder's exact cap
+    // bound relies on (audit 2026-11-14, L18; `serialization::tree_r`): the cap has no node
+    // under a shard root. (Located at the cap's own height, `from_parts` refuses exactly that.)
+    #[cfg(test)]
+    assert!(
+        shardtree::LocatedTree::from_parts(
+            incrementalmerkletree::Address::from_parts((DEPTH - SHARD_HEIGHT).into(), 0),
+            cap.clone()
+        )
+        .is_ok(),
+        "the cap holds a node under a shard root"
+    );
+    ok(store.put_cap(cap));
     let mut checkpoints = vec![];
     ok(src.for_each_checkpoint(usize::MAX, |id, cp| {
         checkpoints.push((*id, cp.clone()));
