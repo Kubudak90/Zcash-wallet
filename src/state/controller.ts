@@ -55,7 +55,7 @@ import {
   type VaultRecord,
   type VaultVersion,
 } from '../lib/vault';
-import { viewingKeysMatch } from '../lib/viewingKey';
+import { sameViewingKey, viewingKeysMatch } from '../lib/viewingKey';
 
 export type Phase = 'booting' | 'bootError' | 'welcome' | 'locked' | 'ready';
 
@@ -774,6 +774,7 @@ export class WalletController {
       console.warn("the secret's viewing key could not be derived; the database is not checked against it");
     } else {
       for (const account of accounts) {
+        // The secret's key first: an item the account has and the secret's key lacks is a mismatch.
         const match = viewingKeysMatch(ufvk, account.ufvk);
         if (match === 'mismatch') throw new WalletMismatchError();
         if (match === 'unknown') console.warn(`account ${account.id}'s viewing key could not be compared with the secret's`);
@@ -812,7 +813,8 @@ export class WalletController {
       return true;
     }
     const ufvk = await this.secretViewingKey(secret);
-    return ufvk !== null && viewingKeysMatch(this.boundKey, ufvk) === 'match';
+    // The same items on both sides: each is the secret's own key, so none may be missing.
+    return ufvk !== null && sameViewingKey(this.boundKey, ufvk) === 'match';
   }
 
   /**

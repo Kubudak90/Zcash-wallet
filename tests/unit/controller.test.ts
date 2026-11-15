@@ -17,7 +17,7 @@ import {
   writes,
   type Harness,
 } from './helpers/controller-harness';
-import { syntheticUfvk } from './helpers/ufvk';
+import { encodeUfvk, itemBytes, syntheticUfvk } from './helpers/ufvk';
 import * as live from '../fixtures/live-8de9946/vault';
 
 vi.mock('../../src/lib/storage', async () => (await import('./helpers/controller-harness')).storageModule());
@@ -390,16 +390,24 @@ const sessionKey = () => (controller as unknown as { key: DbKey | null }).key;
  * A version 1 vault holding the attacker's phrase, with the stored vault's salt, sealed under the
  * key the open session keeps: what code in an unlocked tab can plant (the audit's M1).
  */
-async function forgeV1Vault(): Promise<VaultRecord> {
+async function forgeV1Vault(secret: object = { kind: 'seed', phrase: ATTACKER_PHRASE }): Promise<VaultRecord> {
   const stored = memory.get('vault') as VaultRecord;
   const forged: VaultRecord = {
     v: 1,
     kdf: stored.kdf,
-    secret: await sealWith(sessionKey()!.key, JSON.stringify({ kind: 'seed', phrase: ATTACKER_PHRASE }), 'celari/secret/v1'),
+    secret: await sealWith(sessionKey()!.key, JSON.stringify(secret), 'celari/secret/v1'),
   };
   memory.set('vault', forged);
   return forged;
 }
+
+/** The viewing key `seed`'s items for `own`, and the attacker's item for each of `added` (typecodes). */
+const withForeignItems = (seed: string, own: number[], added: number[]) =>
+  encodeUfvk(
+    [...own.map((t) => [t, itemBytes(seed, t)]), ...added.map((t) => [t, itemBytes('attacker', t)])].sort(
+      (a, b) => (a[0] as number) - (b[0] as number),
+    ) as [number, Uint8Array][],
+  );
 
 describe('unlock binds the database to the secret (audit 2026-11-14, M1.2 a)', () => {
   it('refuses a database that holds another wallet, writing nothing', async () => {
@@ -430,6 +438,37 @@ describe('unlock binds the database to the secret (audit 2026-11-14, M1.2 a)', (
     await controller.unlock(PASSWORD);
     expect(controller.getState().phase).toBe('ready');
   });
+
+  // Reviewer finding on M1.2: the comparison tolerated an item on either side, so an account with
+  // the secret's items plus the forger's own in a pool the secret's key has none for opened, and
+  // Receive showed an address with the forger's receiver.
+  for (const [own, added] of [
+    [[0x03], [0x02]],
+    [[0x03], [0x00]],
+    [[0x02, 0x03], [0x00]],
+    [[0x00, 0x02], [0x03]],
+  ] as const) {
+    it(`refuses an account that adds pool ${added.join()} to a viewing key with only ${own.join()}, writing nothing`, async () => {
+      const ufvk = syntheticUfvk('watched', [...own]);
+      h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: withForeignItems('watched', [...own], [...added]) }]);
+      await storeWallet({ secret: { kind: 'ufvk', ufvk } });
+      await controller.boot();
+      await expect(controller.unlock(PASSWORD)).rejects.toBeInstanceOf(WalletMismatchError);
+      expect(h.engine.addresses).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+      expect(h.locks.held).toBe(false);
+      expect(controller.getState().phase).toBe('locked');
+    });
+
+    it(`opens a viewing key wallet with only ${own.join()} whose account holds exactly those`, async () => {
+      const ufvk = syntheticUfvk('watched', [...own]);
+      h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: ufvk.toUpperCase() }]);
+      await storeWallet({ secret: { kind: 'ufvk', ufvk } });
+      await controller.boot();
+      await controller.unlock(PASSWORD);
+      expect(controller.getState().phase).toBe('ready');
+    });
+  }
 
   it('a view-only wallet compares its stored viewing key', async () => {
     const ufvk = syntheticUfvk('watched');
@@ -539,6 +578,48 @@ describe('later password checks open the same secret (audit 2026-11-14, M1.2 b)'
     await forgeV1Vault();
     await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {})).rejects.toBeInstanceOf(WalletMismatchError);
     expect(h.engine.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('later password checks of a viewing key wallet need the same items (audit 2026-11-14, M1.2 b)', () => {
+  const OWN = syntheticUfvk('watched', [0x03]);
+
+  beforeEach(async () => {
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: OWN }]);
+    await storeWallet({ secret: { kind: 'ufvk', ufvk: OWN }, meta: { kind: 'view', birthday: STUB_TIP - 10, createdAt: 1_800_000_000_000, accountId: 0 } });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await settleController(controller);
+    writes.length = 0;
+  });
+
+  it('the wallet\'s own key is handed out, in whatever case it is stored', async () => {
+    expect(await controller.revealSecret(PASSWORD)).toEqual({ kind: 'ufvk', ufvk: OWN });
+    await forgeV1Vault({ kind: 'ufvk', ufvk: OWN.toUpperCase() });
+    expect(await controller.revealSecret(PASSWORD)).toEqual({ kind: 'ufvk', ufvk: OWN.toUpperCase() });
+  });
+
+  it('a replaced vault whose key adds a pool is refused', async () => {
+    await forgeV1Vault({ kind: 'ufvk', ufvk: withForeignItems('watched', [0x03], [0x02]) });
+    await expect(controller.revealSecret(PASSWORD)).rejects.toBeInstanceOf(WalletMismatchError);
+    expect(writes).toEqual([]);
+  });
+
+  it('and one whose key leaves a pool out is refused too: the sets must be equal', async () => {
+    stopController(controller);
+    await settleController(controller);
+    vi.unstubAllGlobals();
+    // A wallet with two pools; the replaced vault holds only one of its items.
+    const full = syntheticUfvk('watched', [0x02, 0x03]);
+    h = setupController();
+    h.engine.accountViewingKeys = vi.fn(async () => [{ id: 0, ufvk: full }]);
+    controller = new WalletController(testSettings());
+    await storeWallet({ secret: { kind: 'ufvk', ufvk: full } });
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await settleController(controller);
+    await forgeV1Vault({ kind: 'ufvk', ufvk: OWN });
+    await expect(controller.revealSecret(PASSWORD)).rejects.toBeInstanceOf(WalletMismatchError);
   });
 });
 

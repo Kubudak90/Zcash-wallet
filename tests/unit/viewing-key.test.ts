@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ufvkItems, viewingKeysMatch } from '../../src/lib/viewingKey';
+import { sameViewingKey, ufvkItems, viewingKeysMatch } from '../../src/lib/viewingKey';
 import { encodeUfvk, itemBytes, syntheticUfvk } from './helpers/ufvk';
 
 // Audit 2026-11-14, M1.2: the wallet database opened on unlock must belong to the secret the
@@ -50,8 +50,45 @@ describe('viewingKeysMatch', () => {
     expect(viewingKeysMatch(syntheticUfvk('a'), syntheticUfvk('b'))).toBe('mismatch');
   });
 
-  it('an item on one side only is tolerated', () => {
+  // viewingKeysMatch(secretKey, dbKey): the secret's key is the reference.
+  it('an item the database account leaves out is tolerated', () => {
     expect(viewingKeysMatch(syntheticUfvk('a'), syntheticUfvk('a', [0x02, 0x03]))).toBe('match');
+    expect(viewingKeysMatch(syntheticUfvk('a'), syntheticUfvk('a', [0x03]))).toBe('match');
+  });
+
+  // Reviewer finding on M1.2: a forged account with the secret's items plus one of its own
+  // passed, and Receive then showed an address with the forger's receiver in that pool.
+  it('an item the database account has and the secret\'s key lacks is another wallet', () => {
+    const POOLS = [0x00, 0x02, 0x03];
+    for (const added of POOLS) {
+      const own = POOLS.filter((t) => t !== added);
+      // The secret's items, and a foreign one in the pool the secret's key has no item for.
+      const forged = encodeUfvk(
+        POOLS.map((t) => [t, itemBytes(t === added ? 'attacker' : 'a', t)] as [number, Uint8Array]),
+      );
+      expect(viewingKeysMatch(syntheticUfvk('a', own), forged), `added 0x0${added}`).toBe('mismatch');
+      // Even the secret's own missing item counts: the secret cannot vouch for it.
+      expect(viewingKeysMatch(syntheticUfvk('a', own), syntheticUfvk('a')), `own 0x0${added}`).toBe('mismatch');
+    }
+    expect(viewingKeysMatch(syntheticUfvk('a', [0x03]), syntheticUfvk('a', [0x02, 0x03]))).toBe('mismatch');
+  });
+
+  it('every honest wallet matches its own database account: a seed\'s full key and each subset a viewing key can have', () => {
+    const subsets = [[0x00, 0x02, 0x03], [0x02, 0x03], [0x00, 0x03], [0x00, 0x02], [0x03], [0x02], [0x00]];
+    for (const subset of subsets) {
+      const key = syntheticUfvk('a', subset);
+      // The account as the engine encodes it: the same items, in another case here.
+      expect(viewingKeysMatch(key, syntheticUfvk('a', subset)), String(subset)).toBe('match');
+      expect(viewingKeysMatch(key, syntheticUfvk('a', subset).toUpperCase()), String(subset)).toBe('match');
+      expect(viewingKeysMatch(` ${key}\n`, syntheticUfvk('a', subset)), String(subset)).toBe('match');
+    }
+  });
+
+  it('the same key in another encoding matches: an item this code does not compare, on either side', () => {
+    const base: [number, Uint8Array][] = [0x00, 0x02, 0x03].map((t) => [t, itemBytes('a', t)]);
+    const withUnknown = encodeUfvk([...base, [0x7f, itemBytes('x', 0x7f)]]);
+    expect(viewingKeysMatch(syntheticUfvk('a'), withUnknown)).toBe('match');
+    expect(viewingKeysMatch(withUnknown, syntheticUfvk('a'))).toBe('match');
   });
 
   it('no item in common is a mismatch', () => {
@@ -68,5 +105,29 @@ describe('viewingKeysMatch', () => {
   it('reads the keys trimmed', () => {
     expect(viewingKeysMatch(`  ${syntheticUfvk('a')}\n`, syntheticUfvk('a', [0x03]))).toBe('match');
     expect(viewingKeysMatch(`  ${syntheticUfvk('a')}\n`, syntheticUfvk('b'))).toBe('mismatch');
+  });
+});
+
+// isBoundSecret (in-session binding): two keys of the secret itself, so nothing may be left out.
+describe('sameViewingKey', () => {
+  it('the same key matches, in any case and trimmed', () => {
+    expect(sameViewingKey(syntheticUfvk('a'), syntheticUfvk('a'))).toBe('match');
+    expect(sameViewingKey(syntheticUfvk('a'), ` ${syntheticUfvk('a').toUpperCase()} `)).toBe('match');
+    expect(sameViewingKey(syntheticUfvk('a', [0x03]), syntheticUfvk('a', [0x03]).toUpperCase())).toBe('match');
+  });
+
+  it('an item on one side only is another key, whichever side', () => {
+    expect(sameViewingKey(syntheticUfvk('a'), syntheticUfvk('a', [0x02, 0x03]))).toBe('mismatch');
+    expect(sameViewingKey(syntheticUfvk('a', [0x02, 0x03]), syntheticUfvk('a'))).toBe('mismatch');
+    expect(sameViewingKey(syntheticUfvk('a', [0x03]), syntheticUfvk('a', [0x02]))).toBe('mismatch');
+  });
+
+  it('a differing item is another key', () => {
+    expect(sameViewingKey(syntheticUfvk('a'), syntheticUfvk('b'))).toBe('mismatch');
+  });
+
+  it('a side that does not decode is unknown, unless both are the same text', () => {
+    expect(sameViewingKey(syntheticUfvk('a'), 'garbage')).toBe('unknown');
+    expect(sameViewingKey('uview1stub', ' uview1stub ')).toBe('match');
   });
 });
