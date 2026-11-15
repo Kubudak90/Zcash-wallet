@@ -76,9 +76,11 @@ use crate::{
 };
 
 /// The sum of `values`, which come from the server (one transaction's transparent outputs),
-/// or `ValueOutOfRange` if it exceeds MAX_MONEY: consensus refuses a transaction whose
+/// or `ServerDataRefused` if it exceeds MAX_MONEY: consensus refuses a transaction whose
 /// outputs sum above it (zcashd `CheckTransaction`: "txout total out of range"), so no
-/// honest server sends one (audit 2026-11-14, M3, reviewer R8).
+/// honest server sends one (audit 2026-11-14, M3, reviewer R8). Both callers check before
+/// anything is written, so the refusal leaves the wallet as it was (hence not
+/// `ValueOutOfRange`, which says the stored wallet needs a repair).
 fn outputs_within_max_money(
     values: impl IntoIterator<Item = Zatoshis>,
     what: impl FnOnce() -> String,
@@ -87,7 +89,12 @@ fn outputs_within_max_money(
         .into_iter()
         .try_fold(Zatoshis::ZERO, |sum, v| sum + v)
         .map(|_| ())
-        .ok_or_else(|| Error::ValueOutOfRange(format!("{} sum above MAX_MONEY", what())))
+        .ok_or_else(|| {
+            Error::ServerDataRefused(format!(
+                "the server sent {}, which sum above MAX_MONEY; nothing of it was stored",
+                what()
+            ))
+        })
 }
 
 /// The offset added to the current Unix time to pick the first diversifier index tried for a
@@ -1651,7 +1658,9 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             // not stored yet count: an outpoint reported again is not counted twice, and
             // outputs stored before (by an older build, or in an earlier pass) never make an
             // honest output fail (reviewer R1). A refusal rolls this output back and fails the
-            // pass's `refresh_utxos`.
+            // pass's `refresh_utxos`, with code ServerDataRefused: the outputs of the response
+            // stored before this one are each possible, and nothing the wallet held changed
+            // for the worse, so it is the server's answer that is wrong, not the wallet.
             if is_new {
                 let total = db
                     .utxo_response_totals
@@ -1659,8 +1668,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                     .copied()
                     .unwrap_or(Zatoshis::ZERO);
                 let total = (total + _output.txout().value()).ok_or_else(|| {
-                    Error::ValueOutOfRange(format!(
-                        "the UTXO response pays account {account_id:?} more than MAX_MONEY"
+                    Error::ServerDataRefused(format!(
+                        "the server's UTXO response pays account {account_id:?} more than MAX_MONEY; the output that crosses it was not stored"
                     ))
                 })?;
                 db.utxo_response_totals.insert(account_id, total);

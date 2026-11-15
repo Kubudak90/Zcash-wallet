@@ -101,11 +101,12 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         // zcash_client_backend's `Note::value()` panics on it, which traps the wasm, so it is
         // refused before anything is written; both callers (put_blocks, store_decrypted_tx)
         // run inside `transactionally` and call this before upstream reads the note's value,
-        // so the sync pass stores nothing and fails with code ValueOutOfRange (audit
-        // 2026-11-14, M8).
+        // so the sync pass stores nothing and fails with code ServerDataRefused (audit
+        // 2026-11-14, M8). Not ValueOutOfRange: the stored wallet is untouched, and the app
+        // must not offer a repair for what a server merely sent.
         if Zatoshis::from_u64(note_raw_value(&note)).is_err() {
-            return Err(Error::ValueOutOfRange(format!(
-                "received {pool:?} note value above MAX_MONEY in transaction {tx_ref}"
+            return Err(Error::ServerDataRefused(format!(
+                "the server sent a {pool:?} note above MAX_MONEY in transaction {tx_ref}; nothing of it was stored"
             )));
         }
         if let Some(spending_tx) = spent_in {

@@ -825,8 +825,11 @@ pub(super) mod over_range_notes {
     }
 
     /// Audit 2026-11-14, M8: storing a received note above MAX_MONEY is refused with code
-    /// ValueOutOfRange, before anything is written (a sync pass runs it inside
+    /// ServerDataRefused, before anything is written (a sync pass runs it inside
     /// `transactionally`, so the pass stores nothing). MAX_MONEY itself is a valid value.
+    /// Not ValueOutOfRange: the stored wallet is as it was, so there is nothing to repair,
+    /// and a server must not be able to talk a healthy wallet into a rescan (review of the
+    /// fixes, item 3).
     #[test]
     fn audit_m8_put_refuses_note_above_max_money() {
         let mut st = TestBuilder::new()
@@ -863,8 +866,8 @@ pub(super) mod over_range_notes {
                 .wallet_mut()
                 .put_received_sapling_note(&output(value, 5, 0x77), txid, Some(h), None)
                 .expect_err("an over-range note is refused");
-            assert_eq!(err.code(), Some("ValueOutOfRange"), "{err}");
-            assert!(err.to_string().starts_with("ValueOutOfRange: "), "{err}");
+            assert_eq!(err.code(), Some("ServerDataRefused"), "{err}");
+            assert!(err.to_string().starts_with("ServerDataRefused: "), "{err}");
             assert_eq!(st.wallet().received_notes, notes, "nothing stored");
             assert_eq!(format!("{:?}", st.wallet().addresses), addresses, "no address row written");
         }
@@ -906,7 +909,7 @@ pub(super) mod over_range_notes {
                 _ => db.put_received_ironwood_note(&output, t.txid(), height, None),
             }
             .expect_err("an over-range note is refused");
-            assert_eq!(err.code(), Some("ValueOutOfRange"), "{pool:?}: {err}");
+            assert_eq!(err.code(), Some("ServerDataRefused"), "{pool:?}: {err}");
             assert_eq!(db.received_notes, notes, "{pool:?}: nothing stored");
         }
     }
@@ -979,9 +982,11 @@ pub(super) mod over_range_notes {
 }
 
 /// Impossible amounts from the server (audit 2026-11-14, M3). One response of the UTXO query
-/// cannot hold more than MAX_MONEY for an account; neither can one transaction's outputs. A
-/// summary whose sum overflows anyway (phantoms a live build stored across several passes)
-/// fails with code ValueOutOfRange, which the app turns into a repair offer.
+/// cannot hold more than MAX_MONEY for an account; neither can one transaction's outputs:
+/// such an answer is refused with code ServerDataRefused and nothing of it is stored (the
+/// wallet is as it was: the app suggests another server, never a repair). A summary whose sum
+/// overflows anyway (phantoms a live build stored across several passes) fails with code
+/// ValueOutOfRange, which the app turns into a repair offer.
 #[cfg(feature = "transparent-inputs")]
 pub(super) mod impossible_amounts {
     use ::transparent::{
@@ -1055,6 +1060,13 @@ pub(super) mod impossible_amounts {
         assert!(e.to_string().starts_with("ValueOutOfRange: "), "{e}");
     }
 
+    /// The server's answer was refused and nothing of it stored: not a wallet to repair.
+    fn assert_server_data_refused(e: &crate::Error) {
+        assert_eq!(e.code(), Some("ServerDataRefused"), "{e}");
+        assert!(e.to_string().starts_with("ServerDataRefused: "), "{e}");
+        assert!(matches!(e, crate::Error::ServerDataRefused(_)), "{e:?}");
+    }
+
     /// One response that pays an account more than MAX_MONEY is refused at the output that
     /// crosses it, which is not stored. Before: every output was stored.
     #[test]
@@ -1066,7 +1078,7 @@ pub(super) mod impossible_amounts {
         let before = format!("{:?}", st.wallet().transparent);
         let second = utxo(&st, account_id, taddr, 0xa2, MAX_MONEY);
         let e = st.wallet_mut().put_received_transparent_utxo(&second).expect_err("the response holds 2 x MAX_MONEY");
-        assert_value_out_of_range(&e);
+        assert_server_data_refused(&e);
         assert!(st.wallet().transparent.get(second.outpoint()).is_none(), "not stored");
         assert_eq!(format!("{:?}", st.wallet().transparent), before);
 
@@ -1120,7 +1132,7 @@ pub(super) mod impossible_amounts {
         let small = utxo(&st, account_id, taddr, 0xc2, 1_000);
         st.wallet_mut().put_received_transparent_utxo(&small).expect("exactly MAX_MONEY in all");
         let more = utxo(&st, account_id, taddr, 0xc3, 1);
-        assert_value_out_of_range(&st.wallet_mut().put_received_transparent_utxo(&more).unwrap_err());
+        assert_server_data_refused(&st.wallet_mut().put_received_transparent_utxo(&more).unwrap_err());
     }
 
     /// Phantoms stored across two passes (each response possible on its own) make the
@@ -1220,7 +1232,7 @@ pub(super) mod impossible_amounts {
         let before = row_counts(st.wallet());
         let e = decrypt_and_store_transaction(&network, st.wallet_mut(), &crafted, Some(h))
             .expect_err("the outputs sum above MAX_MONEY");
-        assert_value_out_of_range(&e);
+        assert_server_data_refused(&e);
         assert_eq!(row_counts(st.wallet()), before, "nothing stored");
         assert!(st.wallet().tx_table.get(&crafted.txid()).is_none());
 
@@ -1234,7 +1246,7 @@ pub(super) mod impossible_amounts {
     }
 
     /// The same for a compact block: one transaction's transparent outputs to the wallet
-    /// sum above MAX_MONEY. The scan fails with code ValueOutOfRange and stores nothing.
+    /// sum above MAX_MONEY. The scan fails with code ServerDataRefused and stores nothing.
     /// Before: the outputs were stored, and the summary overflowed.
     #[test]
     fn audit_m3_compact_tx_outputs_above_max_money_refused() {
@@ -1243,8 +1255,8 @@ pub(super) mod impossible_amounts {
         let (h, _, txid) = st.generate_next_block_transparent(&[], &[(taddr, max), (taddr, Zatoshis::const_from_u64(1))]);
         let before = row_counts(st.wallet());
         match st.try_scan_cached_blocks(h, 1) {
-            Err(ChainError::Wallet(e)) => assert_value_out_of_range(&e),
-            other => panic!("expected the wallet's ValueOutOfRange, got {other:?}"),
+            Err(ChainError::Wallet(e)) => assert_server_data_refused(&e),
+            other => panic!("expected the wallet's ServerDataRefused, got {other:?}"),
         }
         assert_eq!(row_counts(st.wallet()), before, "nothing stored");
         assert!(st.wallet().tx_table.get(&TxId::from_bytes(*txid.as_ref())).is_none());

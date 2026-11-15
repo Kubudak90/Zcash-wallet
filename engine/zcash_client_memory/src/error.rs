@@ -96,14 +96,38 @@ pub enum Error {
     #[error("Error converting int to zip32: {0}")]
     Zip32FromInt(zip32::TryFromIntError),
 
-    /// A value from wallet or server data that no valid chain can hold: above MAX_MONEY, or
-    /// summing above it (audit 2026-11-14, M3/M8). Code `ValueOutOfRange`; the app offers a
-    /// repair rescan. Only raised where the value came from stored or server data, never for
-    /// arithmetic overflow elsewhere (that stays `Balance`, without a code).
+    /// The wallet's STORED notes and outputs sum to what no valid chain can hold: above
+    /// MAX_MONEY (audit 2026-11-14, M3/M8). Code `ValueOutOfRange`; the app offers a repair
+    /// rescan, the only thing that clears it. Raised by the summary alone
+    /// (`get_wallet_summary`), never for arithmetic overflow elsewhere (that stays `Balance`,
+    /// without a code), and never for what a server sends: that is [`Self::ServerDataRefused`].
     #[error("ValueOutOfRange: {0}")]
     ValueOutOfRange(String),
+    /// Something the server sent in this pass that no valid chain can hold, refused before
+    /// any of it was stored (review of the audit fixes, item 3): a note above MAX_MONEY in a
+    /// compact block or a fetched transaction (M8), one transaction's transparent outputs or
+    /// one UTXO response summing above MAX_MONEY (M3). Code `ServerDataRefused`.
+    ///
+    /// The stored wallet is exactly as it was before the pass, so there is nothing to repair:
+    /// the app must NOT offer the repair rescan for this code (a server could otherwise send
+    /// one impossible amount to a healthy wallet and talk its user into wiping good state and
+    /// rescanning against that same server). It is a failed pass whose cure is another server.
+    #[error("ServerDataRefused: {0}")]
+    ServerDataRefused(String),
     /// A note commitment tree conflicts with what the server reports (audit 2026-11-14, M9).
-    /// Code `TreeConflict`; the app offers a repair rescan.
+    /// Code `TreeConflict`; the app offers a repair rescan, but only after the same conflict
+    /// has shown with another server.
+    ///
+    /// Why not at once: the conflict is between a node the wallet holds and one that came in
+    /// (a subtree root the server reports, or the note commitments of scanned blocks), and
+    /// nothing in the wallet says which of the two is wrong. A wrong root an earlier server
+    /// had the wallet store (M9 proper) fails every later pass, against every server, until a
+    /// repair rescan clears the tree: truncation keeps the cap. A wrong root, or made-up
+    /// blocks, sent to a wallet whose tree is right fails the pass in the same place with the
+    /// same error and stores nothing: that wallet needs another server, not a rescan. Both
+    /// sides are a server's word (the stored root, the scanned blocks, the frontier of the
+    /// birthday), so the code cannot tell the two apart; what can is whether the conflict
+    /// stays when the server changes.
     #[error("TreeConflict: the {pool:?} note commitment tree conflicts with {what}; the wallet needs a repair rescan")]
     TreeConflict {
         pool: Option<ShieldedPool>,
@@ -120,9 +144,15 @@ impl Error {
     /// text unchanged; that covers conflicts raised by `put_blocks` and by truncation's
     /// `reset_pool_to_subtree_roots`. A generic `Balance(Overflow)` gets no code: it also
     /// comes from honest arithmetic (e.g. proposal note metadata), which a repair would not fix.
+    ///
+    /// What each code says about the stored wallet: `ValueOutOfRange`, it holds amounts no
+    /// chain can (repair); `ServerDataRefused`, it is as it was and the server's answer was
+    /// refused (another server, never a repair); `TreeConflict`, either of the two (another
+    /// server first, repair if it stays: see [`Error::TreeConflict`]).
     pub fn code(&self) -> Option<&'static str> {
         match self {
             Error::ValueOutOfRange(_) => Some("ValueOutOfRange"),
+            Error::ServerDataRefused(_) => Some("ServerDataRefused"),
             Error::TreeConflict { .. } => Some("TreeConflict"),
             Error::ShardTree(e) if is_tree_conflict(e) => Some("TreeConflict"),
             _ => None,
@@ -229,6 +259,12 @@ mod tests {
         let e = Error::ValueOutOfRange("received note value".into());
         assert_eq!(e.code(), Some("ValueOutOfRange"));
         assert_eq!(e.to_string(), "ValueOutOfRange: received note value");
+
+        // What the server sent was refused and nothing stored: its own code, so that the app
+        // never offers to repair a wallet for it (review of the fixes, item 3).
+        let e = Error::ServerDataRefused("received note value above MAX_MONEY".into());
+        assert_eq!(e.code(), Some("ServerDataRefused"));
+        assert_eq!(e.to_string(), "ServerDataRefused: received note value above MAX_MONEY");
 
         let e = Error::TreeConflict {
             pool: Some(ShieldedPool::Sapling),
