@@ -33,17 +33,36 @@ the server relayed both.
   blocks above the server's after a sync; a tip that is only queued above it is dropped by
   that sync), `TipTimeImplausible` (the newest scanned blocks' times cannot be a real chain's
   by the clock: the tip's time more than two hours ahead, or 100 and more blocks in a row
-  less than half the target spacing apart; reviewer R1: this is what keeps the tip a build
-  uses within the 600 blocks the clock's wait counts from). `pczt_send`: `TipAboveClock`, and
+  less than half the target spacing apart; reviewer R1: for a wallet that was at the real tip
+  a moment before, this keeps the tip a build uses within the 600 blocks the clock's wait
+  counts from; see "What M2 leaves open" for the wallets it does not). `pczt_send`: `TipAboveClock`, and
   `PcztExpiryTooFar` in `boundary::check_minable`: an expiry height above the next block's
   default expiry + 20, unless it is the ZIP 318 rolling expiry of a canonical crossing (a
   multiple of the expiry modulus, at most the one of the next block + 30: reviewer R6, a
   crossing built just past a period's first block is not refused).
-- What M2 leaves open (documented in the engine at implausible_tip_time and in the tests):
-  block times are the server's word too, so a server that gave false times for the real
-  blocks a wallet scanned from it gains a block of inflation for each such block, up to the
-  ceiling; and within the ceiling's lead, more than 100 batches of made-up blocks still prune
-  the real checkpoints (the cure is the repair rescan of 0005).
+- What M2 leaves open (the residual; the mechanism for it is not decided, and nothing here or
+  in 0007 changes it). The wait of M2.1 outlasts the real chain only if the tip a transaction
+  was built on was at most about 850 blocks above the real one (600, and the wait's margins:
+  24,332 s >= (K + 121) x 25 s for K <= 852). The build refusals bound K from scanned blocks
+  whose times are true, counted from the last of them:
+  - A wallet that was offline. Its last real block is D seconds old, so made-up blocks 12.5 s
+    apart from there reach two hours past the clock after (D + 7,200) / 12.5 blocks, while the
+    real chain made D / 25: the tip can be K = D / 25 + 576 blocks above the real one. From D
+    of about two hours on the wait is too short. After ten hours offline K is about 2,000:
+    the payment can be mined for about 14.8 hours, and the wallet shows it as expired and
+    releases its inputs after 6.8. Precondition: the wallet syncs, after hours offline, from a
+    server that serves made-up blocks in place of the real ones, and the payment is made then.
+    (0007's test `residual_ten_hours_offline_builds_on_an_inflated_tip` asserts this as it is.)
+  - False times. Block times are the server's word too: a server that gave false, earlier
+    times for the real blocks a wallet scanned from it (a wallet that has only ever used this
+    server, or the blocks of the hours it was offline) gains a block of inflation for each.
+  For both, only the tip ceiling of M2.2 bounds K: some thousands of blocks, more as the app's
+  reference block ages. In those cases the audit's M2 still works: a payment the server
+  withheld can be mined after the wallet has let its user pay again.
+  Also open: within the ceiling's lead, more than 100 batches of made-up blocks still prune the
+  real checkpoints (the cure is the repair rescan of 0005).
+- Closed by 0007 (found in review): a tip the server only named, with no block or a handful
+  of blocks to it, was built on whatever its height.
 
 INFO-1: `pczt_send` reads the server's tip once more while it holds the wallet database (so
 that the branch and expiry checks see the chain as it is when the transaction is stored;

@@ -76,9 +76,11 @@ use crate::{
 };
 
 /// The sum of `values`, which come from the server (one transaction's transparent outputs),
-/// or `ValueOutOfRange` if it exceeds MAX_MONEY: consensus refuses a transaction whose
+/// or `ServerDataRefused` if it exceeds MAX_MONEY: consensus refuses a transaction whose
 /// outputs sum above it (zcashd `CheckTransaction`: "txout total out of range"), so no
-/// honest server sends one (audit 2026-11-14, M3, reviewer R8).
+/// honest server sends one (audit 2026-11-14, M3, reviewer R8). Both callers check before
+/// anything is written, so the refusal leaves the wallet as it was (hence not
+/// `ValueOutOfRange`, which says the stored wallet needs a repair).
 fn outputs_within_max_money(
     values: impl IntoIterator<Item = Zatoshis>,
     what: impl FnOnce() -> String,
@@ -87,7 +89,12 @@ fn outputs_within_max_money(
         .into_iter()
         .try_fold(Zatoshis::ZERO, |sum, v| sum + v)
         .map(|_| ())
-        .ok_or_else(|| Error::ValueOutOfRange(format!("{} sum above MAX_MONEY", what())))
+        .ok_or_else(|| {
+            Error::ServerDataRefused(format!(
+                "the server sent {}, which sum above MAX_MONEY; nothing of it was stored",
+                what()
+            ))
+        })
 }
 
 /// The offset added to the current Unix time to pick the first diversifier index tried for a
@@ -120,7 +127,20 @@ pub(crate) fn copy_tree<H: incrementalmerkletree::Hashable + Clone + PartialEq, 
             ok(store.put_shard(shard));
         }
     }
-    ok(store.put_cap(ok(src.get_cap())));
+    let cap = ok(src.get_cap());
+    // In tests, every tree a wallet writes to is checked for what the decoder's exact cap
+    // bound relies on (audit 2026-11-14, L18; `serialization::tree_r`): the cap has no node
+    // under a shard root. (Located at the cap's own height, `from_parts` refuses exactly that.)
+    #[cfg(test)]
+    assert!(
+        shardtree::LocatedTree::from_parts(
+            incrementalmerkletree::Address::from_parts((DEPTH - SHARD_HEIGHT).into(), 0),
+            cap.clone()
+        )
+        .is_ok(),
+        "the cap holds a node under a shard root"
+    );
+    ok(store.put_cap(cap));
     let mut checkpoints = vec![];
     ok(src.for_each_checkpoint(usize::MAX, |id, cp| {
         checkpoints.push((*id, cp.clone()));
@@ -186,7 +206,8 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// Kept: accounts and birthdays, addresses and their exposure, received notes with their
     /// memos, change flags and recorded spends, sent outputs with their memos, transactions
     /// with their raw data and fees, transparent outputs the wallet created or has a spend
-    /// recorded for, the transaction retrieval queue, the remaining output locks and the
+    /// recorded for, the transaction retrieval queue (with the status requests named below
+    /// added to it), the remaining output locks and the
     /// anchor retention interval. The blocks from the birthday to the chain tip are queued
     /// for scanning, overriding `Scanned`.
     ///
@@ -198,7 +219,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// spendable until the notes have their positions back: spend only once the rescan has
     /// completed. A sync pass puts the subtree roots again (honest roots insert into the
     /// empty trees), re-adds the unspent transparent outputs from the birthday, and asks
-    /// again for the status of the wallet's unmined transactions. Until that pass has put
+    /// again for the status of the wallet's unmined transactions; a status request is queued
+    /// here for each kept transaction the wallet did not create that funds a kept
+    /// transparent output or spends one, which no rescan would find. Until that pass has put
     /// subtree roots or scanned a block, `get_wallet_summary` returns `None`, as for a wallet
     /// that has not synced yet: there is nothing to estimate the tree sizes from.
     ///
@@ -829,6 +852,31 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .retain(|_, dependent| dependent.is_none_or(|d| !dropped_txs.contains(&d)));
         self.transparent.spend_map.retain(|(spender, _)| !dropped_txs.contains(spender));
         self.output_locks.0.retain(|(txid, _, _), _| !dropped_txs.contains(txid));
+
+        // The status of the kept transactions that no rescan finds again is asked from the
+        // server (review of the fixes, item 4): those the wallet did not create whose trace
+        // is a kept transparent output they fund, or one they are recorded as spending. A
+        // spent output is in no UTXO response and such a transaction holds nothing the wallet
+        // decrypts, so nothing would give it its height back: unmined, without an expiry, its
+        // history row read as pending for good. The answer settles it either way
+        // (`set_transaction_status`): mined at the height the server names, or, for a server
+        // that does not know it, the request ends and the row stays unmined.
+        //
+        // Only these. A transaction with a note of the wallet is mined again when the rescan
+        // finds it in a block, and by nothing else: a status answer is the server's word,
+        // which must not bring back a note of a transaction no block holds (reviewer R3). For
+        // these transparent ones the server's word adds nothing it could not claim with a
+        // UTXO response, and asking tells it nothing new: it already answers for the address.
+        let unsettled: BTreeSet<TxId> = self
+            .transparent
+            .iter()
+            .map(|o| *o.outpoint.txid())
+            .chain(self.transparent.spends.values().flatten().copied())
+            .filter(|txid| self.tx_table.get(txid).is_some_and(|t| t.created().is_none()))
+            .collect();
+        for txid in unsettled {
+            self.tx_retrieval_queue.queue_status(txid);
+        }
 
         // The scan queue. Below the birthday it stays, except that ranges an explicit rescan
         // had queued or scanned there are to be scanned again (their blocks are gone too).
@@ -1651,7 +1699,10 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             // not stored yet count: an outpoint reported again is not counted twice, and
             // outputs stored before (by an older build, or in an earlier pass) never make an
             // honest output fail (reviewer R1). A refusal rolls this output back and fails the
-            // pass's `refresh_utxos`.
+            // pass's `refresh_utxos`, with code ServerDataRefused: it is the server's answer
+            // that is wrong, not the wallet. (The outputs of the response before this one stay
+            // stored, each a possible amount and together at most MAX_MONEY, as any output a
+            // server reports does; the summary goes on working.)
             if is_new {
                 let total = db
                     .utxo_response_totals
@@ -1659,8 +1710,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                     .copied()
                     .unwrap_or(Zatoshis::ZERO);
                 let total = (total + _output.txout().value()).ok_or_else(|| {
-                    Error::ValueOutOfRange(format!(
-                        "the UTXO response pays account {account_id:?} more than MAX_MONEY"
+                    Error::ServerDataRefused(format!(
+                        "the server's UTXO response pays account {account_id:?} more than MAX_MONEY; the output that crosses it was not stored"
                     ))
                 })?;
                 db.utxo_response_totals.insert(account_id, total);

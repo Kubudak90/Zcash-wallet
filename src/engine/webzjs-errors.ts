@@ -4,8 +4,9 @@
 // WebZjs hands errors to JavaScript as plain Error objects whose message is the
 // Rust error's Display text (webzjs-wallet error.rs: `js_sys::Error::new(…)`). The errors the
 // app must tell apart also carry a `code` property (the send refusals; since patches/webzjs/0005
-// the wallet database's TreeConflict and ValueOutOfRange, and AddressMismatch): those are
-// matched by the code. For the rest the message is all there is to match. The texts come from
+// the wallet database's TreeConflict and ValueOutOfRange, and AddressMismatch; since the review
+// of the audit fixes ServerDataRefused and the refusal TipNotScanned): those are matched by the
+// code. For the rest the message is all there is to match. The texts come from
 // engine/zcash_client_memory/src/error.rs (`Error::UnsupportedFormat(Option<u32>)`), and
 // tests/unit/webzjs-errors.test.ts checks that source still says them.
 
@@ -14,6 +15,7 @@ import {
   NewerDatabaseFormatError,
   OldDatabaseFormatError,
   RepairableWalletError,
+  ServerDataRefusedError,
   SpendRefusedError,
 } from './types';
 import { WEBZJS_UPGRADES } from './webzjs-upgrades';
@@ -41,7 +43,7 @@ export function openError(e: unknown): unknown {
  * properties. All are raised before anything is stored or broadcast.
  */
 const REFUSAL =
-  /^(UpgradePending|PcztWrongBranch|PcztExpired|WalletTipAhead|TipAboveClock|TipTimeImplausible|PcztExpiryTooFar|TipReadTimeout): /;
+  /^(UpgradePending|PcztWrongBranch|PcztExpired|WalletTipAhead|TipNotScanned|TipAboveClock|TipTimeImplausible|PcztExpiryTooFar|TipReadTimeout): /;
 /** The numbers of UpgradePending in its text, for an Error that lost its properties on the way. */
 const UPGRADE_PENDING = /^UpgradePending: Network upgrade at height (\d+) in (\d+) blocks/;
 /**
@@ -92,6 +94,9 @@ function refusal(e: unknown, message: string, trustText: boolean): SpendRefusedE
     // Audit 2026-11-14, M2 (patches/webzjs/0006): raised before anything is built, stored or broadcast.
     case 'WalletTipAhead':
       return new SpendRefusedError({ reason: 'walletTipAhead' }, { cause: e });
+    // Review of the M2 fix (patches/webzjs/0007): the wallet has not scanned up to its chain tip.
+    case 'TipNotScanned':
+      return new SpendRefusedError({ reason: 'stillSyncing' }, { cause: e });
     case 'TipAboveClock':
       return new SpendRefusedError({ reason: 'tipAboveClock' }, { cause: e });
     case 'TipTimeImplausible':
@@ -143,14 +148,22 @@ export function sendError(e: unknown): unknown {
 /**
  * What an error from sync, the summary, opening the database or the address calls means
  * (audit 2026-11-14, ERR-CODES; the codes of patches/webzjs/0005): a RepairableWalletError for
- * `TreeConflict` and `ValueOutOfRange`, an AddressMismatchError for `AddressMismatch`, else the
- * error unchanged. Read from the `code` property only, never from the text: an offer to rescan
- * the whole wallet must not hang on words a server can put into an error.
+ * `TreeConflict` and `ValueOutOfRange`, an AddressMismatchError for `AddressMismatch`, a
+ * ServerDataRefusedError for `ServerDataRefused`, else the error unchanged. Read from the `code`
+ * property only, never from the text: an offer to rescan the whole wallet must not hang on words
+ * a server can put into an error.
+ *
+ * `ServerDataRefused` is deliberately not a RepairableWalletError (review of the audit fixes,
+ * item 3): the engine raises it for what a server sent and it refused, with nothing stored, so
+ * the wallet needs another server, not a rescan. `ValueOutOfRange` is left for the one case
+ * where the stored wallet itself is impossible (the summary).
  */
 export function walletError(e: unknown): unknown {
-  if (e instanceof RepairableWalletError || e instanceof AddressMismatchError) return e;
+  if (e instanceof RepairableWalletError || e instanceof AddressMismatchError || e instanceof ServerDataRefusedError) return e;
   const { code, height } = propsOf(e);
   switch (code) {
+    case 'ServerDataRefused':
+      return new ServerDataRefusedError({ cause: e });
     case 'TreeConflict':
     case 'ValueOutOfRange':
       return new RepairableWalletError(

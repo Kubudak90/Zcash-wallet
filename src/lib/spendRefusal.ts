@@ -49,6 +49,8 @@ export function refusalText(refusal: SpendRefusal, t: Translate, lang: Lang): st
       return t('send.refused.expired');
     case 'walletTipAhead':
       return t('send.refused.walletTipAhead');
+    case 'stillSyncing':
+      return t('send.refused.stillSyncing');
     case 'tipAboveClock':
       return t('send.refused.tipAboveClock');
     case 'tipTimeImplausible':

@@ -638,8 +638,8 @@ const SHARD_PARENT_TAG: u8 = 2;
 /// `max_depth` (`tests::bounded_reader_matches_upstream` checks this on real trees).
 /// `read_shard` recurses once per level of nesting, so a tampered blob nesting a few hundred
 /// thousand Parent tags exhausts the stack, which is a trap the application cannot catch in
-/// wasm. A tree of depth `DEPTH` has its leaves `DEPTH` levels below the cap's root, and a
-/// shard's `SH` levels below its own, so no tree this crate writes is refused.
+/// wasm. A cap's deepest nodes are the shard roots, `DEPTH - SH` levels below its root, and
+/// a shard's leaves `SH` levels below its own, so no tree this crate writes is refused.
 fn read_shard_bounded<H: HashSer, R: Read>(mut reader: R, max_depth: u8) -> io::Result<PrunableTree<H>> {
     fn read_v1<H: HashSer, R: Read>(mut reader: &mut R, depth: u16, max_depth: u8) -> io::Result<PrunableTree<H>> {
         if depth > u16::from(max_depth) {
@@ -705,7 +705,13 @@ fn tree_r<H: HashSer + incrementalmerkletree::Hashable + Clone + PartialEq, cons
     // depth and checking each tree against its address with LocatedTree::from_parts (no Parent
     // at level 0, which ShardTree's operations assume) keeps a tampered blob from trapping or
     // planting a malformed tree (audit 2026-11-14, L18).
-    let cap = d.with_reader(|r| read_shard_bounded(r, DEPTH))?;
+    //
+    // The cap's bound is exact: it spans the levels from the root down to the shard roots,
+    // DEPTH - SH below it, and shardtree keeps no node under a shard root there (its queries
+    // hand over to the shards at that level, and assume it). Every wallet written in this
+    // format was written through shardtree 0.8, which holds that invariant; the tests check it
+    // on the golden blobs and, in `wallet_write::copy_tree`, on every tree a test writes to.
+    let cap = d.with_reader(|r| read_shard_bounded(r, DEPTH - SH))?;
     LocatedTree::from_parts(TreeAddress::from_parts(DEPTH.into(), 0), cap.clone())
         .map_err(|_| corrupt("invalid cap"))?;
     store.put_cap(cap).map_err(infallible)?;
@@ -1484,8 +1490,21 @@ mod tests {
         // A cap 40 levels deep reaches below the leaves of a depth-32 tree.
         let blob = blob_with_sapling_tree(&tree_segment(&[], &parent_chain(40), &[]));
         assert_corrupt(decode(&blob), "too deep");
-        // One level past the bound is the first refused.
         let blob = blob_with_sapling_tree(&tree_segment(&[], &parent_chain(usize::from(SAPLING_DEPTH) + 1), &[]));
+        assert_corrupt(decode(&blob), "too deep");
+    }
+
+    /// The cap's bound is exact (review of the audit fixes, L18): the cap spans the levels
+    /// from the tree's root down to the shard roots, DEPTH - SHARD_HEIGHT levels below it, and
+    /// has no node under a shard root (shardtree's own invariant, which its queries assume).
+    /// One level past that is the first refused; before, the cap was read down to the tree's
+    /// leaves, where a tampered one could hold nodes the tree's operations do not expect.
+    #[test]
+    fn rejects_cap_nested_below_the_shard_roots() {
+        let levels = usize::from(SAPLING_DEPTH - SAPLING_SH);
+        let blob = blob_with_sapling_tree(&tree_segment(&[], &parent_chain(levels), &[]));
+        decode(&blob).expect("a cap down to the shard roots");
+        let blob = blob_with_sapling_tree(&tree_segment(&[], &parent_chain(levels + 1), &[]));
         assert_corrupt(decode(&blob), "too deep");
     }
 
@@ -1531,14 +1550,14 @@ mod tests {
         assert_corrupt(decode(&blob), "subtree index");
     }
 
-    /// The bounds are exactly those of a real tree: nodes down to level 0, the last shard
-    /// and the last subtree root of the tree.
+    /// The bounds are exactly those of a real tree: a cap down to the shard roots, shards
+    /// down to level 0, the last shard and the last subtree root of the tree.
     #[test]
     fn accepts_trees_at_the_bounds() {
         let last = (1u64 << (SAPLING_DEPTH - SAPLING_SH)) - 1;
         let blob = blob_with_sapling_tree(&tree_segment(
             &[(0, [0; 32], 1_000_000), (last, [0; 32], 2_000_000)],
-            &parent_chain(usize::from(SAPLING_DEPTH)),
+            &parent_chain(usize::from(SAPLING_DEPTH - SAPLING_SH)),
             &[(SAPLING_SH, 0, parent_chain(usize::from(SAPLING_SH))), (SAPLING_SH, last, parent_chain(0))],
         ));
         let db = decode(&blob).unwrap();
@@ -1616,7 +1635,7 @@ mod tests {
         let mut out = vec![];
         let mut cap = vec![];
         write_shard(&mut cap, &store.get_cap().unwrap()).unwrap();
-        out.push((cap, DEPTH));
+        out.push((cap, DEPTH - SH));
         for addr in store.get_shard_roots().unwrap() {
             let shard = store.get_shard(addr).unwrap().unwrap();
             let mut b = vec![];

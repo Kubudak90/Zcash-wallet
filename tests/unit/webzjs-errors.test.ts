@@ -8,8 +8,11 @@ import {
   NewerDatabaseFormatError,
   OldDatabaseFormatError,
   RepairableWalletError,
+  ServerDataRefusedError,
 } from '../../src/engine/types';
 import { openError, walletError } from '../../src/engine/webzjs-errors';
+import { translate } from '../../src/i18n';
+import { isServerSideError, repairableOffer } from '../../src/lib/repair';
 
 // What `new WebWallet('main', …, db)` of the vendored build threw in Chromium for each kind of
 // blob (measured in the engine port's working repository, see docs/engine-port.md): plain Errors, message only.
@@ -92,7 +95,45 @@ const ADDRESS_MISMATCH = coded(
   { code: 'AddressMismatch' },
 );
 
+// Review of the audit fixes, item 3: what the server sent in this pass was refused (the text
+// is the one the glue's native test prints for a UTXO response above the money supply).
+const SERVER_DATA_REFUSED = coded(
+  "ServerDataRefused: Syncing Error: Error while interacting with wallet database: ServerDataRefused: the server's UTXO response pays account AccountId(1) more than MAX_MONEY; the output that crosses it was not stored",
+  { code: 'ServerDataRefused' },
+);
+
 describe('walletError (audit 2026-11-14, ERR-CODES)', () => {
+  // A server can send one impossible amount to a healthy wallet whenever it likes. If that
+  // offered a repair, the server could talk the user into wiping good state and rescanning
+  // against it.
+  it('reads ServerDataRefused as a failed pass to try another server for, never as a wallet to repair', () => {
+    const e = walletError(SERVER_DATA_REFUSED);
+    expect(e).toBeInstanceOf(ServerDataRefusedError);
+    expect(e).not.toBeInstanceOf(RepairableWalletError);
+    expect(repairableOffer(e)).toBeNull();
+    const refused = e as ServerDataRefusedError;
+    expect(refused.name).toBe('ServerDataRefusedError');
+    expect(refused.cause).toBe(SERVER_DATA_REFUSED);
+    // The engine's words stay in the message (for the log), behind a sentence of Celari's own
+    // that names the server: lib/repair.ts reads a pass's message to keep failures that are
+    // the server's from adding up to a "stuck sync" repair offer.
+    expect(refused.message).toContain(SERVER_DATA_REFUSED.message);
+    expect(isServerSideError(refused.message)).toBe(true);
+    // Read once, it stays what it is.
+    expect(walletError(e)).toBe(e);
+    // By the code property only: the same words from anywhere else are not it.
+    const words = new Error(SERVER_DATA_REFUSED.message);
+    expect(walletError(words)).toBe(words);
+    // Both languages say what happened, that it was not saved, and to try another server.
+    for (const lang of ['en', 'tr'] as const) {
+      const text = translate(lang, 'sync.serverDataRefused');
+      expect(text).toMatch(lang === 'tr' ? /başka bir sunucu seç/ : /choose another server/);
+      expect(text).toMatch(lang === 'tr' ? /reddetti ve kaydetmedi/ : /refused it and did not save it/);
+      expect(text).not.toMatch(/repair|onar/i);
+    }
+  });
+
+
   it('reads TreeConflict and ValueOutOfRange as an error the wallet can offer a repair for', () => {
     for (const [cause, code] of [
       [TREE_CONFLICT, 'TreeConflict'],
@@ -164,10 +205,26 @@ describe('walletError (audit 2026-11-14, ERR-CODES)', () => {
 describe('the engine and the glue still say the codes walletError matches', () => {
   const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
 
-  it('the memory backend names TreeConflict and ValueOutOfRange', () => {
+  it('the memory backend names TreeConflict, ValueOutOfRange and ServerDataRefused', () => {
     const s = read('engine/zcash_client_memory/src/error.rs');
     expect(s).toContain('Error::ValueOutOfRange(_) => Some("ValueOutOfRange"),');
+    expect(s).toContain('Error::ServerDataRefused(_) => Some("ServerDataRefused"),');
     expect(s).toContain('Error::TreeConflict { .. } => Some("TreeConflict"),');
+  });
+
+  // ValueOutOfRange offers a repair, so it must only ever say that the STORED wallet is
+  // impossible: the summary raises it, and nothing that handles a server's answer does.
+  it('only the summary of the stored wallet raises ValueOutOfRange', () => {
+    const raises = (file: string) => (read(`engine/zcash_client_memory/src/${file}`).match(/Error::ValueOutOfRange\(/g) ?? []).length;
+    expect(raises('wallet_read.rs')).toBe(1);
+    for (const file of ['ll.rs', 'wallet_write.rs', 'transparent_ops.rs', 'input_source.rs', 'queries.rs', 'wallet_commitment_trees.rs']) {
+      expect(raises(file), file).toBe(0);
+    }
+  });
+
+  it('the glue names TipNotScanned (patch 0007)', () => {
+    const s = read('patches/webzjs/0007-audit-2026-11-review.patch');
+    expect(s).toContain('+            Error::TipNotScanned { .. } => Some("TipNotScanned"),');
   });
 
   it('the glue hands them on, and names AddressMismatch', () => {

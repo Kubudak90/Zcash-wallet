@@ -47,8 +47,14 @@ WebZjs uses.
   transaction, the height rule as upstream). With a tip ceiling
   (`set_tip_ceiling`), `update_chain_tip` takes a tip above it as the ceiling,
   and the range `scan_complete` extends for a subtree ends there at most.
-  `implausible_tip_time` has no upstream counterpart: the block times a caller
-  checks before it builds a transaction on the wallet's tip.
+  `unbuildable_tip` and `implausible_tip_time` have no upstream counterpart:
+  what a caller checks before it builds a transaction on the wallet's tip (that
+  the tip is a scanned block, and that the times of the scanned blocks can be a
+  chain's).
+- `reset_for_rescan` (the opt-in repair, no upstream counterpart) queues status
+  requests for the kept transactions no rescan finds. Refusals of what a server
+  sends (a note or a sum above MAX_MONEY) have the code `ServerDataRefused`,
+  apart from `ValueOutOfRange` for stored state (review of the audit fixes).
 - Code adapted from upstream zcash_client_backend or zcash_client_sqlite
   (MIT OR Apache-2.0, Electric Coin Company) says so in a comment naming the
   source file and version.

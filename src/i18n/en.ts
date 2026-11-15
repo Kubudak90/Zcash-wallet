@@ -361,6 +361,12 @@ export const en = {
     'Nothing was sent: the transaction was prepared on a chain that is ahead of the network’s, so it would have stayed valid far longer than it should. Try again; a new one is built.',
   'send.refused.serverNotAnswering':
     'Nothing was sent: the server stopped answering just before the transaction was to go out. Try again; if it happens again, choose another server you trust in Settings.',
+  // Review of the audit fixes (one block): a wallet that has not scanned up to its chain tip,
+  // and a sync pass whose server sent what no chain contains (never a reason to repair).
+  'send.refused.stillSyncing':
+    'Nothing was sent: this wallet has not finished syncing up to the newest block, and a payment can only be prepared once it has. Wait until the sync is done, then try again. If the sync does not finish, the server may not be delivering the blocks it reports: choose another server you trust in Settings.',
+  'sync.serverDataRefused':
+    'The server sent data that no valid Zcash chain contains. Celari refused it and did not save it; your funds are safe. Syncing cannot go on with this server: choose another server you trust in Settings.',
   'network.serverAhead':
     'The server Celari uses reports blocks that cannot exist yet by this device’s date and time. Either this device’s clock is behind (check your device clock: date, time and time zone), or the server is not reporting the real chain (choose another server you trust in Settings). Celari does not sync past what the clock allows, and sending and shielding stay disabled until then. Nothing is lost.',
   'send.unsaved':

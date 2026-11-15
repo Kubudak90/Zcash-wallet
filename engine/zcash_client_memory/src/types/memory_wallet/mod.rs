@@ -145,10 +145,29 @@ pub struct ImplausibleTipTime {
     pub tip_time: u32,
     /// The clock's time, in the same unit.
     pub now: u64,
-    /// The scanned blocks ending at `tip` that came too fast, and the seconds between the
-    /// first and the last of them; both 0 when the tip's time alone is too far ahead of `now`.
+    /// The heights from a scanned block up to `tip` that came too fast (the blocks between
+    /// the two scanned or not), and the seconds between the first and the last of them; both
+    /// 0 when the tip's time alone is too far ahead of `now`.
     pub blocks: u32,
     pub span_secs: u32,
+}
+
+/// Why no transaction should be built on the wallet's chain tip
+/// ([`MemoryWalletDb::unbuildable_tip`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnbuildableTip {
+    /// The wallet has not scanned up to its chain tip: `scanned_to` is its highest scanned
+    /// block (`None`: it has scanned nothing), below `chain_tip`. The tip is then only a
+    /// height a server named (`update_chain_tip` takes it before any block of it arrives),
+    /// and nothing the wallet holds says anything about it. An honest wallet is in this state
+    /// while it syncs, and leaves it by scanning.
+    NotScanned {
+        chain_tip: BlockHeight,
+        scanned_to: Option<BlockHeight>,
+    },
+    /// The wallet has scanned up to its chain tip, and the block times it holds cannot be a
+    /// real chain's ([`MemoryWalletDb::implausible_tip_time`]).
+    ImplausibleTime(ImplausibleTipTime),
 }
 
 /// A chain tip whose block time is more than this many seconds after the clock's is not
@@ -156,10 +175,11 @@ pub struct ImplausibleTipTime {
 /// (zcashd and zebrad refuse one more than two hours ahead of their clock).
 pub const TIP_TIME_AHEAD_SECS: u64 = 2 * 60 * 60;
 
-/// The fewest scanned blocks in a row whose times are compared with the target spacing
-/// ([`MemoryWalletDb::implausible_tip_time`]). Block times scatter (each block is found at
-/// random, on average at the target spacing): two honest blocks are less than half the target
-/// apart four times in ten, 100 in a row about once in ten thousand million.
+/// The fewest heights between a scanned block and the highest one for their times to be
+/// compared with the target spacing ([`MemoryWalletDb::implausible_tip_time`]). Block times
+/// scatter (each block is found at random, on average at the target spacing): two honest
+/// blocks are less than half the target apart four times in ten, 100 in a row about once in
+/// ten thousand million.
 pub const TIP_SPAN_MIN_BLOCKS: u32 = 100;
 
 /// The main in-memory wallet database. Implements all the traits needed to be used as a
@@ -362,42 +382,101 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         self.tip_ceiling
     }
 
+    /// Whether a transaction should not be built on the wallet's chain tip now, and why
+    /// (audit 2026-11-14, M2, and the review of its fix). A new transaction's target height
+    /// is the chain tip + 1 and its expiry height follows from that, so a tip above the real
+    /// chain's gives it an expiry the real chain reaches much later than the wall-clock wait
+    /// of the expiry rule allows for ([`TransactionEntry::expiry_wait`]). The caller checks
+    /// this before it builds, after any catch-up sync, and builds only on `None`:
+    ///
+    /// - [`UnbuildableTip::NotScanned`]: the highest scanned block is below the chain tip.
+    ///   `update_chain_tip` takes the server's `GetLatestBlock` answer before a single block
+    ///   of it arrives, and keeps it when the pass then fails: a server that answers the real
+    ///   tip + 3,000 and serves no blocks left the wallet with that tip, every time check
+    ///   below satisfied (the scanned blocks are real), and a note in a completed subtree
+    ///   spendable against the last real checkpoint. Built on it, a transaction expires 3,121
+    ///   blocks above the real chain (21.7 hours), and the wallet released its inputs after
+    ///   6.8. The times below say something about a tip only if the tip is a scanned block.
+    /// - [`UnbuildableTip::ImplausibleTime`]: [`Self::implausible_tip_time`].
+    ///
+    /// `None` also for a wallet without a chain tip (no account, or no pass yet): the caller
+    /// has nothing to build on, and says so itself.
+    pub fn unbuildable_tip(&self, now: time::OffsetDateTime) -> Option<UnbuildableTip> {
+        let chain_tip = self.chain_tip_height()?;
+        let scanned_to = self.max_scanned_height();
+        if scanned_to.is_none_or(|scanned| scanned < chain_tip) {
+            return Some(UnbuildableTip::NotScanned { chain_tip, scanned_to });
+        }
+        self.implausible_tip_time(now).map(UnbuildableTip::ImplausibleTime)
+    }
+
     /// Whether the times of the wallet's highest scanned blocks cannot be a real chain's at
     /// `now`, checked before a transaction is built on them (audit 2026-11-14, M2, reviewer
-    /// R1). The wallet's chain tip sets a new transaction's target and expiry heights, and
-    /// the expiry rule's wall-clock wait ([`TransactionEntry::expiry_wait`]) is only as long
-    /// as the real chain needs when that tip is at most [`EXPIRY_TIP_SPAN_BLOCKS`] above the
-    /// real one. Refused:
+    /// R1; through [`Self::unbuildable_tip`], which first makes sure that the highest scanned
+    /// block is the chain tip). The wallet's chain tip sets a new transaction's target and
+    /// expiry heights, and the expiry rule's wall-clock wait
+    /// ([`TransactionEntry::expiry_wait`]) is only as long as the real chain needs when that
+    /// tip is at most [`EXPIRY_TIP_SPAN_BLOCKS`] above the real one. Refused:
     ///
     /// - a highest scanned block whose time is more than [`TIP_TIME_AHEAD_SECS`] after `now`
     ///   (no node accepts such a block; with a right clock this is a made-up tip, with a
     ///   clock more than two hours behind an honest one: the app says to check the clock);
-    /// - any run of at least [`TIP_SPAN_MIN_BLOCKS`] scanned blocks in a row ending at it
-    ///   whose first and last are less than half the target spacing per block apart (12.5 s
-    ///   from NU7, 37.5 s before). A real chain keeps its target spacing on average: the
-    ///   difficulty follows within a few dozen blocks.
+    /// - a highest scanned block that is at least [`TIP_SPAN_MIN_BLOCKS`] heights above any
+    ///   other scanned block and less than half the target spacing per height later than it
+    ///   (12.5 s from NU7, 37.5 s before). A real chain keeps its target spacing on average:
+    ///   the difficulty follows within a few dozen blocks.
+    ///
+    /// The second rule holds the tip against every scanned block, not only against those in
+    /// a row with it (review of the fix). Which blocks a pass scans first is the server's
+    /// choice too: `update_chain_tip` starts the newest range at the least completing height
+    /// the server reports for the pools' last subtrees, so a server can have the wallet scan
+    /// a handful of blocks far above the real chain and nothing between them and the real
+    /// blocks below. In a row there are then too few to judge, and their own times can be the
+    /// clock's; against the real blocks below the gap they are that many heights in no time.
     ///
     /// A block's time here is the median of its own and the ten blocks' below it (as the
     /// consensus rules' median time past), not the single value: a miner may stamp a block up
     /// to two hours ahead of its clock, and one such block on the real chain must not stop
     /// every wallet from building for hours. Made-up blocks gain nothing by it: their median
-    /// is made up too, five blocks back.
+    /// is made up too, five blocks back. Where fewer than eleven scanned blocks are in a row,
+    /// the highest scanned block counts with its own time (which the first rule bounds), and
+    /// lower ones are not compared (an honest wallet has no such short runs: a pass scans a
+    /// range from its start, in batches of hundreds of blocks).
     ///
-    /// Together: blocks appended to a real tip (whose time is about `now`) must each add
-    /// half the target spacing to the time, and may reach two hours past `now` at most, so
-    /// there are fewer than 600 of them after NU7.
+    /// Together: blocks above a real block (whose time is about `now`) must each add half
+    /// the target spacing to the time, and may reach two hours past `now` at most, so there
+    /// are fewer than 600 of them after NU7.
     ///
-    /// What it does not bound (the residual of M2): the block times are the server's word
-    /// too. A server that also gave false, earlier times for the real blocks the wallet
-    /// scanned from it (after hours offline, or for a wallet that has only ever used this
-    /// server) gains one more block for each such block; only the tip ceiling
-    /// ([`Self::set_tip_ceiling`]) bounds that. `None` for a wallet that has scanned nothing.
+    /// # What it does not bound (the residual of M2; open, the mechanism is not decided)
+    ///
+    /// Both rules measure from scanned blocks whose times are true, and from the last of
+    /// them, which is as old as the wallet's last sync:
+    ///
+    /// - **A wallet that was offline.** Its last real block is D seconds old, so made-up
+    ///   blocks from there may span D + 2 hours: (D + 7,200) / 12.5 of them, while the real
+    ///   chain made D / 25. The tip can be K = D / 25 + 576 blocks above the real one, and K
+    ///   is past the 600 the wait covers once D is about ten minutes; the wait no longer
+    ///   outlasts the real chain once K is past about 850 (D of two hours and more). After
+    ///   ten hours offline K is about 2,000: such a transaction can be mined for 14.8 hours,
+    ///   and the wallet releases its inputs after 6.8. The made-up blocks here are in a row
+    ///   with the real ones and 13 s apart; nothing in this function refuses them.
+    ///   (`webzjs-wallet`'s test `residual_ten_hours_offline_builds_on_an_inflated_tip`
+    ///   asserts this behaviour as it is today, as the target a fix has to turn around.)
+    /// - **False times.** The block times are the server's word too. A server that gave
+    ///   false, earlier times for the real blocks the wallet scanned from it (a wallet that
+    ///   has only ever used this server, or the blocks of the hours it was offline) gains
+    ///   one more block for each such block.
+    ///
+    /// For both, only the tip ceiling ([`Self::set_tip_ceiling`]) bounds the tip: at the
+    /// height the device's clock allows the chain, which is some thousands of blocks above
+    /// the real one, more as the app's reference block ages. `None` for a wallet that has
+    /// scanned nothing.
     pub fn implausible_tip_time(&self, now: time::OffsetDateTime) -> Option<ImplausibleTipTime> {
         /// The blocks a block's time is the median of.
         const MEDIAN_SPAN: usize = 11;
-        fn median(times: &std::collections::VecDeque<u32>) -> u32 {
+        fn median(window: &std::collections::VecDeque<(u32, u64)>) -> u32 {
             let mut sorted = [0u32; MEDIAN_SPAN];
-            for (slot, time) in sorted.iter_mut().zip(times) {
+            for (slot, (time, _)) in sorted.iter_mut().zip(window) {
                 *slot = *time;
             }
             sorted.sort_unstable();
@@ -408,55 +487,62 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         let tip_time = tip_block.block_time;
         let now = u64::try_from(now.unix_timestamp()).unwrap_or(0);
         let refusal = |blocks: u32, span_secs: u32| ImplausibleTipTime { tip, tip_time, now, blocks, span_secs };
+        let ahead_of_clock = |time: u32| u64::from(time) > now.saturating_add(TIP_TIME_AHEAD_SECS);
 
-        // Walking down from the tip while the blocks are in a row. `times` holds the times of
-        // the last blocks visited (at most MEDIAN_SPAN, the lowest in front), and `least`, for
-        // each of them, twice the least seconds the blocks above it up to the tip must span
-        // (twice: half of 25 s is not a whole number).
-        let mut times = std::collections::VecDeque::with_capacity(MEDIAN_SPAN);
-        let mut least = std::collections::VecDeque::with_capacity(MEDIAN_SPAN);
+        // Walking down from the tip over every scanned block. `window` holds the last blocks
+        // visited while they are in a row (at most MEDIAN_SPAN, the lowest in front): the time
+        // of each and twice the least seconds the heights above it up to the tip must span
+        // (twice: half of 25 s is not a whole number; every height counts, scanned or not).
+        let mut window = std::collections::VecDeque::with_capacity(MEDIAN_SPAN);
         let mut least_doubled = 0u64;
         let mut above = tip + 1;
-        // The tip's median time, once the walk has the blocks for it.
-        let mut tip_median = None;
-        for (visited, (&height, block)) in (1u32..).zip(self.blocks.range(..=tip).rev()) {
+        // The tip's time for the comparisons, once the walk knows it: the median of the eleven
+        // blocks ending at the tip, or the tip's own where fewer than eleven are in a row.
+        let mut tip_reference = None;
+        for (&height, block) in self.blocks.range(..=tip).rev() {
             if height + 1 != above {
-                break;
-            }
-            if height != tip {
+                // A gap: the medians start over below it.
+                if tip_reference.is_none() {
+                    if ahead_of_clock(tip_time) {
+                        return Some(refusal(0, 0));
+                    }
+                    tip_reference = Some(tip_time);
+                }
+                window.clear();
+                least_doubled += consensus::target_time_between(&self.params, height, above).as_secs();
+            } else if height != tip {
                 least_doubled += consensus::pow_target_spacing(&self.params, above).as_secs();
             }
             above = height;
-            if times.len() == MEDIAN_SPAN {
-                times.pop_back();
-                least.pop_back();
+            if window.len() == MEDIAN_SPAN {
+                window.pop_back();
             }
-            times.push_front(block.block_time);
-            least.push_front(least_doubled);
-            if times.len() < MEDIAN_SPAN {
+            window.push_front((block.block_time, least_doubled));
+            if window.len() < MEDIAN_SPAN {
                 continue;
             }
             // The median of `height ..= height + 10` is the time of the block at `height + 10`.
-            let Some(tip_median) = tip_median else {
-                let median = median(&times);
-                if u64::from(median) > now.saturating_add(TIP_TIME_AHEAD_SECS) {
+            let median = median(&window);
+            let Some(tip_reference) = tip_reference else {
+                if ahead_of_clock(median) {
                     return Some(refusal(0, 0));
                 }
-                tip_median = Some(median);
+                tip_reference = Some(median);
                 continue;
             };
-            // The blocks from `height + 10` to the tip.
-            let blocks = visited - (MEDIAN_SPAN as u32 - 1);
+            // The heights from `height + 10` to the tip.
+            let blocks = u32::from(tip) - u32::from(height) - (MEDIAN_SPAN as u32 - 1) + 1;
             if blocks >= TIP_SPAN_MIN_BLOCKS {
-                let span = u64::from(tip_median.saturating_sub(median(&times)));
-                if 2 * span < *least.back().expect("as long as `times`") {
+                let span = u64::from(tip_reference.saturating_sub(median));
+                let (_, least) = window.back().expect("MEDIAN_SPAN blocks");
+                if 2 * span < *least {
                     return Some(refusal(blocks, u32::try_from(span).unwrap_or(u32::MAX)));
                 }
             }
         }
-        // Fewer than eleven blocks in a row: the tip's own time is all there is to hold
-        // against the clock.
-        if tip_median.is_none() && u64::from(tip_time) > now.saturating_add(TIP_TIME_AHEAD_SECS) {
+        // Fewer than eleven blocks in all: the tip's own time is all there is to hold against
+        // the clock.
+        if tip_reference.is_none() && ahead_of_clock(tip_time) {
             return Some(refusal(0, 0));
         }
         None
@@ -868,8 +954,8 @@ mod tests {
         let hidden = wallet(&|i| if i < 100 { t0 + 100_000 * i } else { t0 + 100_000 * 99 + (i - 99) }, 800);
         assert!(hidden.implausible_tip_time(at(u64::from(t0) + 100_000 * 99 + 700)).is_some());
 
-        // Fewer than TIP_SPAN_MIN_BLOCKS in a row, counted where the medians can be taken (a
-        // new wallet, or a gap below the newest range): too few to judge, whatever their times.
+        // Fewer than TIP_SPAN_MIN_BLOCKS in all, counted where the medians can be taken (a
+        // new wallet): too few to judge, whatever their times.
         let few = wallet(&|i| t0 + i, TIP_SPAN_MIN_BLOCKS - 1 + 10);
         assert_eq!(few.implausible_tip_time(at(u64::from(t0) + 1_000)), None);
         let enough = wallet(&|i| t0 + i, TIP_SPAN_MIN_BLOCKS + 10);
@@ -878,9 +964,14 @@ mod tests {
         let handful = wallet(&|i| t0 + i, 5);
         assert_eq!(handful.implausible_tip_time(at(u64::from(t0))), None);
         assert!(handful.implausible_tip_time(at(u64::from(t0) - TIP_TIME_AHEAD_SECS)).is_some_and(|r| r.blocks == 0));
+        // The same blocks with one missing 50 below the top: the 50 above the gap are too few
+        // on their own, and are held against the blocks below it (the test after this one).
         let mut gap = wallet(&|i| t0 + i, 500);
         gap.blocks.remove(&h(first + 499 - 50));
-        assert_eq!(gap.implausible_tip_time(at(u64::from(t0) + 1_000)), None);
+        assert!(gap.implausible_tip_time(at(u64::from(t0) + 1_000)).is_some_and(|r| r.blocks >= TIP_SPAN_MIN_BLOCKS));
+        // Nothing but a few blocks at all (a wallet born a moment ago): too few to judge.
+        let lone = wallet(&|i| t0 + i, 50);
+        assert_eq!(lone.implausible_tip_time(at(u64::from(t0) + 1_000)), None);
 
         // Before NU7 blocks are 75 s apart: 37.5 s on average is the least.
         let mut pre = MemoryWalletDb::new(Network::MainNetwork, 100);
@@ -892,5 +983,156 @@ mod tests {
             pre.blocks.insert(h(3_400_000 + i), block_row(3_400_000 + i, t0 + 37 * i));
         }
         assert!(pre.implausible_tip_time(at(u64::from(t0) + 37 * 299)).is_some());
+    }
+
+    /// Review of the M2 fix: the highest scanned blocks are held against every block the
+    /// wallet has scanned, not only against those in a row with them. A server chooses where
+    /// the newest scan range starts (the completing height it reports for a subtree,
+    /// `update_chain_tip`), so it can have a wallet scan a handful of made-up blocks far above
+    /// the real chain with nothing scanned between them and the real blocks below: too few
+    /// in a row for the spacing rule, and their own times can be the clock's. Before, that
+    /// passed for any height.
+    #[test]
+    fn implausible_tip_time_holds_the_tip_against_the_blocks_below_a_gap() {
+        use super::{TIP_SPAN_MIN_BLOCKS, TIP_TIME_AHEAD_SECS};
+        use time::OffsetDateTime;
+
+        let h = BlockHeight::from_u32;
+        // Above NU7's activation: 25 s blocks, at least 12.5 s apart on average.
+        let first = 3_600_000u32;
+        let t0 = 1_800_000_000u32;
+        let at = |secs: u32| OffsetDateTime::from_unix_timestamp(i64::from(secs)).unwrap();
+        // The real chain the wallet scanned: 1_010 blocks 25 s apart (the last ten are the
+        // range a pass verifies first), the clock half a minute after the last one.
+        let real = 1_010u32;
+        let real_time = |i: u32| t0 + 25 * i;
+        let now = real_time(real - 1) + 30;
+        // `top` blocks ending `above` blocks over the real tip, the last at `tip_time`, 25 s apart.
+        let wallet = |above: u32, top: u32, tip_time: u32| {
+            let mut db = MemoryWalletDb::new(Network::MainNetwork, 100);
+            for i in 0..real {
+                db.blocks.insert(h(first + i), block_row(first + i, real_time(i)));
+            }
+            let tip = first + real - 1 + above;
+            for j in 0..top {
+                db.blocks.insert(h(tip - j), block_row(tip - j, tip_time - 25 * j));
+            }
+            db
+        };
+
+        // The server's blocks 3_000 above the real tip, stamped with the clock's time: refused,
+        // whether there are eleven of them (enough for a median) or three.
+        for top in [11, 3, 1] {
+            let refused = wallet(3_000, top, now).implausible_tip_time(at(now)).unwrap_or_else(|| panic!("{top} blocks at the top"));
+            assert!(refused.blocks >= 3_000 && refused.span_secs < 200, "{top}: {refused:?}");
+            assert_eq!(u32::from(refused.tip), first + real - 1 + 3_000);
+        }
+        // Stamped as far ahead as the clock allows: 7_200 s cover 576 blocks at 12.5 s each,
+        // the same bound as for blocks in a row (EXPIRY_TIP_SPAN_BLOCKS covers it).
+        let ahead = now + TIP_TIME_AHEAD_SECS as u32;
+        assert!(wallet(3_000, 11, ahead).implausible_tip_time(at(now)).is_some());
+        assert!(wallet(700, 11, ahead).implausible_tip_time(at(now)).is_some());
+        assert_eq!(wallet(560, 11, ahead).implausible_tip_time(at(now)), None, "what the wait counts on");
+        assert!(wallet(560, 11, ahead + 200).implausible_tip_time(at(now)).is_some_and(|r| r.blocks == 0), "past the clock's two hours");
+        assert!(560 < crate::EXPIRY_TIP_SPAN_BLOCKS);
+        // Forty blocks above the real tip at the clock's time: what blocks in a row may do too
+        // (a hundred blocks ending at the tip still span half their target time).
+        assert_eq!(wallet(40, 11, now).implausible_tip_time(at(now)), None);
+        assert!(40 < TIP_SPAN_MIN_BLOCKS);
+
+        // An honest wallet with a gap: it was away for 3_000 blocks (about 21 hours), and has
+        // scanned the newest range first. The times fit, and nothing is refused.
+        let later = now + 25 * 3_000;
+        assert_eq!(wallet(3_000, 11, later).implausible_tip_time(at(later + 30)), None);
+        assert_eq!(wallet(3_000, 400, later).implausible_tip_time(at(later + 30)), None);
+        // A restore in progress: the newest range, and a batch from the birthday years below.
+        let mut restore = MemoryWalletDb::new(Network::MainNetwork, 100);
+        for i in 0..200u32 {
+            restore.blocks.insert(h(first + i), block_row(first + i, t0 + 25 * i));
+            restore.blocks.insert(h(first + 2_000_000 + i), block_row(first + 2_000_000 + i, t0 + 25 * (2_000_000 + i)));
+        }
+        assert_eq!(restore.implausible_tip_time(at(t0 + 25 * 2_000_199 + 30)), None);
+
+        // Blocks below a gap count only where eleven are in a row (a block's time is the
+        // median of eleven, so that one block a miner stamped off does not refuse a wallet):
+        // ten lone blocks under made-up ones are not held against them.
+        let mut few_below = MemoryWalletDb::new(Network::MainNetwork, 100);
+        for i in 0..10u32 {
+            few_below.blocks.insert(h(first + i), block_row(first + i, t0 + 25 * i));
+            few_below.blocks.insert(h(first + 5_000 + i), block_row(first + 5_000 + i, t0 + 250 + i));
+        }
+        assert_eq!(few_below.implausible_tip_time(at(t0 + 300)), None);
+        few_below.blocks.insert(h(first + 10), block_row(first + 10, t0 + 250));
+        assert!(few_below.implausible_tip_time(at(t0 + 300)).is_some(), "eleven are");
+    }
+
+    /// Review of the M2 fix ("tip lie, no blocks"): the chain tip is the height the server
+    /// named, taken before any of its blocks arrive. A wallet that has not scanned up to it
+    /// holds nothing about it, and `implausible_tip_time`, which reads scanned blocks, has
+    /// nothing to refuse: `unbuildable_tip` says so first.
+    #[test]
+    fn unbuildable_tip_is_a_tip_the_wallet_has_not_scanned() {
+        use super::UnbuildableTip;
+        use time::OffsetDateTime;
+
+        let h = BlockHeight::from_u32;
+        let b = 3_600_000u32;
+        let t0 = 1_800_000_000u32;
+        let now = OffsetDateTime::from_unix_timestamp(i64::from(t0) + 25 * 200 + 30).unwrap();
+        assert_eq!(MemoryWalletDb::new(Network::MainNetwork, 100).unbuildable_tip(now), None, "no account, no tip");
+
+        // A new wallet: a tip, nothing scanned.
+        let mut db = new_wallet(b);
+        db.update_chain_tip(h(b + 200)).unwrap();
+        assert_eq!(db.unbuildable_tip(now), Some(UnbuildableTip::NotScanned { chain_tip: h(b + 200), scanned_to: None }));
+
+        // Scanned to the tip, at a chain's pace: built on.
+        let scanned = |db: &mut MemoryWalletDb<Network>, to: u32| {
+            for height in b..=to {
+                db.blocks.insert(h(height), block_row(height, t0 + 25 * (height - b)));
+            }
+            db.scan_queue
+                .replace_queue_entries(
+                    &(h(b)..h(to + 1)),
+                    Some(zcash_client_backend::data_api::scanning::ScanRange::from_parts(
+                        h(b)..h(to + 1),
+                        zcash_client_backend::data_api::scanning::ScanPriority::Scanned,
+                    ))
+                    .into_iter(),
+                    false,
+                )
+                .unwrap();
+        };
+        scanned(&mut db, b + 200);
+        assert_eq!(db.unbuildable_tip(now), None);
+
+        // The server names a tip 3_000 blocks on and serves none of them: every time check
+        // passes (the scanned blocks are real), and the tip is not one to build on.
+        db.update_chain_tip(h(b + 3_200)).unwrap();
+        assert_eq!(db.chain_height().unwrap(), Some(h(b + 3_200)));
+        assert_eq!(db.implausible_tip_time(now), None, "the scanned blocks are fine");
+        assert_eq!(
+            db.unbuildable_tip(now),
+            Some(UnbuildableTip::NotScanned { chain_tip: h(b + 3_200), scanned_to: Some(h(b + 200)) })
+        );
+        // One block behind is behind too (an honest wallet between two passes): the caller
+        // scans it and asks again.
+        let mut one = new_wallet(b);
+        one.update_chain_tip(h(b + 200)).unwrap();
+        scanned(&mut one, b + 200);
+        one.update_chain_tip(h(b + 201)).unwrap();
+        assert_eq!(one.unbuildable_tip(now), Some(UnbuildableTip::NotScanned { chain_tip: h(b + 201), scanned_to: Some(h(b + 200)) }));
+        // An honest server's lower tip drops the queued one (SYNC-1), and the wallet builds again.
+        db.update_chain_tip(h(b + 200)).unwrap();
+        assert_eq!(db.unbuildable_tip(now), None);
+
+        // Scanned to the tip with times that cannot be a chain's: the time check's answer.
+        let early = OffsetDateTime::from_unix_timestamp(i64::from(t0) - 10_000).unwrap();
+        assert!(matches!(db.unbuildable_tip(early), Some(UnbuildableTip::ImplausibleTime(t)) if t.blocks == 0));
+        // Not wallet data: nothing of this is stored.
+        let mut bytes = vec![];
+        db.encode(&mut bytes).unwrap();
+        let copy = MemoryWalletDb::decode_new(&bytes, Network::MainNetwork, 100).unwrap();
+        assert_eq!(copy.unbuildable_tip(now), None);
     }
 }

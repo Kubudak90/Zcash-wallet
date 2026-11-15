@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { FakeEngine, type FakeKnobs } from '../../src/engine/fake';
-import { AddressMismatchError, RepairableWalletError } from '../../src/engine/types';
+import { AddressMismatchError, RepairableWalletError, ServerDataRefusedError, SpendRefusedError } from '../../src/engine/types';
 
 // The fake engine's repair, and the knobs that put a wallet in need of one (audit 2026-11-14,
 // ERR-CODES, REPAIR): what the UI tests of the repair offer will drive. The errors go through
@@ -93,6 +93,45 @@ describe('FakeEngine.repair', () => {
     expect((await reopened.engine.summary(0))?.balances.transparent).toBe(50_000_000n);
     // The spend path is untouched by all this.
     await expect(reopened.engine.shield(0, AUTH)).resolves.toBeUndefined();
+  });
+
+  // Review of the audit fixes, item 3: what a server sends and the engine refuses is not a
+  // wallet to repair. The knob is the server, not the wallet: with it gone (another server) the
+  // same wallet syncs, and nothing was ever repaired.
+  it('serverDataRefused: every pass fails with a ServerDataRefusedError, and the wallet is healthy', async () => {
+    const { engine, id, repair } = await wallet();
+    await engine.sync();
+    const before = await engine.summary(id);
+    setKnobs({ serverDataRefused: true });
+    for (let pass = 0; pass < 2; pass++) {
+      const e = await engine.sync().catch((x: unknown) => x);
+      expect(e).toBeInstanceOf(ServerDataRefusedError);
+      expect(e).not.toBeInstanceOf(RepairableWalletError);
+      expect((e as Error).message).toMatch(/lightwalletd server .* ServerDataRefused: /);
+    }
+    // The stored wallet is as it was: the summary still answers, and so does a save.
+    expect(await engine.summary(id)).toEqual(before);
+    setKnobs({});
+    await engine.sync();
+    expect(await engine.summary(id)).toEqual(before);
+    expect(repair).not.toHaveBeenCalled();
+    expect(knobs()?.repairs).toBeUndefined();
+  });
+
+  // Review of the M2 fix: the engine builds nothing on a chain tip it has not scanned up to.
+  it('refuseSpend TipNotScanned: a spend is refused while building, as still syncing', async () => {
+    const { engine, id } = await wallet();
+    await engine.sync();
+    setKnobs({ refuseSpend: 'TipNotScanned' });
+    const stages: string[] = [];
+    const e = await engine.shield(id, { ...AUTH, onStage: (s) => stages.push(s) }).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(SpendRefusedError);
+    expect((e as SpendRefusedError).refusal).toEqual({ reason: 'stillSyncing' });
+    expect((e as Error).message).toMatch(/^TipNotScanned: /);
+    expect(stages).toEqual(['building']);
+    // Once the wallet has caught up the same spend goes through.
+    setKnobs({});
+    await expect(engine.shield(id, AUTH)).resolves.toBeUndefined();
   });
 
   it('is refused while a pass runs, changing nothing', async () => {

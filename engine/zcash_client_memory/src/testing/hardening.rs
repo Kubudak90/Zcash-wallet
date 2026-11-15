@@ -825,8 +825,11 @@ pub(super) mod over_range_notes {
     }
 
     /// Audit 2026-11-14, M8: storing a received note above MAX_MONEY is refused with code
-    /// ValueOutOfRange, before anything is written (a sync pass runs it inside
+    /// ServerDataRefused, before anything is written (a sync pass runs it inside
     /// `transactionally`, so the pass stores nothing). MAX_MONEY itself is a valid value.
+    /// Not ValueOutOfRange: the stored wallet is as it was, so there is nothing to repair,
+    /// and a server must not be able to talk a healthy wallet into a rescan (review of the
+    /// fixes, item 3).
     #[test]
     fn audit_m8_put_refuses_note_above_max_money() {
         let mut st = TestBuilder::new()
@@ -863,8 +866,8 @@ pub(super) mod over_range_notes {
                 .wallet_mut()
                 .put_received_sapling_note(&output(value, 5, 0x77), txid, Some(h), None)
                 .expect_err("an over-range note is refused");
-            assert_eq!(err.code(), Some("ValueOutOfRange"), "{err}");
-            assert!(err.to_string().starts_with("ValueOutOfRange: "), "{err}");
+            assert_eq!(err.code(), Some("ServerDataRefused"), "{err}");
+            assert!(err.to_string().starts_with("ServerDataRefused: "), "{err}");
             assert_eq!(st.wallet().received_notes, notes, "nothing stored");
             assert_eq!(format!("{:?}", st.wallet().addresses), addresses, "no address row written");
         }
@@ -873,6 +876,79 @@ pub(super) mod over_range_notes {
             .expect("MAX_MONEY itself is a valid value");
         let stored = st.wallet().received_notes.get(&NoteId::new(txid, ShieldedPool::Sapling, 6)).unwrap();
         assert_eq!(stored.value(), Some(Zatoshis::const_from_u64(MAX_MONEY)));
+    }
+
+    /// Audit 2026-11-14, M8, end to end through the scanner (review of the fixes, item 5): a
+    /// compact block whose Sapling output decrypts, with the wallet's key, to a note of
+    /// 2^64 - 1 zatoshis. The scan fails with code ServerDataRefused, nothing is stored (not
+    /// the block either), and the same wallet scans the honest block at that height next.
+    ///
+    /// The output is made from a real one: a compact ciphertext is a stream cipher's without
+    /// its tag, so flipping the eight value bytes changes the value the wallet decrypts, and
+    /// the commitment is recomputed for the changed note, as a server that knows a wallet's
+    /// address can do for any note it encrypts itself.
+    #[test]
+    fn audit_m8_compact_block_with_a_note_above_max_money_is_refused() {
+        use zcash_client_backend::data_api::chain::error::Error as ChainError;
+
+        let cache = SharedCache::default();
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(crate::testing::TestMemDbFactory::new())
+            .with_block_cache(cache.clone())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let dfvk = st.test_account_sapling().cloned().unwrap();
+        let value = 50_000u64;
+        let (h, _, _) = st.generate_next_block(&dfvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(value));
+        st.scan_cached_blocks(h, 1);
+        let honest_note = st.wallet().received_notes.iter().next().cloned().unwrap();
+        assert_eq!(honest_note.value(), Some(Zatoshis::const_from_u64(value)));
+
+        // The next block, honest: an empty one. And the server's version of it, holding the
+        // output of block h again with its value bytes flipped to 2^64 - 1.
+        let (h1, _) = st.generate_empty_block();
+        let honest_block = cache.block(h1);
+        let Note::Sapling(crafted) = with_raw_value(honest_note.note(), u64::MAX) else {
+            unreachable!("a Sapling note")
+        };
+        let mut tx = cache.block(h).vtx[0].clone();
+        assert_eq!(tx.outputs.len(), 1);
+        // The compact plaintext: lead byte, diversifier (11 bytes), value (8 bytes, little
+        // endian), rseed.
+        for (byte, flip) in tx.outputs[0].ciphertext[12..20].iter_mut().zip((value ^ u64::MAX).to_le_bytes()) {
+            *byte ^= flip;
+        }
+        tx.outputs[0].cmu = crafted.cmu().to_bytes().to_vec();
+        tx.txid = vec![0x4d; 32];
+        tx.index = 1;
+        let mut lying_block = honest_block.clone();
+        lying_block.vtx = vec![tx];
+        lying_block.chain_metadata.as_mut().unwrap().sapling_commitment_tree_size += 1;
+        cache.put(lying_block);
+
+        let before = {
+            let mut b = vec![];
+            st.wallet().encode(&mut b).unwrap();
+            b
+        };
+        match st.try_scan_cached_blocks(h1, 1) {
+            Err(ChainError::Wallet(e)) => {
+                assert_eq!(e.code(), Some("ServerDataRefused"), "{e}");
+                assert!(e.to_string().contains("note above MAX_MONEY"), "{e}");
+            }
+            other => panic!("expected the wallet to refuse the note, got {other:?}"),
+        }
+        let mut after = vec![];
+        st.wallet().encode(&mut after).unwrap();
+        assert!(after == before, "the refused pass stored nothing");
+        assert_eq!(st.wallet().received_notes.iter().count(), 1);
+
+        // Another server: the honest block at that height is scanned, and the wallet is the
+        // one it was, one block on.
+        cache.put(honest_block);
+        st.scan_cached_blocks(h1, 1);
+        assert_eq!(st.wallet().max_scanned_height(), Some(h1));
+        assert_eq!(st.get_total_balance(st.test_account().unwrap().id()), Zatoshis::const_from_u64(value));
     }
 
     /// Audit 2026-11-14, M8: the same for the Orchard and Ironwood pools.
@@ -906,7 +982,7 @@ pub(super) mod over_range_notes {
                 _ => db.put_received_ironwood_note(&output, t.txid(), height, None),
             }
             .expect_err("an over-range note is refused");
-            assert_eq!(err.code(), Some("ValueOutOfRange"), "{pool:?}: {err}");
+            assert_eq!(err.code(), Some("ServerDataRefused"), "{pool:?}: {err}");
             assert_eq!(db.received_notes, notes, "{pool:?}: nothing stored");
         }
     }
@@ -979,9 +1055,11 @@ pub(super) mod over_range_notes {
 }
 
 /// Impossible amounts from the server (audit 2026-11-14, M3). One response of the UTXO query
-/// cannot hold more than MAX_MONEY for an account; neither can one transaction's outputs. A
-/// summary whose sum overflows anyway (phantoms a live build stored across several passes)
-/// fails with code ValueOutOfRange, which the app turns into a repair offer.
+/// cannot hold more than MAX_MONEY for an account; neither can one transaction's outputs:
+/// such an answer is refused with code ServerDataRefused and nothing of it is stored (the
+/// wallet is as it was: the app suggests another server, never a repair). A summary whose sum
+/// overflows anyway (phantoms a live build stored across several passes) fails with code
+/// ValueOutOfRange, which the app turns into a repair offer.
 #[cfg(feature = "transparent-inputs")]
 pub(super) mod impossible_amounts {
     use ::transparent::{
@@ -1055,6 +1133,13 @@ pub(super) mod impossible_amounts {
         assert!(e.to_string().starts_with("ValueOutOfRange: "), "{e}");
     }
 
+    /// The server's answer was refused and nothing of it stored: not a wallet to repair.
+    fn assert_server_data_refused(e: &crate::Error) {
+        assert_eq!(e.code(), Some("ServerDataRefused"), "{e}");
+        assert!(e.to_string().starts_with("ServerDataRefused: "), "{e}");
+        assert!(matches!(e, crate::Error::ServerDataRefused(_)), "{e:?}");
+    }
+
     /// One response that pays an account more than MAX_MONEY is refused at the output that
     /// crosses it, which is not stored. Before: every output was stored.
     #[test]
@@ -1066,7 +1151,7 @@ pub(super) mod impossible_amounts {
         let before = format!("{:?}", st.wallet().transparent);
         let second = utxo(&st, account_id, taddr, 0xa2, MAX_MONEY);
         let e = st.wallet_mut().put_received_transparent_utxo(&second).expect_err("the response holds 2 x MAX_MONEY");
-        assert_value_out_of_range(&e);
+        assert_server_data_refused(&e);
         assert!(st.wallet().transparent.get(second.outpoint()).is_none(), "not stored");
         assert_eq!(format!("{:?}", st.wallet().transparent), before);
 
@@ -1120,7 +1205,7 @@ pub(super) mod impossible_amounts {
         let small = utxo(&st, account_id, taddr, 0xc2, 1_000);
         st.wallet_mut().put_received_transparent_utxo(&small).expect("exactly MAX_MONEY in all");
         let more = utxo(&st, account_id, taddr, 0xc3, 1);
-        assert_value_out_of_range(&st.wallet_mut().put_received_transparent_utxo(&more).unwrap_err());
+        assert_server_data_refused(&st.wallet_mut().put_received_transparent_utxo(&more).unwrap_err());
     }
 
     /// Phantoms stored across two passes (each response possible on its own) make the
@@ -1220,7 +1305,7 @@ pub(super) mod impossible_amounts {
         let before = row_counts(st.wallet());
         let e = decrypt_and_store_transaction(&network, st.wallet_mut(), &crafted, Some(h))
             .expect_err("the outputs sum above MAX_MONEY");
-        assert_value_out_of_range(&e);
+        assert_server_data_refused(&e);
         assert_eq!(row_counts(st.wallet()), before, "nothing stored");
         assert!(st.wallet().tx_table.get(&crafted.txid()).is_none());
 
@@ -1234,7 +1319,7 @@ pub(super) mod impossible_amounts {
     }
 
     /// The same for a compact block: one transaction's transparent outputs to the wallet
-    /// sum above MAX_MONEY. The scan fails with code ValueOutOfRange and stores nothing.
+    /// sum above MAX_MONEY. The scan fails with code ServerDataRefused and stores nothing.
     /// Before: the outputs were stored, and the summary overflowed.
     #[test]
     fn audit_m3_compact_tx_outputs_above_max_money_refused() {
@@ -1243,8 +1328,8 @@ pub(super) mod impossible_amounts {
         let (h, _, txid) = st.generate_next_block_transparent(&[], &[(taddr, max), (taddr, Zatoshis::const_from_u64(1))]);
         let before = row_counts(st.wallet());
         match st.try_scan_cached_blocks(h, 1) {
-            Err(ChainError::Wallet(e)) => assert_value_out_of_range(&e),
-            other => panic!("expected the wallet's ValueOutOfRange, got {other:?}"),
+            Err(ChainError::Wallet(e)) => assert_server_data_refused(&e),
+            other => panic!("expected the wallet's ServerDataRefused, got {other:?}"),
         }
         assert_eq!(row_counts(st.wallet()), before, "nothing stored");
         assert!(st.wallet().tx_table.get(&TxId::from_bytes(*txid.as_ref())).is_none());
@@ -1372,7 +1457,7 @@ pub(super) mod repair {
     use super::over_range_notes::{inject, inject_into};
     use crate::{
         AccountId, ReceivedNote, RescanReset, SentOutput, SentOutputId, TransactionEntry,
-        types::memory_wallet::PoolTree,
+        types::{data_requests::TxQueryType, memory_wallet::PoolTree},
     };
 
     type St = TestState<crate::MemBlockCache, MemoryWalletDb<LocalNetwork>, LocalNetwork>;
@@ -1475,7 +1560,9 @@ pub(super) mod repair {
         /// Transparent outputs with a recorded spend, and those spends.
         spent_transparent: Vec<(OutPoint, TxOut, BTreeSet<TxId>)>,
         locks: String,
-        retrieval: String,
+        /// The retrieval requests, one text per entry. A repair keeps every one and adds
+        /// status requests ([`status_requests_added`]).
+        retrieval: BTreeSet<String>,
     }
 
     fn kept<P: Parameters>(db: &MemoryWalletDb<P>) -> Kept {
@@ -1517,8 +1604,26 @@ pub(super) mod repair {
                 })
                 .collect(),
             locks: format!("{:?}", db.output_locks),
-            retrieval: format!("{:?}", db.tx_retrieval_queue),
+            retrieval: db.tx_retrieval_queue.0.iter().map(|entry| format!("{entry:?}")).collect(),
         }
+    }
+
+    /// The status requests a repair adds (review of the fixes, item 4): one for each kept
+    /// transaction the wallet did not create that funds a kept transparent output or is
+    /// recorded as spending one. No rescan finds such a transaction again (a spent output is
+    /// in no UTXO response, and its transaction holds nothing the wallet decrypts), so without
+    /// the server's answer its history row would stay unmined, shown as pending, for good.
+    fn status_requests_added<P: Parameters>(db: &MemoryWalletDb<P>) -> BTreeSet<TxId> {
+        db.transparent
+            .iter()
+            .map(|o| *o.outpoint().txid())
+            .chain(db.transparent.spends.values().flatten().copied())
+            .filter(|txid| db.tx_table.get(txid).is_some_and(|tx| tx.created().is_none()))
+            .collect()
+    }
+
+    fn status_entry(txid: &TxId) -> String {
+        format!("{:?}", (&(*txid, TxQueryType::Status), &None::<TxId>))
     }
 
     /// `after` holds everything `before` held, field by field (so that a failure names the
@@ -1535,7 +1640,7 @@ pub(super) mod repair {
         }
         assert_eq!(after.spent_transparent, before.spent_transparent, "spent transparent outputs");
         assert_eq!(after.locks, before.locks, "output locks");
-        assert_eq!(after.retrieval, before.retrieval, "retrieval requests");
+        assert!(after.retrieval.is_superset(&before.retrieval), "retrieval requests");
     }
 
     /// Whether the wallet created the transaction (it holds its creation time).
@@ -1676,7 +1781,11 @@ pub(super) mod repair {
         assert_eq!(balances(db), before_balances, "the same balances");
         let after_notes: Vec<ReceivedNote> = db.received_notes.iter().cloned().collect();
         assert_eq!(after_notes, before_notes, "the same notes, positions, nullifiers and memos");
-        assert_eq!(kept(db), before_kept);
+        // Everything kept is as it was; the repair added one request, for the status of the
+        // transaction whose output the wallet shielded (item 4, tested on its own below).
+        let mut expected_kept = kept(db);
+        assert!(expected_kept.retrieval.remove(&status_entry(shielded_input.txid())));
+        assert_eq!(expected_kept, before_kept);
         assert_eq!(
             db.transparent.iter().map(|o| (o.outpoint().clone(), o.txout().clone())).collect::<Vec<_>>(),
             before_transparent,
@@ -1684,8 +1793,9 @@ pub(super) mod repair {
         );
         assert_eq!(db.transparent.iter().count(), 2, "the unspent output is back");
         // Every transaction is mined where it was, except the one whose only output the
-        // wallet has spent: no honest UTXO query lists a spent output, so nothing reports
-        // its height again (reviewer R6: say so in the app).
+        // wallet has spent: no honest UTXO query lists a spent output, so no block and no
+        // UTXO response reports its height again. The repair queued a status request for
+        // it, whose answer does (`audit_repair_asks_for_the_status_of_kept_foreign_transactions`).
         let after_txs: BTreeMap<TxId, TransactionEntry> =
             db.tx_table.iter().map(|(txid, tx)| (*txid, tx.clone())).collect();
         assert_eq!(after_txs.keys().collect::<Vec<_>>(), before_txs.keys().collect::<Vec<_>>());
@@ -1715,6 +1825,77 @@ pub(super) mod repair {
         assert!(db.suggest_scan_ranges().unwrap().is_empty(), "the rescan is complete");
         funded::assert_holds_every_kind_of_row(db);
         assert_writes_v1(db);
+    }
+
+    /// Review of the fixes, item 4. The repair un-mines every transaction, and one the wallet
+    /// did not create also forgets its expiry and observation height. The rescan mines again
+    /// what it finds in a block (notes, spends of notes) and what a UTXO response lists; the
+    /// transaction that funded a transparent output the wallet has since spent is in neither,
+    /// so its history row stayed unmined, shown as pending, for good. The repair now queues a
+    /// status request for each such kept transaction, and the server's answer settles it:
+    /// mined where it was, or, for a server that does not know it, the request ends.
+    #[test]
+    fn audit_repair_asks_for_the_status_of_kept_foreign_transactions() {
+        let mut st = funded_wallet();
+        st.generate_and_scan_empty_blocks(12);
+        let birthday = st.test_account().unwrap().birthday().height();
+        let tip = st.wallet().chain_tip_height().unwrap();
+        let before_kept = kept(st.wallet());
+        // The transaction that funded the transparent output the wallet shielded.
+        let funding = *before_kept.spent_transparent[0].0.txid();
+        let before = st.wallet().tx_table.get(&funding).cloned().unwrap();
+        assert!(before.created().is_none(), "the wallet did not create it");
+        let mined = before.mined_height().expect("mined before the repair");
+        let before_history = history(st.wallet())[&funding].clone();
+        let status = TransactionDataRequest::GetStatus(funding);
+        assert!(!st.wallet().transaction_data_requests().unwrap().contains(&status), "mined: nothing to ask");
+        let dropped = droppable_outputs(st.wallet());
+        let unspent = utxo_row(st.wallet(), &dropped[0]);
+
+        let two = [st.wallet().snapshot(), st.wallet().snapshot()];
+        st.wallet_mut().reset_for_rescan().expect("the repair");
+        {
+            let db = st.wallet();
+            assert_eq!(status_requests_added(db), BTreeSet::from([funding]), "the one transaction no rescan finds");
+            let after = kept(db);
+            let added: Vec<_> = after.retrieval.difference(&before_kept.retrieval).cloned().collect();
+            assert_eq!(added, vec![status_entry(&funding)], "exactly its status request is new");
+            assert!(db.transaction_data_requests().unwrap().contains(&status), "and it is asked for");
+            // Not for the transactions of the wallet's notes: the rescan finds those, and a
+            // server's word must not mine one it does not (reviewer R3).
+            for rn in db.received_notes.iter().filter(|rn| !created_by_wallet(db, &rn.txid())) {
+                assert!(!after.retrieval.contains(&status_entry(&rn.txid())), "{:?}", rn.note_id());
+            }
+        }
+        assert_writes_v1(st.wallet());
+
+        // The rescan alone leaves it unmined, as before; the request stays open.
+        st.wallet_mut().update_chain_tip(tip).unwrap();
+        st.wallet_mut().put_received_transparent_utxo(&unspent).unwrap();
+        rescan(&mut st, birthday, birthday + 3, tip);
+        assert_eq!(st.wallet().tx_table.get(&funding).unwrap().mined_height(), None);
+        assert!(st.wallet().transaction_data_requests().unwrap().contains(&status));
+        assert_ne!(history(st.wallet())[&funding], before_history, "the row a user saw as pending");
+
+        // The server's answer: mined where it was. The row is the one before the repair, and
+        // the request is at rest (kept, as every status request of a mined transaction is).
+        WalletWrite::set_transaction_status(st.wallet_mut(), funding, TransactionStatus::Mined(mined)).unwrap();
+        let after = st.wallet().tx_table.get(&funding).cloned().unwrap();
+        assert_eq!((after.mined_height(), after.block()), (Some(mined), before.block()));
+        assert_eq!(history(st.wallet())[&funding], before_history, "the history row is back");
+        assert!(!st.wallet().transaction_data_requests().unwrap().contains(&status));
+        assert_writes_v1(st.wallet());
+
+        // A server that does not know the transaction (or says it is in no block): the
+        // request ends, and the row stays unmined.
+        for (mut db, answer) in two.into_iter().zip([TransactionStatus::TxidNotRecognized, TransactionStatus::NotInMainChain]) {
+            db.reset_for_rescan().expect("the repair");
+            assert!(db.transaction_data_requests().unwrap().contains(&status));
+            WalletWrite::set_transaction_status(&mut db, funding, answer).unwrap();
+            assert!(!db.transaction_data_requests().unwrap().contains(&status), "{answer:?}");
+            assert!(!kept(&db).retrieval.contains(&status_entry(&funding)), "{answer:?}: the entry is gone");
+            assert_eq!(db.tx_table.get(&funding).unwrap().mined_height(), None);
+        }
     }
 
     /// The repair on the funded golden fixture (a blob as the live build wrote it): the
@@ -2214,6 +2395,150 @@ pub(super) mod repair {
             .expect("a send is proposed from the real notes");
         st.create_proposed_transactions::<Infallible, _, Infallible, _>(account.usk(), OvkPolicy::Sender, &proposal)
             .expect("the send is built");
+    }
+}
+
+/// Review of the M2 fix, "tip lie, no blocks". The wallet's chain tip is the height the
+/// server named in `GetLatestBlock`: `update_chain_tip` takes it before a block of it arrives,
+/// and it stays when the pass then fails. Nothing in the engine keeps a transaction from being
+/// built on such a tip (that is upstream's builder, and the caller's decision), so the engine
+/// has to be able to say that the tip is not one to build on: `unbuildable_tip`.
+#[allow(deprecated)] // zcash_client_backend::zip321: the engine has no direct zip321 dependency.
+mod tip_lie {
+    use std::convert::Infallible;
+    use std::num::NonZeroU8;
+
+    use incrementalmerkletree::{Level, frontier::Frontier};
+    use time::OffsetDateTime;
+    use zcash_client_backend::{
+        data_api::{
+            Account as _, WalletCommitmentTrees, WalletRead, WalletWrite,
+            chain::{ChainState, CommitmentTreeRoot},
+            testing::{
+                AddressType, InitialChainState, TestBuilder, pool::ShieldedPoolTester,
+                sapling::SaplingPoolTester, single_output_change_strategy,
+            },
+            wallet::{ConfirmationsPolicy, TargetHeight, input_selection::GreedyInputSelector},
+        },
+        fees::StandardFeeRule,
+        wallet::OvkPolicy,
+        zip321::{Payment, TransactionRequest},
+    };
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::{
+        ShieldedPool,
+        consensus::{BlockHeight, NetworkUpgrade, Parameters},
+        value::Zatoshis,
+    };
+
+    use crate::UnbuildableTip;
+
+    /// The precondition the attack needs, and that older funds meet: the wallet's note is in
+    /// a completed subtree (its last block reported by the server and scanned), so that the
+    /// unscanned blocks up to the server's tip do not make it unspendable. The server then
+    /// names a tip 3,000 blocks above the real one and serves no block.
+    ///
+    /// The engine alone builds: target and expiry 3,000 blocks above the real chain, anchored
+    /// at the last real checkpoint, so the transaction is valid on the real chain for as long.
+    /// `unbuildable_tip` is what tells the caller not to.
+    #[test]
+    fn a_tip_the_server_only_named_is_not_built_on_though_a_note_in_a_completed_shard_is_spendable() {
+        let shard = 1u64 << 16;
+        let zat = Zatoshis::const_from_u64;
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(crate::testing::TestMemDbFactory::new())
+            .with_block_cache(crate::MemBlockCache::new())
+            .with_initial_chain_state(|rng, network| {
+                let birthday = network.activation_height(NetworkUpgrade::Nu5).unwrap() + 1000;
+                // Two notes short of completing Sapling subtree 0.
+                let (prior_sapling_roots, sapling_tree) =
+                    Frontier::random_with_prior_subtree_roots(rng, (shard - 2).into(), NonZeroU8::new(16).unwrap());
+                assert!(prior_sapling_roots.is_empty());
+                InitialChainState {
+                    chain_state: ChainState::new(
+                        birthday - 1,
+                        BlockHash([5; 32]),
+                        sapling_tree,
+                        Frontier::empty(),
+                        Frontier::empty(),
+                    ),
+                    prior_sapling_roots: vec![],
+                    prior_orchard_roots: vec![],
+                }
+            })
+            .with_account_having_current_birthday()
+            .build();
+        let account = st.test_account().cloned().unwrap();
+        let fvk = st.test_account_sapling().cloned().unwrap();
+        let other = SaplingPoolTester::sk_to_fvk(&SaplingPoolTester::sk(&[0xf5; 32]));
+        let network = *st.network();
+
+        // The wallet's note, the note that completes subtree 0, one that begins subtree 1,
+        // and some blocks on top.
+        let (h_note, _, _) = st.generate_next_block(&fvk, AddressType::DefaultExternal, zat(600_000));
+        let (h_complete, _, _) = st.generate_next_block(&other, AddressType::DefaultExternal, zat(7_000));
+        let complete = st.latest_cached_block().unwrap().chain_state().final_sapling_tree().clone();
+        assert_eq!(complete.tree_size(), shard);
+        st.generate_next_block(&other, AddressType::DefaultExternal, zat(8_000));
+        for _ in 0..12 {
+            st.generate_empty_block();
+        }
+        let real_tip = st.latest_cached_block().unwrap().height();
+        // An honest pass: the root of the completed subtree with its last block, then the blocks.
+        st.wallet_mut()
+            .put_sapling_subtree_roots(
+                0,
+                &[CommitmentTreeRoot::from_parts(h_complete, complete.value().unwrap().root(Some(Level::from(16))))],
+            )
+            .unwrap();
+        st.scan_cached_blocks(h_note, (real_tip - h_note + 1) as usize);
+        assert_eq!(st.wallet().max_scanned_height(), Some(real_tip));
+        // The clock: the test framework's blocks carry time 0, and there are too few of them
+        // for the spacing rule; the time check has nothing against them.
+        let now = OffsetDateTime::from_unix_timestamp(600).unwrap();
+        assert_eq!(st.wallet().unbuildable_tip(now), None, "an honest wallet at its tip builds");
+
+        // The lie: a tip 3,000 blocks on. The pass that would fetch them fails; the tip stays.
+        let lie = real_tip + 3_000;
+        st.wallet_mut().update_chain_tip(lie).unwrap();
+        let db = st.wallet();
+        assert_eq!(db.chain_height().unwrap(), Some(lie));
+        assert_eq!(db.max_scanned_height(), Some(real_tip));
+        assert_eq!(db.implausible_tip_time(now), None, "the scanned blocks are the real ones");
+        let (target, anchor) = db.get_target_and_anchor_heights(ConfirmationsPolicy::MIN.trusted()).unwrap().unwrap();
+        assert_eq!(target, TargetHeight::from(lie + 1), "the target is the server's");
+        assert!(anchor >= h_complete && anchor <= real_tip, "the anchor is a real checkpoint: {anchor:?}");
+
+        // What the caller is told.
+        assert_eq!(
+            db.unbuildable_tip(now),
+            Some(UnbuildableTip::NotScanned { chain_tip: lie, scanned_to: Some(real_tip) })
+        );
+
+        // And what happens to a caller that does not ask: the note is spendable, and the
+        // transaction is built for the server's height.
+        let to = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[0xf6; 32]));
+        let request =
+            TransactionRequest::new(vec![Payment::without_memo(to.to_zcash_address(&network), zat(200_000))]).unwrap();
+        let change = single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Sapling);
+        let proposal = st
+            .propose_transfer(account.id(), &GreedyInputSelector::new(), &change, request, ConfirmationsPolicy::MIN)
+            .expect("the note in the completed subtree is spendable under the unscanned tip");
+        let txids = st
+            .create_proposed_transactions::<Infallible, _, Infallible, _>(account.usk(), OvkPolicy::Sender, &proposal)
+            .expect("the engine builds on the tip it was given");
+        let built = st.wallet().tx_table.get(&txids[0]).cloned().unwrap();
+        let delta = zcash_primitives::transaction::builder::default_tx_expiry_delta(
+            zcash_protocol::consensus::BranchId::for_height(&network, lie + 1),
+        );
+        assert_eq!(built.target_height().map(BlockHeight::from), Some(lie + 1));
+        assert_eq!(built.expiry_height(), Some(lie + 1 + delta), "3,000 blocks above anything the real chain can refuse it at");
+        // (Having built does not change the answer.)
+        assert!(matches!(st.wallet().unbuildable_tip(now), Some(UnbuildableTip::NotScanned { .. })));
+
+        // An honest server's tip drops the one that was only named (SYNC-1): built on again.
+        st.wallet_mut().update_chain_tip(real_tip).unwrap();
+        assert_eq!(st.wallet().unbuildable_tip(now), None);
     }
 }
 
