@@ -73,6 +73,8 @@ mod hardening;
 /// The golden v1 blobs, for the serialization tests (audit 2026-11-14, L18).
 #[cfg(all(test, feature = "orchard", feature = "transparent-inputs"))]
 pub(crate) use hardening::{GOLDEN_FUNDED, GOLDEN_MAINNET, funded_network, golden_path};
+#[cfg(all(test, feature = "orchard", feature = "transparent-inputs"))]
+mod earlier_sends;
 #[cfg(all(test, feature = "orchard"))]
 mod mainnet_blocks;
 #[cfg(all(test, feature = "orchard", feature = "pczt-tests"))]

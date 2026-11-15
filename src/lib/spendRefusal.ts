@@ -23,6 +23,11 @@ export function fittingAmount(refusal: SpendRefusal, zats: bigint): bigint | nul
   return fit > 0n && fit < zats ? fit : null;
 }
 
+/** When payments should work again after an `earlierSendUnresolved` refusal: date and time, in the device's time zone. */
+export function resumeTime(ms: number, lang: Lang): string {
+  return new Intl.DateTimeFormat(lang === 'tr' ? 'tr-TR' : 'en-GB', { dateStyle: 'long', timeStyle: 'short' }).format(new Date(ms));
+}
+
 /** The line that says why the engine refused a spend; each one says that nothing was sent. */
 export function refusalText(refusal: SpendRefusal, t: Translate, lang: Lang): string {
   const n = (x: number) => x.toLocaleString(lang === 'tr' ? 'tr-TR' : 'en-US');
@@ -59,6 +64,11 @@ export function refusalText(refusal: SpendRefusal, t: Translate, lang: Lang): st
       return t('send.refused.expiryTooFar');
     case 'serverNotAnswering':
       return t('send.refused.serverNotAnswering');
+    case 'earlierSendUnresolved':
+      if (refusal.blocked && refusal.resumesAt !== null) {
+        return t('send.refused.earlierSendBlocked', { when: resumeTime(refusal.resumesAt, lang) });
+      }
+      return t('send.refused.earlierSendUnresolved');
   }
 }
 

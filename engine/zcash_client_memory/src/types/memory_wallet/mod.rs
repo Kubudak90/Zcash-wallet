@@ -246,6 +246,9 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     /// blocks of the server's tip the last tip update left out for it. Not wallet data either.
     pub(crate) tip_ceiling: Option<BlockHeight>,
     pub(crate) tip_deferred: u32,
+    /// A height the real chain has surely reached ([`Self::set_chain_floor`], in
+    /// `earlier_sends.rs`). Not wallet data either.
+    pub(crate) chain_floor: Option<BlockHeight>,
 }
 
 impl<P: consensus::Parameters> MemoryWalletDb<P> {
@@ -281,6 +284,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             wall_clock: ClockSlot::default(),
             tip_ceiling: None,
             tip_deferred: 0,
+            chain_floor: None,
         }
     }
 
@@ -447,7 +451,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// the target spacing to the time, and may reach two hours past `now` at most, so there
     /// are fewer than 600 of them after NU7.
     ///
-    /// # What it does not bound (the residual of M2; open, the mechanism is not decided)
+    /// # What it does not bound (the residual of M2; the conflict rule keeps it from paying twice)
     ///
     /// Both rules measure from scanned blocks whose times are true, and from the last of
     /// them, which is as old as the wallet's last sync:
@@ -460,8 +464,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     ///   ten hours offline K is about 2,000: such a transaction can be mined for 14.8 hours,
     ///   and the wallet releases its inputs after 6.8. The made-up blocks here are in a row
     ///   with the real ones and 13 s apart; nothing in this function refuses them.
-    ///   (`webzjs-wallet`'s test `residual_ten_hours_offline_builds_on_an_inflated_tip`
-    ///   asserts this behaviour as it is today, as the target a fix has to turn around.)
+    ///   (`webzjs-wallet`'s test `residual_ten_hours_offline_no_longer_double_pays` builds
+    ///   such a transaction, and shows that the payment after it conflicts with it:
+    ///   `earlier_sends.rs`.)
     /// - **False times.** The block times are the server's word too. A server that gave
     ///   false, earlier times for the real blocks the wallet scanned from it (a wallet that
     ///   has only ever used this server, or the blocks of the hours it was offline) gains

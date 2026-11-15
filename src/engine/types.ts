@@ -312,7 +312,18 @@ export type SpendRefusal =
   /** It was built on a chain tip far above the network's (its expiry height says so); build it again. */
   | { reason: 'expiryTooFar' }
   /** The server did not answer the last question before the send (audit 2026-11-14, INFO-1); try again or another server. */
-  | { reason: 'serverNotAnswering' };
+  | { reason: 'serverNotAnswering' }
+  /**
+   * An earlier payment that shows as expired may still be mined, and this payment cannot spend
+   * any of its funds right now (patches/webzjs/0008, the engine's `EarlierSendUnresolved`): every
+   * payment after it must, so that the two can never both be mined. Not `blocked`: its funds are
+   * taken by a payment that is not confirmed yet (try again in a few minutes), or too few for
+   * this amount (a smaller amount). `blocked`: none of its funds can be spent (another device or
+   * the server spent them, or the server's chain puts the earlier payment back under its expiry
+   * height), and payments are refused until about `resumesAt` (ms; an estimate from the clock
+   * floor's inverse for `expiryHeight`, the height up to which the earlier payment can be mined).
+   */
+  | { reason: 'earlierSendUnresolved'; blocked: boolean; expiryHeight: number | null; resumesAt: number | null };
 
 /**
  * The engine refused a spend before storing or broadcasting anything: nothing left the

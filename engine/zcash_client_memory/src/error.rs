@@ -138,6 +138,16 @@ pub enum Error {
         pool: Option<ShieldedPool>,
         what: String,
     },
+    /// A transaction to be stored spends nothing of an earlier send of this wallet that the
+    /// wallet no longer counts but the chain may still mine (audit 2026-11-14, M2, the conflict
+    /// rule; `MemoryWalletDb::unresolved_sends`): both could be mined, and the user, who sees
+    /// the earlier one as expired, may be paying the same recipient again. Code
+    /// `EarlierSendUnresolved`. Nothing was stored, so nothing can be broadcast.
+    #[error("EarlierSendUnresolved: an earlier payment of this wallet ({txid}), shown as expired, can still be mined up to height {expiry_height}, and this transaction spends none of its funds, so both could be mined. Nothing was stored or sent.")]
+    EarlierSendUnresolved {
+        txid: TxId,
+        expiry_height: BlockHeight,
+    },
 }
 
 impl Error {
@@ -159,8 +169,22 @@ impl Error {
             Error::ValueOutOfRange(_) => Some("ValueOutOfRange"),
             Error::ServerDataRefused(_) => Some("ServerDataRefused"),
             Error::TreeConflict { .. } => Some("TreeConflict"),
+            Error::EarlierSendUnresolved { .. } => Some("EarlierSendUnresolved"),
             Error::ShardTree(e) if is_tree_conflict(e) => Some("TreeConflict"),
             _ => None,
+        }
+    }
+}
+
+impl Error {
+    /// The numbers of an error with a [`code`](Self::code), for the glue to hand to JavaScript
+    /// with the code: `expiry_height` for `EarlierSendUnresolved` (the height up to which the
+    /// earlier payment can be mined, from which the app estimates when the chain floor reaches
+    /// it); none for the others.
+    pub fn details(&self) -> Vec<(&'static str, u32)> {
+        match self {
+            Error::EarlierSendUnresolved { expiry_height, .. } => vec![("expiry_height", u32::from(*expiry_height))],
+            _ => vec![],
         }
     }
 }

@@ -198,7 +198,76 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         Ok(out)
     }
 
-    /// `select_spendable_notes_matching_value`.
+    /// The notes `select_spendable_notes_matching_value` chooses from (its `eligible` CTE): those
+    /// of `selectable_base`, mined in a scanned block at or below the anchor, in a shard that is
+    /// scanned, with no unscanned range in the anchor's shard. Oldest first (by commitment tree
+    /// position), the lock tier (if any) first.
+    #[allow(clippy::too_many_arguments)]
+    fn matching_candidates<'a>(
+        &'a self,
+        account: AccountId,
+        pool: ShieldedPool,
+        target: BlockHeight,
+        anchor_height: BlockHeight,
+        exclude: &'a [NoteId],
+        lock_filter: LockFilter<'a>,
+    ) -> Vec<(&'a StoredNote, BlockHeight, Option<bool>, Position)> {
+        // With an unscanned range in the anchor's shard, witnesses cannot be built.
+        if self.unscanned_tip_exists(pool, anchor_height) {
+            return vec![];
+        }
+        let mut eligible = vec![];
+        for rn in self.selectable_base(account, pool, target, exclude, lock_filter, zip317::MARGINAL_FEE) {
+            // Mined (in a scanned block) at or below the anchor.
+            let Some(block) = self.tx_table.get(&rn.txid()).and_then(|t| t.block()) else {
+                continue;
+            };
+            if block > anchor_height {
+                continue;
+            }
+            let Some(position) = rn.commitment_tree_position() else {
+                continue;
+            };
+            let shard_scanned = self
+                .shard_max_priority(pool, position)
+                .is_some_and(|p| p <= ScanPriority::Scanned);
+            if !shard_scanned {
+                continue;
+            }
+            let tier = self.lock_tier_key(&Self::note_lock_key(&rn.note_id()), target, lock_filter);
+            eligible.push((rn, block, tier, position));
+        }
+        // Age is the commitment tree position; the lock tier (if any) orders first.
+        eligible.sort_by(|a, b| a.2.cmp(&b.2).then(a.3.cmp(&b.3)));
+        eligible
+    }
+
+    /// The notes of [`Self::matching_candidates`] that also have the confirmations `policy`
+    /// requires: what a selection for `target_height` can return.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matching_eligible(
+        &self,
+        account: AccountId,
+        pool: ShieldedPool,
+        target_height: TargetHeight,
+        anchor_height: BlockHeight,
+        policy: ConfirmationsPolicy,
+        exclude: &[NoteId],
+        lock_filter: LockFilter<'_>,
+    ) -> Vec<NoteId> {
+        self.matching_candidates(account, pool, BlockHeight::from(target_height), anchor_height, exclude, lock_filter)
+            .into_iter()
+            .filter(|(rn, block, _, _)| self.note_has_confirmations(rn, Some(*block), target_height, &policy))
+            .map(|(rn, _, _, _)| rn.note_id())
+            .collect()
+    }
+
+    /// `select_spendable_notes_matching_value`, with one addition (audit 2026-11-14, M2, the
+    /// conflict rule): the notes [`Self::required_conflict_notes`] names for this pool come
+    /// first and are all returned, whatever the target value, so that a payment built from
+    /// this pool spends something of every earlier send the wallet no longer counts but the
+    /// chain may still mine. Without such sends (always, in a wallet without a clock) the
+    /// selection is the query's.
     #[allow(clippy::too_many_arguments)]
     fn select_matching_value(
         &self,
@@ -213,46 +282,33 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         lock_filter: LockFilter<'_>,
     ) -> Result<Vec<ReceivedNote<NoteId, Note>>, Error> {
         let target = BlockHeight::from(target_height);
-        // With an unscanned range in the anchor's shard, witnesses cannot be built.
-        let tip_unscanned = self.unscanned_tip_exists(pool, anchor_height);
-
-        // The `eligible` CTE.
-        let mut eligible: Vec<(&StoredNote, BlockHeight, Option<bool>, Position)> = vec![];
-        for rn in self.selectable_base(account, pool, target, exclude, lock_filter, zip317::MARGINAL_FEE)
-        {
-            // Mined (in a scanned block) at or below the anchor.
-            let Some(block) = self.tx_table.get(&rn.txid()).and_then(|t| t.block()) else {
-                continue;
-            };
-            if block > anchor_height {
-                continue;
-            }
-            let Some(position) = rn.commitment_tree_position() else {
-                continue;
-            };
-            let shard_scanned = self
-                .shard_max_priority(pool, position)
-                .is_some_and(|p| p <= ScanPriority::Scanned);
-            if tip_unscanned || !shard_scanned {
-                continue;
-            }
-            let tier = self.lock_tier_key(&Self::note_lock_key(&rn.note_id()), target, lock_filter);
-            eligible.push((rn, block, tier, position));
+        let mut eligible = self.matching_candidates(account, pool, target, anchor_height, exclude, lock_filter);
+        let confirmed: Vec<NoteId> = eligible
+            .iter()
+            .filter(|(rn, block, _, _)| self.note_has_confirmations(rn, Some(*block), target_height, &policy))
+            .map(|(rn, _, _, _)| rn.note_id())
+            .collect();
+        let required = self.required_conflict_notes(&confirmed);
+        if !required.is_empty() {
+            // A stable sort: the required notes first, each group in the order above.
+            eligible.sort_by_key(|(rn, _, _, _)| !required.contains(&rn.note_id()));
         }
-        // Age is the commitment tree position; the lock tier (if any) orders first.
-        eligible.sort_by(|a, b| a.2.cmp(&b.2).then(a.3.cmp(&b.3)));
 
         let target_zats = u64::from(target_value);
         let selected: Vec<(&StoredNote, BlockHeight)> = match selection {
             ValueSelection::Accumulate => {
                 // Every note whose running sum (inclusive) stays below the target, and the
-                // first note whose running sum reaches it.
+                // first note whose running sum reaches it; and every required note.
                 let mut so_far = 0u64;
+                let mut required_left = required.len();
                 let mut out = vec![];
                 for (rn, block, _, _) in eligible {
                     so_far = so_far.saturating_add(rn.value().map_or(0, u64::from));
+                    if required.contains(&rn.note_id()) {
+                        required_left -= 1;
+                    }
                     out.push((rn, block));
-                    if so_far >= target_zats {
+                    if so_far >= target_zats && required_left == 0 {
                         break;
                     }
                 }
