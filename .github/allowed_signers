@@ -20,3 +20,4 @@
 #   3. printf 'celari-release namespaces="git" %s\n' "$(cut -d ' ' -f 1,2 ~/.ssh/celari_release.pub)" >> .github/allowed_signers
 #   4. Commit this file in a reviewed pull request. A key is removed the same way; tags it signed
 #      then no longer verify, which is what removing it means.
+celari-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICTFcNSANJui26Ll7KkF+O13esNrn3qrigu2pTSmpNEq
