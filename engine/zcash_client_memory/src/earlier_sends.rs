@@ -4,10 +4,13 @@
 //! A transaction this wallet built stops counting once the wallet's chain tip has passed its
 //! expiry height and the wall-clock wait of the expiry rule is over
 //! ([`TransactionEntry::is_mined_or_unexpired_at`]): its history row says "Expired", its inputs
-//! are offered again. Both the tip and the blocks are the server's word. A server that withheld
-//! the send and inflated the tip before the build (by more than the wait covers: a wallet that
-//! was offline for hours), or that had it mined and hides that from the wallet, can still get it
-//! mined after the user has paid again; then both payments are.
+//! are offered again. Both the tip and the blocks are the server's word, and the wait is only
+//! the time the height rule takes on a chain at its target spacing (about 50 minutes after
+//! NU7; [`TransactionEntry::expiry_wait`]), not the time the real chain needs. A server that
+//! withheld the send can have it shown as expired as soon as the wait is over, however far the
+//! real chain is from its expiry height (it inflated the tip before the build or after it), and
+//! so can a server that had it mined and hides that from the wallet; the user may pay again,
+//! and without this rule the server could then get both payments mined.
 //!
 //! The rule takes the server out of that outcome: once the wall-clock wait of such an earlier
 //! send is over, and until it is mined or the chain floor reaches its expiry height
@@ -19,7 +22,20 @@
 //! the bytes the wallet built, never from what scanning recorded: which transaction a server's
 //! compact block says spent a nullifier, and which transaction it says carried a note, are its
 //! labels, and a server can attach both to a real payment to the wallet. While the earlier send
-//! is followed, at most one of the two is mined, whatever the server does.
+//! is followed, at most one of the two is mined, whatever the server does; which one is the
+//! server's choice.
+//!
+//! The switch is the clock, not the tip, and it is the same one as the lock's
+//! ([`TransactionEntry::held_by_wall_clock`]): in a wallet with a clock, a send the rule applies
+//! to either still counts (its inputs locked, shown pending) or is followed, whatever the tip.
+//! A tip the server moves back below the expiry height after the wallet has shown the send as
+//! expired makes it count again (its inputs locked) without ending the rule (review of the
+//! conflict rule, F2), and payments that pay out are refused until the tip has passed it again.
+//! Why the lock is not the height rule alone, without a wait: the server could then show the
+//! send as expired, and move the tip back just as the user pays again, at any moment after the
+//! build. A rule switched by the tip would end there; one switched by the clock with no wait
+//! would follow every send from its build, and refuse every payment while an earlier one is
+//! pending.
 //!
 //! The wallet stores no transaction that breaks the rule
 //! ([`MemoryWalletDb::check_resolves_earlier_sends`], from `store_transactions_to_be_sent`, the
@@ -30,9 +46,13 @@
 //! build (another device with the same seed, or only a server's claim) and nothing the wallet
 //! built leads on from it, no payment can rule that send out, and every payment that pays out is
 //! refused until the chain floor reaches its expiry height (days: the floor trails the chain).
-//! That is the price of not taking the server's word. The same holds while the tip a server
-//! reports puts the earlier send back under its expiry height (its inputs are then locked
-//! again): the switch is the clock, which a server cannot move.
+//! That is the price of not taking the server's word. Payments that pay out are refused too
+//! while the tip a server reports is below the expiry height of an earlier send whose wait is
+//! over (its inputs are then locked), until the tip has passed it: the switch is the clock,
+//! which a server cannot move. An honest server does that for a few minutes when the chain
+//! runs late against the wait (the wait is the height rule's time at the target spacing, and
+//! the chain is as likely to be late as early); the refusal then says that a payment may go
+//! through soon ([`ResolutionOptions::waiting`]).
 //!
 //! What it does not cover: a send the server had mined and hides from the wallet until the floor
 //! passes its expiry height, after which the user pays the same recipient again; a send this
@@ -135,11 +155,14 @@ impl UnresolvedSend {
 pub struct ResolutionOptions {
     /// The pools holding a note of its conflict set that a selection would take now.
     pub pools: BTreeSet<ShieldedPool>,
-    /// With no such pool: whether the account holds a note of the conflict set that is not
-    /// spent but not spendable yet (a change note of its own payment, unmined or unconfirmed),
-    /// so that a payment may go through in a few minutes. Otherwise nothing can rule the send
-    /// out until the chain floor reaches its expiry height (or, while the tip is below that
-    /// height, until it has passed it again).
+    /// With no such pool: whether the account holds a note of the conflict set that nothing
+    /// but the earlier send itself spends, so that a payment may go through soon. Either it is
+    /// not spendable yet (a change note of its own payment, unmined or unconfirmed), or it is
+    /// an input of the earlier send, locked because the wallet's tip is below the send's expiry
+    /// height although its wait is over (a chain running late against the wait, for a few
+    /// minutes; or a server that moved the tip back, for as long as it keeps it there), which
+    /// comes back once the tip passes that height. Otherwise nothing can rule the send out
+    /// until the chain floor reaches its expiry height.
     pub waiting: bool,
 }
 
@@ -205,8 +228,12 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// expired, and the send would then stop being followed just as the user pays again. While
     /// the tip is below its expiry height its inputs are locked again, so nothing can rule it
     /// out, and payments that pay out are refused until the tip has passed it once more or the
-    /// floor reaches it. With an honest server the tip is past the expiry height long before the
-    /// wait is over (about 50 minutes against 6.8 hours after NU7).
+    /// floor reaches it. The wait and the lock are one switch
+    /// ([`TransactionEntry::held_by_wall_clock`]): a send this applies to is followed exactly
+    /// where its wait is over, and counts (inputs locked) wherever it is not, so none is ever
+    /// neither. With an honest server the tip passes the expiry height about when the wait
+    /// ends (both are the height rule's time, about 50 minutes after NU7), a few minutes
+    /// before or after.
     ///
     /// Not a way out: a transaction that spent one of its inputs being mined. That is the
     /// server's word, and a server can claim it with one nullifier in one made-up block.
@@ -369,7 +396,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// conflict set that a selection for `target_height` under `policy` would take (spendable,
     /// confirmed, its shard scanned), for the caller to choose the pools a payment is built from
     /// (a selection drops a pool whose notes it does not need, whatever their order); and, where
-    /// there is none, whether one may become spendable soon ([`ResolutionOptions::waiting`]).
+    /// there is none, whether one may become spendable soon ([`ResolutionOptions::waiting`]):
+    /// one that nothing spends but the earlier send itself, which counts only while the tip is
+    /// below its expiry height (its wait is over, or it would not be followed).
     pub fn unresolved_send_pools(
         &self,
         account: AccountId,
@@ -402,14 +431,19 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .map(|e| {
                 let pools: BTreeSet<ShieldedPool> =
                     spendable.iter().filter(|(_, n)| e.is_conflict_note(n)).map(|(p, _)| *p).collect();
-                // Not spendable now but not spent either (by anything that counts): a change
-                // note of the wallet's own payment that is not mined or not confirmed yet.
+                // Not spendable now, and spent by nothing that counts but the earlier send
+                // itself: a change note of the wallet's own payment that is not mined or not
+                // confirmed yet, or an input of the earlier send while the tip is below its
+                // expiry height (it counts then by height alone, its wait being over).
                 let waiting = pools.is_empty()
                     && e.notes.iter().any(|n| {
                         self.received_notes.get(n).is_some_and(|rn| {
                             rn.account_id() == account
                                 && rn.value().is_some_and(|v| v > zcash_primitives::transaction::fees::zip317::MARGINAL_FEE)
-                                && !self.is_note_spent(n, target)
+                                && !self.received_notes.spends_of(n).any(|spender| {
+                                    *spender != e.txid
+                                        && self.tx_table.get(spender).is_some_and(|tx| self.tx_mined_or_unexpired(tx, target))
+                                })
                         })
                     });
                 (e, ResolutionOptions { pools, waiting })

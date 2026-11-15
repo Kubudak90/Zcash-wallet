@@ -106,14 +106,15 @@ function refusal(e: unknown, message: string, trustText: boolean): SpendRefusedE
     // Audit 2026-11-14, INFO-1: the server did not report its tip while pczt_send held the database.
     case 'TipReadTimeout':
       return new SpendRefusedError({ reason: 'serverNotAnswering' }, { cause: e });
-    // Audit 2026-11-14, M2, the conflict rule (patches/webzjs/0008): an earlier payment shown as
-    // expired may still be mined, and this one cannot spend anything of it right now (from
+    // Audit 2026-11-14, M2, the conflict rule (patches/webzjs/0008): an earlier payment that was
+    // not confirmed may still be mined, and this one cannot spend anything of it right now (from
     // pczt_create before anything is built; from pczt_send before anything is stored).
     case 'EarlierSendUnresolved': {
       // `blocked` 1 (pczt_create): nothing of the earlier payment can be spent until the chain
       // floor reaches its expiry height, so say when that is (an estimate, from chainFloor's
       // inverse). 0 or absent (the store's refusal from pczt_send has no `blocked`): it may go
-      // through in a few minutes, or with a smaller amount.
+      // through in a few minutes (a payment's change confirms, or the chain passes the earlier
+      // payment's expiry height and its funds come back), or with a smaller amount.
       const expiryHeight = num('expiry_height', undefined);
       const blocked = props.blocked === 1;
       return new SpendRefusedError(

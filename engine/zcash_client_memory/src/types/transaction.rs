@@ -157,14 +157,34 @@ impl TransactionEntry {
 
     /// [`Self::is_mined_or_unexpired_for`], except that a transaction this wallet built does
     /// not expire by height alone (audit 2026-11-14, M2): it still counts until
-    /// [`Self::expiry_wait`] has also passed on the clock (`now`) since the wallet built it.
+    /// [`Self::expiry_wait`], the time the height rule takes on a chain at its target spacing
+    /// (about 50 minutes after NU7), has also passed on the clock (`now`) since the wallet
+    /// built it.
     ///
-    /// The heights come from the server. One that takes a payment without relaying it and
-    /// then reports a tip above its expiry height, with empty blocks chained from a real one,
-    /// made the wallet show the payment as expired, release its inputs and stop sending it
-    /// again; the user paid a second time, and the server relayed the first payment too,
-    /// which the real chain could still mine. The time a real chain needs to pass the expiry
-    /// height is something the server cannot shorten.
+    /// The heights come from the server. One that takes a payment without relaying it can
+    /// report a tip above its expiry height, with empty blocks chained from a real one, at any
+    /// time after the build; the wallet then shows the payment as expired and offers its
+    /// inputs again, the user may pay a second time, and the server can relay the first
+    /// payment too, which the real chain may still mine. What keeps the two from both being
+    /// mined is the conflict rule (`earlier_sends.rs`): every payment after a send the wallet
+    /// no longer counts spends something of it. The wait is the switch of that rule: a send
+    /// is followed once its wait is over, and counts, whatever the tip, until then
+    /// ([`Self::held_by_wall_clock`]). The switch must be the clock, which the server cannot
+    /// move. Were it the tip, the server could move the tip back below the expiry height after
+    /// the wallet has shown the send as expired (review of the conflict rule, F2): the send
+    /// would count again, its inputs locked, and not be followed, and a payment the user makes
+    /// again just then would be built from other notes and could be mined with it. With no
+    /// wait at all (the height rule alone) the server could do that at any moment after the
+    /// build.
+    ///
+    /// So a send the server withholds counts at least that long, and the server cannot have it
+    /// shown as expired sooner. From then on it can, however far the real chain is from the
+    /// expiry height (it inflated the tip before the build, or after it); the user may pay
+    /// again, and the conflict rule guarantees that at most one of the two is mined, the server
+    /// choosing which. Until the conflict rule this wait was the only protection, about 6.8
+    /// hours long so as to outlast the real chain; it is now only as long as the height rule's
+    /// own time, so that a send the network dropped gives its funds back about when the height
+    /// rule alone would.
     ///
     /// Today's height rule alone decides, as before, for
     /// - a transaction the wallet did not build (`created` is `None`: one found by scanning
@@ -198,6 +218,15 @@ impl TransactionEntry {
     /// Whether a transaction this wallet built is still within [`Self::expiry_wait`] of its
     /// creation at `now`. `false` wherever [`Self::is_mined_or_unexpired_at`] says the height
     /// rule alone decides.
+    ///
+    /// The one switch between counting a send and following it: in a wallet with a clock, the
+    /// conflict rule follows a send it applies to exactly where this is `false`
+    /// (`MemoryWalletDb::unresolved_sends`), and the send counts wherever it is `true`, so no
+    /// tip and no reading of the clock leaves such a send neither counted nor followed. Both
+    /// can hold at once (the wait over, the tip below the expiry height): the send counts by
+    /// height, its inputs locked, and payments that pay out are refused until the tip passes
+    /// it. A wallet without a clock applies neither (the height rule alone, as every build
+    /// before the audit).
     pub(crate) fn held_by_wall_clock<P: consensus::Parameters>(
         &self,
         params: &P,
@@ -217,56 +246,50 @@ impl TransactionEntry {
         now - created < wait
     }
 
-    /// How long after a transaction this wallet built was created it may still be mined, as
-    /// far as the wallet can tell without believing the server's heights: the target time of
-    /// the blocks from [`EXPIRY_TIP_SPAN_BLOCKS`] below the chain tip it was built on (its
-    /// target height - 1) up to its expiry height, a quarter more for a chain running slow,
-    /// and half an hour. `None` without an expiry height.
+    /// How long after a transaction this wallet built was created it counts whatever chain tip
+    /// the server reports ([`Self::is_mined_or_unexpired_at`]): the target time of the blocks
+    /// from the chain tip it was built on (its target height - 1) up to its expiry height, the
+    /// time the height rule takes on a chain that keeps its target spacing. `None` without an
+    /// expiry height.
     ///
-    /// Counted from below the tip the wallet built on, not from that tip (reviewer R1): the
-    /// server chose it. A tip inflated with empty blocks before the build puts the expiry
-    /// height as many blocks further above the real chain, and a wait counted from the target
-    /// height would end while the real chain can still mine the transaction.
-    /// `EXPIRY_TIP_SPAN_BLOCKS` is the inflation that `MemoryWalletDb::unbuildable_tip` lets
-    /// through for a wallet that was at the real tip a moment ago.
+    /// After NU7 (25 s blocks, expiry 120 blocks above the target) that is 121 x 25 s =
+    /// 3,025 s, about 50 minutes; before it (75 s blocks, expiry 40 above the target) 41 x 75 s
+    /// = 3,075 s; across the activation each block at its own height's spacing. For a ZIP 318
+    /// canonical crossing, whose expiry is 30 to 60 days away, those 30 to 60 days; a crossing
+    /// pays only the wallet, so the conflict rule never follows it and the wait only holds its
+    /// inputs as long as the height rule would on such a chain.
     ///
-    /// After NU7 (25 s blocks, expiry 120 blocks above the target) this is about 6.8 hours;
-    /// for a ZIP 318 canonical crossing, whose expiry is 30 to 60 days away, a quarter more
-    /// than that.
+    /// With an honest server the tip passes the expiry height about when the wait ends: the
+    /// chain is as likely to be a few minutes early as late. Early, the send counts until the
+    /// wait is over (shown pending a few minutes longer than the height rule alone would);
+    /// late, the wait is over while the send still counts by height, and payments that pay
+    /// out are refused for those minutes (`ResolutionOptions::waiting`: try again soon).
     ///
-    /// # Where this wait is too short (the residual of M2, which the conflict rule covers)
+    /// # What the wait does not cover (the conflict rule does)
     ///
-    /// The wait is right when the tip the transaction was built on was at most
-    /// `EXPIRY_TIP_SPAN_BLOCKS` above the real one, and with its margins (a quarter, half an
-    /// hour) it still outlasts the real chain up to about 850 blocks after NU7:
-    /// 24,332 s >= (K + 121) x 25 s for K <= 852. Nothing here knows K. What the build check
-    /// bounds it to depends on how old the wallet's last real block was when the server
-    /// began to lie (`MemoryWalletDb::implausible_tip_time`, "What it does not bound"):
-    ///
-    /// - synced a moment before: K < 600, covered;
-    /// - offline for D seconds, then synced from a server that serves made-up blocks 13 s
-    ///   apart from the wallet's last block: K is about D / 25 + 576. From D of about two
-    ///   hours on the wait is too short: after ten hours offline the transaction can be mined
-    ///   for about 14.8 hours (K about 2,000), and its inputs are released, and it is shown
-    ///   as expired, after 6.8;
-    /// - a server that also gave false times for real blocks: K up to the tip ceiling's lead
-    ///   (`MemoryWalletDb::set_tip_ceiling`), some thousands of blocks.
-    ///
-    /// In those cases a payment the server withheld can still be mined after the wallet has
-    /// shown it as expired and offered its inputs again. That no longer makes a double payment:
-    /// every payment after it must spend something of it (`earlier_sends.rs`,
-    /// `MemoryWalletDb::unresolved_sends`), so the chain mines at most one of the two. The
-    /// constants here are unchanged; what the conflict rule would allow for them is an owner's
-    /// decision (a shorter wait shows a dropped payment as expired sooner, a longer one locks
-    /// an honest user's funds longer).
+    /// It is counted from the tip the transaction was built on, which the server chose. A
+    /// transaction built on a tip K blocks above the real chain's can be mined for K blocks
+    /// longer than the wallet counts it: K x 25 s after NU7. The build checks bound K for a
+    /// wallet that was synced a moment before (`MemoryWalletDb::unbuildable_tip`, under
+    /// [`EXPIRY_TIP_SPAN_BLOCKS`]); for a wallet that was offline, or a server that gave false
+    /// block times, only the tip ceiling does (`MemoryWalletDb::implausible_tip_time`, "What it
+    /// does not bound"): after ten hours offline K is about 2,000, and such a transaction can
+    /// be mined for about 14.8 hours after it was built. A server can also report the tip past
+    /// the expiry height as soon as the wait is over, whatever K. In all of these the wallet
+    /// shows the payment as expired and offers its inputs again while the real chain can
+    /// still mine it. That makes no double payment: every payment after it must spend
+    /// something of it (`earlier_sends.rs`, `MemoryWalletDb::unresolved_sends`), so the chain
+    /// mines at most one of the two. (Until the conflict rule the wait was the only
+    /// protection: counted from `EXPIRY_TIP_SPAN_BLOCKS` below the tip, with a quarter more
+    /// and half an hour, 24,332 s or about 6.8 hours after NU7, so as to outlast the real
+    /// chain for any K up to about 850.)
     pub fn expiry_wait<P: consensus::Parameters>(&self, params: &P) -> Option<time::Duration> {
         let expiry = self.expiry_height.filter(|e| u32::from(*e) != 0)?;
         // A transaction the wallet built has its target height; the height it was first
         // observed at is the same (`store_transaction_to_be_sent`).
         let target = self.target_height.map_or(self.min_observed_height, BlockHeight::from);
-        let real_tip = target.saturating_sub(1 + EXPIRY_TIP_SPAN_BLOCKS);
-        let nominal = consensus::target_time_between(params, real_tip, expiry).as_secs();
-        let secs = nominal.saturating_add(nominal.div_ceil(4)).saturating_add(EXPIRY_WAIT_MARGIN_SECS);
+        let built_on = target.saturating_sub(1);
+        let secs = consensus::target_time_between(params, built_on, expiry).as_secs();
         Some(time::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX)))
     }
 }
@@ -276,18 +299,15 @@ impl TransactionEntry {
 /// true and the last of them is not older than a few minutes: `MemoryWalletDb::unbuildable_tip`
 /// refuses a tip the wallet has not scanned, one that is less than half the target spacing per
 /// block later than any block scanned below it, and one whose time is more than two hours
-/// ahead of the clock, and 600 blocks at half of NU7's 25 s are a little over two hours. The
-/// wall-clock wait of the expiry rule counts from this far below the tip
-/// ([`TransactionEntry::expiry_wait`]).
+/// ahead of the clock, and 600 blocks at half of NU7's 25 s are a little over two hours.
 ///
-/// Not a bound for a wallet whose last real block is older (it was offline), or whose block
-/// times are a server's inventions: see the residual described at
-/// [`TransactionEntry::expiry_wait`], which the conflict rule (`earlier_sends.rs`) keeps from
-/// becoming a double payment. Unchanged.
+/// The bound the build checks give, which they keep. The expiry rule's wait no longer counts
+/// from this far below the tip (it did while the wait had to outlast the real chain): a
+/// transaction built on a tip above the real chain's can be mined after the wallet stops
+/// counting it, which the conflict rule (`earlier_sends.rs`) keeps from becoming a double
+/// payment ([`TransactionEntry::expiry_wait`]). Not a bound for a wallet whose last real block
+/// is older (it was offline), or whose block times are a server's inventions.
 pub const EXPIRY_TIP_SPAN_BLOCKS: u32 = 600;
-
-/// Added to the wall-clock wait of the expiry rule, in seconds: blocks that come late.
-const EXPIRY_WAIT_MARGIN_SECS: u64 = 30 * 60;
 
 /// A creation time further than this after the clock's "now" is not believed (see
 /// [`TransactionEntry::is_mined_or_unexpired_at`]).
@@ -573,35 +593,47 @@ mod tests {
         assert!(tx.is_mined_or_unexpired_at(&NET, h(target + 120), None));
     }
 
-    /// Reviewer R1: the wait is counted from EXPIRY_TIP_SPAN_BLOCKS below the tip the wallet
-    /// built on, which the server may have inflated, not from the target height.
+    /// The lock length (review of M2, after the conflict rule): the wait is the height rule's
+    /// own time, the target time of the blocks from the tip the wallet built on up to the
+    /// expiry height; no longer 600 blocks more, a quarter and half an hour (24,332 s, about
+    /// 6.8 hours, after NU7).
     #[test]
-    fn wait_counts_from_below_the_target() {
-        // After NU7: (1 + 600 + 120) blocks of 25 s, a quarter more, half an hour.
+    fn wait_is_the_height_rules_time_from_the_tip_built_on() {
+        // After NU7: 121 blocks of 25 s (the tip built on is the target - 1, the expiry 120
+        // above the target), about 50 minutes.
         let tx = built(NU7 + 50_000, 120);
-        let blocks = u64::from(1 + EXPIRY_TIP_SPAN_BLOCKS + 120);
-        let nominal = blocks * 25;
-        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds((nominal + nominal.div_ceil(4) + 1800) as i64)));
-        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds(24_332)), "about 6.8 hours");
-        // Two hours after the build the server's tip is past the expiry height: still counted.
-        // (Counted from the target height the wait would be 120 x 25 s x 1.25 + 30 min = 92.5
-        // minutes, over while the real chain, up to 600 blocks lower, could still mine it.)
-        assert!(tx.is_mined_or_unexpired_at(&NET, h(NU7 + 50_000 + 500), Some(t0() + Duration::hours(2))));
-        assert!(!tx.is_mined_or_unexpired_at(&NET, h(NU7 + 50_000 + 500), Some(t0() + Duration::hours(7))));
+        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds(121 * 25)));
+        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds(3_025)));
+        // Ten minutes after the build the server's tip is past the expiry height: still
+        // counted. Once the wait is over it no longer is, whatever the tip.
+        let past = h(NU7 + 50_000 + 500);
+        assert!(tx.is_mined_or_unexpired_at(&NET, past, Some(t0() + Duration::minutes(10))));
+        assert!(tx.is_mined_or_unexpired_at(&NET, past, Some(t0() + Duration::seconds(3_024))));
+        assert!(!tx.is_mined_or_unexpired_at(&NET, past, Some(t0() + Duration::seconds(3_025))));
+        // Before the expiry height, the height rule holds it whatever the clock, as before.
+        assert!(tx.is_mined_or_unexpired_at(&NET, h(NU7 + 50_000 + 120), Some(t0() + Duration::hours(7))));
 
-        // Before NU7: 75 s blocks, expiry 40 above the target.
+        // Before NU7: 75 s blocks, expiry 40 above the target: 41 x 75 s.
         let tx = built(NU7 - 5_000, 40);
-        let nominal = u64::from(1 + EXPIRY_TIP_SPAN_BLOCKS + 40) * 75;
-        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds((nominal + nominal.div_ceil(4) + 1800) as i64)));
-        // Across the activation each block counts at its own height's spacing.
-        let tx = built(NU7 + 100, 120);
-        // (The heights NU7 - 500 ..= NU7 - 1 at 75 s, NU7 ..= NU7 + 220 at 25 s.)
-        let nominal = u64::from(EXPIRY_TIP_SPAN_BLOCKS - 100) * 75 + u64::from(100u32 + 120 + 1) * 25;
-        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds((nominal + nominal.div_ceil(4) + 1800) as i64)));
-        // A ZIP 318 crossing's expiry, 30 to 60 days away: a quarter more than that.
+        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds(3_075)));
+        // Across the activation each block counts at its own height's spacing: built on
+        // NU7 - 11 with the post-NU7 delta (the heights NU7 - 10 ..= NU7 - 1 at 75 s, NU7 ..=
+        // NU7 + 110 at 25 s).
+        let tx = built(NU7 - 10, 120);
+        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds(10 * 75 + 111 * 25)));
+        // A ZIP 318 crossing's expiry, 30 to 60 days away: those days on a chain at its target
+        // spacing (here 150,001 blocks of 25 s, 43.4 days; before: a quarter more and 600
+        // blocks, 54.5 days).
         let tx = built(NU7 + 50_000, 150_000);
-        let wait = tx.expiry_wait(&NET).unwrap();
-        assert!(wait > Duration::days(54) && wait < Duration::days(55), "{wait}");
+        assert_eq!(tx.expiry_wait(&NET), Some(Duration::seconds(150_001 * 25)));
+        let past = h(NU7 + 50_000 + 150_000 + 1);
+        assert!(tx.is_mined_or_unexpired_at(&NET, past, Some(t0() + Duration::days(43))), "held while the wait runs");
+        assert!(!tx.is_mined_or_unexpired_at(&NET, past, Some(t0() + Duration::seconds(150_001 * 25))));
+        // An expiry height at or below the tip it was built on: no wait, the height rule alone.
+        let mut late = built(NU7 + 50_000, 0);
+        late.expiry_height = Some(h(NU7 + 50_000 - 1));
+        assert_eq!(late.expiry_wait(&NET), Some(Duration::ZERO));
+        assert!(!late.is_mined_or_unexpired_at(&NET, h(NU7 + 50_000), Some(t0())));
     }
 
     /// Where today's height rule alone decides, clock or not: a transaction the wallet did not

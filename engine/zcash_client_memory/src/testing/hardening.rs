@@ -2672,7 +2672,7 @@ mod expiry_clock {
         assert_eq!(balance(&db).2, before.2);
         assert!(inputs_spent(&db, &txid, inflated));
         clock_at(&mut db, created + wait);
-        assert!(db.is_expired_for_history(&txid, inflated), "expired once the real chain has had its time");
+        assert!(db.is_expired_for_history(&txid, inflated), "expired once the wait is over");
         assert_eq!(balance(&db), released, "and its input is spendable again, as today");
         assert!(!status_requested(&db, txid));
 

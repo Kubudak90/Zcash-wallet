@@ -170,7 +170,7 @@ describe('the refusals of audit 2026-11-14, M2 and INFO-1', () => {
   });
 });
 
-// The conflict rule (patches/webzjs/0008): an earlier payment shown as expired may still be
+// The conflict rule (patches/webzjs/0008): an earlier payment that was not confirmed may still be
 // mined, and this one cannot spend anything of it now. From pczt_create with `blocked` (1: until
 // the clock floor reaches the expiry height) and the expiry height; from pczt_send as the wallet
 // database's coded error, with the expiry height only.
@@ -226,6 +226,10 @@ describe('EarlierSendUnresolved', () => {
       expect(soon).toMatch(nothingSent);
       expect(soon).toMatch(lang === 'tr' ? /daha küçük bir tutarla/ : /smaller amount/);
       expect(soon).toMatch(lang === 'tr' ? /Birkaç dakika sonra/ : /in a few minutes/);
+      // Also while the earlier payment still holds its funds (the chain below its expiry height
+      // after its wait: minutes with an honest server; a server that keeps it there: another one).
+      expect(soon).toMatch(lang === 'tr' ? /süresinin dolmasını/ : /that payment to expire/);
+      expect(soon).toMatch(lang === 'tr' ? /başka bir sunucu seç/ : /choose another server/);
 
       const resumesAt = floorReachesAt(3_546_941);
       const blocked = refusalText({ reason: 'earlierSendUnresolved', blocked: true, expiryHeight: 3_546_941, resumesAt }, t, lang);
@@ -233,6 +237,9 @@ describe('EarlierSendUnresolved', () => {
       expect(blocked).toContain(resumeTime(resumesAt, lang));
       expect(blocked).toMatch(lang === 'tr' ? /tahmini/ : /an estimate/);
       expect(blocked).not.toMatch(lang === 'tr' ? /Birkaç dakika/ : /few minutes/);
+      // Blocked only where its funds were spent elsewhere; a chain that shows it as pending again
+      // is the line above (`blocked` 0).
+      expect(blocked).not.toMatch(lang === 'tr' ? /yeniden bekliyor/ : /pending again/);
       expect(blocked).not.toMatch(/\{when\}/);
       // Blocked without a height to estimate from: the line that may pass soon.
       expect(refusalText({ reason: 'earlierSendUnresolved', blocked: true, expiryHeight: null, resumesAt: null }, t, lang)).toBe(soon);

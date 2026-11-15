@@ -543,3 +543,193 @@ fn a_tip_moved_back_below_the_expiry_does_not_end_the_rule() {
     assert!(earlier_send_unresolved(&refused), "{refused}");
     assert_eq!(st.wallet().tx_table.iter().count(), count, "nothing stored");
 }
+
+/// Review of M2, the lock length (criterion "no gap"). In a wallet with a clock, a send the
+/// conflict rule applies to (built by the wallet, not mined, its raw bytes stored, paying
+/// someone outside the wallet, its expiry height above the chain floor) is in every state
+/// either counted (its input locked and the send shown as pending, together) or followed by
+/// the rule, and never neither: the tip moving up past its expiry height, back below it (a
+/// reorg, or a server that lies) and up again; the clock moving forward and back, to just
+/// before and after the wait, to a day before the send's creation time and to more than a day
+/// before it (where the expiry rule falls back to the height rule); the clock taken away and
+/// given back. Counting and following are one switch (`TransactionEntry::held_by_wall_clock`),
+/// and nothing about either is remembered: a state reached again gives what it gave before,
+/// so no order of these steps opens a gap. Without a clock neither applies (the height rule
+/// alone, as every build before the audit): asserted as such, it is not a state the app's
+/// wallet database is in (`webzjs-wallet` gives every database its clock when it opens it).
+#[test]
+fn no_tip_and_no_clock_reading_leaves_a_send_neither_counted_nor_followed() {
+    use std::collections::BTreeMap;
+
+    use time::Duration;
+    use zcash_client_backend::data_api::WalletWrite;
+
+    let (mut st, clock) = wallet(&[100_000, 100_000]);
+    let [a, _] = notes(&st)[..] else { unreachable!() };
+    let c = pay(&mut st, 20_000);
+    assert!(st.wallet().received_notes.spends_of(&a).any(|t| *t == c), "C spends the older note");
+    let tx = st.wallet().tx_table.get(&c).unwrap().clone();
+    let (created, expiry) = (tx.created().unwrap(), tx.expiry_height().unwrap());
+    let wait = tx.expiry_wait(st.wallet().params()).unwrap();
+    let built_on = st.wallet().chain_tip_height().unwrap();
+    assert_eq!(BlockHeight::from(tx.target_height().unwrap()), built_on + 1);
+    // The wait: the height rule's time at the target spacing, from the tip C was built on.
+    assert_eq!(
+        wait.whole_seconds(),
+        i64::try_from(zcash_protocol::consensus::target_time_between(st.wallet().params(), built_on, expiry).as_secs()).unwrap()
+    );
+
+    // The blocks up to two above the expiry height, in the cache: scanned as the tip moves up,
+    // truncated as it moves down (and scanned again from the cache).
+    let top = expiry + 2;
+    for _ in u32::from(built_on)..u32::from(top) {
+        st.generate_empty_block();
+    }
+    let tip = |st: &St| st.wallet().chain_tip_height().unwrap();
+    // Moves the tip to `to`, or down to the checkpoint at or below it that truncation goes to
+    // (on the same side of the expiry height); returns the tip reached.
+    let move_tip = |st: &mut St, to: BlockHeight| {
+        let now = tip(st);
+        if to > now {
+            st.scan_cached_blocks(now + 1, usize::try_from(u32::from(to) - u32::from(now)).unwrap());
+            assert_eq!(tip(st), to);
+        } else if to < now {
+            let at = st.wallet_mut().truncate_to_height(to).unwrap();
+            assert!(at <= to && (at < expiry) == (to < expiry), "truncated to {at} for {to}");
+            assert_eq!(tip(st), at);
+        }
+        tip(st)
+    };
+
+    // The clock readings, as offsets from C's creation time; None: no clock.
+    let readings: Vec<Option<Duration>> = vec![
+        Some(Duration::ZERO),
+        Some(Duration::minutes(10)),
+        Some(wait - Duration::seconds(1)),
+        Some(wait),
+        Some(wait + Duration::days(1)),
+        Some(-Duration::hours(23)),
+        Some(-Duration::days(2)),
+        None,
+    ];
+    let set_clock = |st: &mut St, reading: Option<Duration>| match reading {
+        Some(offset) => {
+            clock.store((created + offset).unix_timestamp(), Relaxed);
+            give_clock(st, &clock);
+        }
+        None => st.wallet_mut().set_wall_clock(None),
+    };
+    // (counted, followed) of C in the wallet's current state.
+    let state = |st: &St| {
+        let db = st.wallet();
+        let tip = db.chain_tip_height().unwrap();
+        let locked = db.is_note_spent(&a, tip + 1);
+        let pending = !db.is_expired_for_history(&c, tip);
+        assert_eq!(locked, pending, "the input is locked exactly while C is shown as pending (tip {tip})");
+        (locked, unresolved(st).contains(&c))
+    };
+
+    let mut seen: BTreeMap<(u32, usize), (bool, bool)> = BTreeMap::new();
+    // Up past the expiry height, back below it, up again; at each tip the clock forward, back
+    // to before the creation time, away, and back.
+    let tips = [built_on, expiry - 1, expiry, top, expiry - 1, built_on + 1, top, expiry];
+    for (round, to) in tips.into_iter().enumerate() {
+        let to = move_tip(&mut st, to);
+        let order: Vec<usize> = if round % 2 == 0 { (0..readings.len()).collect() } else { (0..readings.len()).rev().collect() };
+        for i in order {
+            set_clock(&mut st, readings[i]);
+            let (counted, followed) = state(&st);
+            let by_height = to < expiry;
+            match readings[i] {
+                Some(offset) => {
+                    let switch = st.wallet().tx_table.get(&c).unwrap().held_by_wall_clock(st.wallet().params(), Some(created + offset));
+                    assert!(counted || followed, "a gap at tip {to}, clock {offset}");
+                    assert_eq!(followed, !switch, "followed exactly where the wait is over (tip {to}, clock {offset})");
+                    assert_eq!(counted, by_height || switch, "counted by the height rule or the wait (tip {to}, clock {offset})");
+                }
+                None => assert_eq!((counted, followed), (by_height, false), "no clock: the height rule alone, no rule (tip {to})"),
+            }
+            let again = seen.entry((u32::from(to), i)).or_insert((counted, followed));
+            assert_eq!(*again, (counted, followed), "the same state gives the same answer (tip {to}, reading {i})");
+        }
+    }
+    // Every combination was reached: both counted and followed (the wait over, the tip below the
+    // expiry height), counted alone, followed alone.
+    let outcomes: BTreeSet<(bool, bool)> = seen.values().copied().collect();
+    assert!(outcomes.contains(&(true, true)) && outcomes.contains(&(true, false)) && outcomes.contains(&(false, true)), "{outcomes:?}");
+    // With the wait over at the top tip, the payment after C spends C's input.
+    move_tip(&mut st, top);
+    set_clock(&mut st, Some(wait));
+    let p = pay(&mut st, 20_000);
+    assert!(conflict(&st, p, c));
+}
+
+/// Review of M2, the lock length: once the wait of an earlier send is over while the tip is still
+/// below its expiry height, the send counts by height (its input locked, shown pending) and is
+/// followed. A payment that pays out is refused, as one that may go through soon
+/// (`ResolutionOptions::waiting`, which the glue turns into `blocked` 0): the input comes back
+/// once the tip passes the expiry height. That is what an honest chain running late against the
+/// wait does for a few minutes (the wait is the height rule's time at the target spacing), and
+/// what a server that moved the tip back does for as long as it keeps it there. (Before, both
+/// were refused as blocked until the chain floor reached the expiry height, days away.)
+#[test]
+fn a_send_still_counted_by_height_after_its_wait_is_one_to_wait_for() {
+    let (mut st, clock) = wallet(&[100_000, 100_000]);
+    let account = st.test_account().unwrap().id();
+    let [a, _] = notes(&st)[..] else { unreachable!() };
+    let c = pay(&mut st, 20_000);
+    let tx = st.wallet().tx_table.get(&c).unwrap().clone();
+    let (created, expiry) = (tx.created().unwrap(), tx.expiry_height().unwrap());
+    let wait = tx.expiry_wait(st.wallet().params()).unwrap();
+    let options = |st: &St| -> Vec<(TxId, BTreeSet<ShieldedPool>, bool)> {
+        st.wallet()
+            .unresolved_send_pools(account, target(st).into(), ConfirmationsPolicy::MIN)
+            .unwrap()
+            .into_iter()
+            .map(|(u, o)| (u.txid, o.pools, o.waiting))
+            .collect()
+    };
+    let refused = |st: &mut St| {
+        let count = st.wallet().tx_table.iter().count();
+        let to = someone_else(st);
+        let proposal = propose(st, &to, 20_000);
+        let e = build(st, &proposal).unwrap_err();
+        assert!(earlier_send_unresolved(&e), "{e}");
+        assert_eq!(st.wallet().tx_table.iter().count(), count, "nothing stored");
+    };
+
+    // The chain ran late: the wait is over, the tip two blocks short of the expiry height.
+    let short = u32::from(expiry) - 2 - u32::from(st.wallet().chain_tip_height().unwrap());
+    let from = st.wallet().chain_tip_height().unwrap() + 1;
+    for _ in 0..short {
+        st.generate_empty_block();
+    }
+    st.scan_cached_blocks(from, short as usize);
+    assert!(st.wallet().chain_tip_height().unwrap() < expiry);
+    clock.store((created + wait).unix_timestamp(), Relaxed);
+    assert!(st.wallet().is_note_spent(&a, target(&st)), "C counts by height: its input is locked");
+    assert!(!st.wallet().is_expired_for_history(&c, target(&st) - 1), "and it is shown as pending");
+    assert_eq!(unresolved(&st), vec![c], "and followed: its wait is over");
+    assert_eq!(options(&st), vec![(c, BTreeSet::new(), true)], "nothing now; its input once the tip passes the expiry");
+    refused(&mut st);
+
+    // The tip passes the expiry height: C no longer counts, the payment spends its input.
+    st.generate_empty_block();
+    st.generate_empty_block();
+    st.generate_empty_block();
+    st.scan_cached_blocks(target(&st), 3);
+    assert!(st.wallet().chain_tip_height().unwrap() > expiry);
+    assert_eq!(options(&st), vec![(c, BTreeSet::from([ShieldedPool::Sapling]), false)]);
+
+    // A server moves the tip back below the expiry height (F2): the same state, the same answer.
+    {
+        use zcash_client_backend::data_api::WalletWrite;
+        st.wallet_mut().truncate_to_height(expiry - 1).unwrap();
+    }
+    assert_eq!(unresolved(&st), vec![c], "still followed");
+    assert_eq!(options(&st), vec![(c, BTreeSet::new(), true)]);
+    refused(&mut st);
+
+    // Its input spent by a transaction the wallet did not build: nothing will come back, and
+    // that is still blocked (`a_spend_of_the_earlier_input_the_wallet_did_not_build_leads_nowhere`).
+}

@@ -322,10 +322,12 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// Gives the wallet a clock (audit 2026-11-14, M2). With one, a transaction this wallet
     /// built counts as expired (its inputs spendable again, its change gone, its status
     /// request dropped, [`Self::is_expired_for_history`]) only once the chain tip has passed
-    /// its expiry height **and** the time a real chain needs for that has passed on the clock
-    /// since the wallet built it ([`TransactionEntry::is_mined_or_unexpired_at`]). Without one
-    /// (`None`, the state of a new or decoded wallet) the height alone decides, as in every
-    /// build before.
+    /// its expiry height **and** the time that takes on a chain at its target spacing (about
+    /// 50 minutes after NU7, [`TransactionEntry::expiry_wait`]) has passed on the clock since
+    /// the wallet built it ([`TransactionEntry::is_mined_or_unexpired_at`]); and the conflict
+    /// rule follows the earlier sends whose wait is over (`earlier_sends.rs`). Without one
+    /// (`None`, the state of a new or decoded wallet) the height alone decides and no rule
+    /// applies, as in every build before.
     ///
     /// The clock is read only for an unmined transaction the wallet built whose expiry height
     /// the tip has passed. It runs while the wallet is borrowed: it must not block or reach the
@@ -389,9 +391,10 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// Whether a transaction should not be built on the wallet's chain tip now, and why
     /// (audit 2026-11-14, M2, and the review of its fix). A new transaction's target height
     /// is the chain tip + 1 and its expiry height follows from that, so a tip above the real
-    /// chain's gives it an expiry the real chain reaches much later than the wall-clock wait
-    /// of the expiry rule allows for ([`TransactionEntry::expiry_wait`]). The caller checks
-    /// this before it builds, after any catch-up sync, and builds only on `None`:
+    /// chain's gives it an expiry the real chain reaches much later than the wallet stops
+    /// counting it ([`TransactionEntry::expiry_wait`]; the conflict rule, `earlier_sends.rs`,
+    /// keeps that from paying twice). The caller checks this before it builds, after any
+    /// catch-up sync, and builds only on `None`:
     ///
     /// - [`UnbuildableTip::NotScanned`]: the highest scanned block is below the chain tip.
     ///   `update_chain_tip` takes the server's `GetLatestBlock` answer before a single block
@@ -400,7 +403,8 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     ///   below satisfied (the scanned blocks are real), and a note in a completed subtree
     ///   spendable against the last real checkpoint. Built on it, a transaction expires 3,121
     ///   blocks above the real chain (21.7 hours), and the wallet released its inputs after
-    ///   6.8. The times below say something about a tip only if the tip is a scanned block.
+    ///   6.8 hours (the wait then; about 50 minutes now). The times below say something about
+    ///   a tip only if the tip is a scanned block.
     /// - [`UnbuildableTip::ImplausibleTime`]: [`Self::implausible_tip_time`].
     ///
     /// `None` also for a wallet without a chain tip (no account, or no pass yet): the caller
@@ -418,9 +422,11 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// `now`, checked before a transaction is built on them (audit 2026-11-14, M2, reviewer
     /// R1; through [`Self::unbuildable_tip`], which first makes sure that the highest scanned
     /// block is the chain tip). The wallet's chain tip sets a new transaction's target and
-    /// expiry heights, and the expiry rule's wall-clock wait
-    /// ([`TransactionEntry::expiry_wait`]) is only as long as the real chain needs when that
-    /// tip is at most [`EXPIRY_TIP_SPAN_BLOCKS`] above the real one. Refused:
+    /// expiry heights, and a tip above the real one's gives the real chain that many blocks
+    /// more to mine the transaction after the wallet stops counting it
+    /// ([`TransactionEntry::expiry_wait`]); with these checks a wallet that was synced a
+    /// moment before builds on a tip at most [`EXPIRY_TIP_SPAN_BLOCKS`] above the real one.
+    /// Refused:
     ///
     /// - a highest scanned block whose time is more than [`TIP_TIME_AHEAD_SECS`] after `now`
     ///   (no node accepts such a block; with a right clock this is a made-up tip, with a
@@ -458,15 +464,14 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     ///
     /// - **A wallet that was offline.** Its last real block is D seconds old, so made-up
     ///   blocks from there may span D + 2 hours: (D + 7,200) / 12.5 of them, while the real
-    ///   chain made D / 25. The tip can be K = D / 25 + 576 blocks above the real one, and K
-    ///   is past the 600 the wait covers once D is about ten minutes; the wait no longer
-    ///   outlasts the real chain once K is past about 850 (D of two hours and more). After
-    ///   ten hours offline K is about 2,000: such a transaction can be mined for 14.8 hours,
-    ///   and the wallet releases its inputs after 6.8. The made-up blocks here are in a row
-    ///   with the real ones and 13 s apart; nothing in this function refuses them.
-    ///   (`webzjs-wallet`'s test `residual_ten_hours_offline_no_longer_double_pays` builds
-    ///   such a transaction, and shows that the payment after it conflicts with it:
-    ///   `earlier_sends.rs`.)
+    ///   chain made D / 25. The tip can be K = D / 25 + 576 blocks above the real one, past
+    ///   the 600 a synced wallet is held to once D is about ten minutes. After ten hours
+    ///   offline K is about 2,000: such a transaction can be mined for 14.8 hours, and the
+    ///   wallet releases its inputs after about 50 minutes (the expiry rule's wait). The
+    ///   made-up blocks here are in a row with the real ones and 13 s apart; nothing in this
+    ///   function refuses them. (`webzjs-wallet`'s test
+    ///   `residual_ten_hours_offline_no_longer_double_pays` builds such a transaction, and
+    ///   shows that the payment after it conflicts with it: `earlier_sends.rs`.)
     /// - **False times.** The block times are the server's word too. A server that gave
     ///   false, earlier times for the real blocks the wallet scanned from it (a wallet that
     ///   has only ever used this server, or the blocks of the hours it was offline) gains

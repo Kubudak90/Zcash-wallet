@@ -363,9 +363,9 @@ export const en = {
     'Nothing was sent: the server stopped answering just before the transaction was to go out. Try again; if it happens again, choose another server you trust in Settings.',
   // Audit 2026-11-14, M2, the conflict rule (patches/webzjs/0008).
   'send.refused.earlierSendUnresolved':
-    'Nothing was sent: an earlier payment that shows as expired could still go through. To make sure only one of the two can, this payment has to use some of the same funds, and it cannot right now: they may be waiting for your last payment to confirm, or be too few for this amount. Try again in a few minutes, or with a smaller amount.',
+    'Nothing was sent: an earlier payment that was not confirmed could still go through. To make sure only one of the two can, this payment has to use some of the same funds, and it cannot right now: they may be waiting for that payment to expire or for your last payment to confirm, or be too few for this amount. Try again in a few minutes, or with a smaller amount. If this goes on, choose another server you trust in Settings.',
   'send.refused.earlierSendBlocked':
-    'Nothing was sent: an earlier payment that shows as expired could still go through, and none of its funds can be used to rule that out (they were spent elsewhere, or the server’s chain shows that payment as pending again). Until the network is surely past the point where that payment can go through, this wallet sends nothing, so that you cannot pay twice. By this device’s clock that is around {when} (an estimate); it may be sooner. Your funds are safe. If this seems wrong, choose another server you trust in Settings.',
+    'Nothing was sent: an earlier payment that was not confirmed could still go through, and none of its funds can be used to rule that out (they were spent elsewhere). Until the network is surely past the point where that payment can go through, this wallet sends nothing, so that you cannot pay twice. By this device’s clock that is around {when} (an estimate); it may be sooner. Your funds are safe. If this seems wrong, choose another server you trust in Settings.',
   // Review of the audit fixes (one block): a wallet that has not scanned up to its chain tip,
   // and a sync pass whose server sent what no chain contains (never a reason to repair).
   'send.refused.stillSyncing':
