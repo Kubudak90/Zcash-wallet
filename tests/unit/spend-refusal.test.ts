@@ -59,8 +59,14 @@ const TIP_READ_TIMEOUT = refusal(
   'TipReadTimeout: Refusing to send: the server did not report its chain tip within 15 seconds. Nothing was sent; try again, or choose another server.',
   { code: 'TipReadTimeout', seconds: 15 },
 );
+// Review of the M2 fix (patches/webzjs/0007): the wallet has not scanned up to its chain tip.
+const TIP_NOT_SCANNED = refusal(
+  'TipNotScanned: Not building yet: the wallet has scanned up to block 3600000, and the chain tip it was told is 3603000. A transaction is built only once the wallet has scanned up to its chain tip. Nothing was built or sent; wait for the sync to finish and try again. If the sync does not get there, the server is not delivering the blocks it reports: try another server.',
+  { code: 'TipNotScanned', wallet_tip: 3_603_000, scanned_to: 3_600_000 },
+);
 const M2_REFUSALS: [Error, SpendRefusal['reason']][] = [
   [WALLET_TIP_AHEAD, 'walletTipAhead'],
+  [TIP_NOT_SCANNED, 'stillSyncing'],
   [TIP_ABOVE_CLOCK, 'tipAboveClock'],
   [TIP_TIME_IMPLAUSIBLE, 'tipTimeImplausible'],
   [EXPIRY_TOO_FAR, 'expiryTooFar'],
@@ -137,6 +143,13 @@ describe('the refusals of audit 2026-11-14, M2 and INFO-1', () => {
       const clock = lang === 'tr' ? /Cihazının saatini kontrol et/ : /Check your device clock/;
       expect(text('tipAboveClock')).toMatch(clock);
       expect(text('tipTimeImplausible')).toMatch(clock);
+      // A wallet that is still syncing is told so, in words an honest wallet's user can act
+      // on (wait), and what to do if the sync never gets there (another server); it is not
+      // told to repair anything, nor that its clock is wrong.
+      const syncing = text('stillSyncing');
+      expect(syncing).toMatch(lang === 'tr' ? /eşitlemeyi henüz bitirmedi/ : /has not finished syncing/);
+      expect(syncing).toMatch(lang === 'tr' ? /başka bir sunucu seç/ : /choose another server/);
+      expect(syncing).not.toMatch(/repair|onar|clock|saat/i);
       // The banner for a server ahead of the clock says it too, and that nothing is lost.
       expect(t('network.serverAhead')).toMatch(lang === 'tr' ? /cihazının saatini kontrol et/ : /check your device clock/);
       expect(t('network.serverAhead')).toMatch(lang === 'tr' ? /Hiçbir şey kaybolmaz/ : /Nothing is lost/);

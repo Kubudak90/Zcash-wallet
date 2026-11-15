@@ -362,6 +362,12 @@ export const tr: Record<MessageKey, string> = {
     'Hiçbir şey gönderilmedi: işlem, ağın ilerisindeki bir zincire göre hazırlanmıştı; bu yüzden olması gerekenden çok daha uzun süre geçerli kalacaktı. Tekrar dene; yeni bir işlem oluşturulur.',
   'send.refused.serverNotAnswering':
     'Hiçbir şey gönderilmedi: sunucu, işlem gönderilmeden hemen önce yanıt vermeyi bıraktı. Tekrar dene; yine olursa Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  // Denetim düzeltmelerinin incelemesi (tek blok): zincirin ucuna kadar taramamış cüzdan ve
+  // sunucunun hiçbir zincirde bulunmayan veri gönderdiği eşitleme (asla onarım gerekçesi değil).
+  'send.refused.stillSyncing':
+    'Hiçbir şey gönderilmedi: bu cüzdan en yeni bloğa kadar eşitlemeyi henüz bitirmedi; ödeme ancak bittikten sonra hazırlanabilir. Eşitleme bitene kadar bekle, sonra tekrar dene. Eşitleme bitmiyorsa sunucu, bildirdiği blokları vermiyor olabilir: Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  'sync.serverDataRefused':
+    'Sunucu, geçerli hiçbir Zcash zincirinde bulunmayan veri gönderdi. Celari bunu reddetti ve kaydetmedi; paran güvende. Bu sunucuyla eşitleme sürdürülemez: Ayarlar’dan güvendiğin başka bir sunucu seç.',
   'network.serverAhead':
     'Celari’nin kullandığı sunucu, bu cihazın tarih ve saatine göre henüz var olamayacak bloklar bildiriyor. Ya bu cihazın saati geride (cihazının saatini kontrol et: tarih, saat ve saat dilimi) ya da sunucu gerçek zinciri bildirmiyor (Ayarlar’dan güvendiğin başka bir sunucu seç). Celari saatin izin verdiğinden ötesini eşitlemez; o zamana kadar gönderme ve gizliye aktarma kapalı kalır. Hiçbir şey kaybolmaz.',
   'send.unsaved':

@@ -59,22 +59,32 @@ function engineRefusal(code: NonNullable<FakeKnobs['refuseSpend']>, tip: number)
             `PcztWrongBranch: Refusing to send: the transaction was built for consensus branch 0x37a5165b, but the next block (${tip + 1}) is in branch 0x77190ad9 (a network upgrade activated). Create the transaction again.`,
             { pczt_branch: 0x37a5165b, network_branch: 0x77190ad9, next_height: tip + 1 },
           ]
-        : [
-            `PcztExpired: Refusing to send: the transaction expires at height ${tip + 2} and the network is at ${tip}, too late for it to be mined. Create the transaction again.`,
-            { expiry_height: tip + 2, network_tip: tip },
-          ];
+        : code === 'TipNotScanned'
+          ? [
+              `TipNotScanned: Not building yet: the wallet has scanned up to block ${tip - 40}, and the chain tip it was told is ${tip}. A transaction is built only once the wallet has scanned up to its chain tip. Nothing was built or sent; wait for the sync to finish and try again. If the sync does not get there, the server is not delivering the blocks it reports: try another server.`,
+              { wallet_tip: tip, scanned_to: tip - 40 },
+            ]
+          : [
+              `PcztExpired: Refusing to send: the transaction expires at height ${tip + 2} and the network is at ${tip}, too late for it to be mined. Create the transaction again.`,
+              { expiry_height: tip + 2, network_tip: tip },
+            ];
   return Object.assign(new Error(message), { code, ...numbers });
 }
+
+/** A pass's error for a UTXO response above the money supply, as the glue's native test prints it. */
+const SERVER_DATA_REFUSED_TEXT =
+  "ServerDataRefused: Syncing Error: Error while interacting with wallet database: ServerDataRefused: the server's UTXO response pays account AccountId(1) more than MAX_MONEY; the output that crosses it was not stored";
 
 /**
  * The JS Error the ported WebZjs throws for a problem in the wallet's data (webzjs-wallet
  * error.rs, patches/webzjs/0005): the engine's text, with the code at its start and as `code`.
  */
-function engineDataError(code: 'TreeConflict' | 'ValueOutOfRange' | 'AddressMismatch'): Error {
+function engineDataError(code: 'TreeConflict' | 'ValueOutOfRange' | 'ServerDataRefused' | 'AddressMismatch'): Error {
   const message = {
     TreeConflict:
       'TreeConflict: Syncing Error: Error while interacting with wallet commitment trees: Inserted root conflicts with existing root at address Address { level: Level(16), index: 0 }',
     ValueOutOfRange: "ValueOutOfRange: the wallet's stored notes and outputs sum above MAX_MONEY",
+    ServerDataRefused: SERVER_DATA_REFUSED_TEXT,
     AddressMismatch:
       "AddressMismatch: the wallet database holds an address for account AccountId(0) that the account's viewing key does not derive at its recorded index; it is not shown. The stored wallet data was changed by something other than this wallet.",
   }[code];
@@ -175,10 +185,19 @@ export interface FakeKnobs {
   /**
    * The engine refuses the next spends with this code, as the ported WebZjs does around a network
    * upgrade (round 6, docs/engine-port.md Decision 23): UpgradePending while building,
-   * PcztWrongBranch and PcztExpired in pczt_send, before anything is stored. The error has the
-   * engine's text, `code` and numbers.
+   * PcztWrongBranch and PcztExpired in pczt_send, before anything is stored; and TipNotScanned
+   * while building, for a wallet that has not scanned up to its chain tip (review of the M2
+   * fix, patches/webzjs/0007). The error has the engine's text, `code` and numbers.
    */
-  refuseSpend?: 'UpgradePending' | 'PcztWrongBranch' | 'PcztExpired';
+  refuseSpend?: 'UpgradePending' | 'PcztWrongBranch' | 'PcztExpired' | 'TipNotScanned';
+  /**
+   * The server sends, in every pass, an answer no valid chain holds, which the engine refuses
+   * with nothing stored (review of the audit fixes, item 3): every pass fails with the engine's
+   * coded error `ServerDataRefused`, which reaches the app as a ServerDataRefusedError. The
+   * wallet's data is untouched (the summary answers as before), nothing is ever to be repaired,
+   * and passes succeed again once the knob is gone, as with another server.
+   */
+  serverDataRefused?: boolean;
   /**
    * The wallet's data holds what no valid chain gives it, as a wallet synced against a malicious
    * server may (audit 2026-11-14, ERR-CODES): with 'TreeConflict' every pass fails, with
@@ -511,6 +530,10 @@ export class FakeEngine implements ZcashEngine {
       // Through the adapter's own mapping (./webzjs-errors.ts), as WebzjsEngine does.
       throw walletError(engineDataError('TreeConflict'));
     }
+    if (knobs().serverDataRefused) {
+      await sleep(100);
+      throw walletError(engineDataError('ServerDataRefused'));
+    }
     const pass = this.runPass();
     // WebZjs holds its database lock for the whole pass, so nothing can watch it move.
     if (!knobs().midPassProgress) this.pass = pass;
@@ -743,7 +766,9 @@ export class FakeEngine implements ZcashEngine {
       while (knobs().holdStage === stage) await sleep(50);
       const refuse = knobs().refuseSpend;
       // Through the adapter's own mapping (./webzjs-errors.ts), as WebzjsEngine does.
-      if (stage === 'building' && refuse === 'UpgradePending') throw buildError(engineRefusal(refuse, chainTip()));
+      if (stage === 'building' && (refuse === 'UpgradePending' || refuse === 'TipNotScanned')) {
+        throw buildError(engineRefusal(refuse, chainTip()));
+      }
       if (stage === 'building') {
         try {
           check?.();
@@ -752,7 +777,7 @@ export class FakeEngine implements ZcashEngine {
         }
       }
       // pczt_send checks the branch and the expiry before it stores the transaction.
-      if (stage === 'broadcasting' && refuse && refuse !== 'UpgradePending') throw sendError(engineRefusal(refuse, chainTip()));
+      if (stage === 'broadcasting' && refuse) throw sendError(engineRefusal(refuse, chainTip()));
       if (stage === 'broadcasting') {
         store();
         const then = knobs().afterSpend;

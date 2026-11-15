@@ -204,6 +204,20 @@ export class EngineStoppedError extends Error {
  * open(). The cure is ZcashEngine.repair(), a full rescan from the wallet's birthday: offered to
  * the user, never run on its own. `height` is the block height the engine names for the
  * problem, null when it names none (WebZjs names none today).
+ *
+ * The two codes do not say the same about the stored wallet (review of the audit fixes, item 3):
+ * - `ValueOutOfRange` is raised by the summary of the STORED notes and outputs only. The stored
+ *   wallet is the problem, whichever server is asked: a repair is the cure.
+ * - `TreeConflict` is a conflict between a tree node the wallet holds and one that came in (a
+ *   subtree root the server reports, or the commitments of scanned blocks). Either side can be
+ *   the wrong one, and the engine's error is the same for both: a wallet an earlier server
+ *   poisoned fails like this against every server until it is repaired, and a healthy wallet
+ *   fails like this against a server that sends it a wrong root, with nothing stored. What
+ *   tells them apart is whether the conflict stays with another server, which only the app
+ *   knows: suggest another server first, and offer the repair once the same conflict has shown
+ *   with a different server (or on the user's explicit choice).
+ *
+ * What a server merely sent and the engine refused is not this error: see ServerDataRefusedError.
  */
 export class RepairableWalletError extends Error {
   readonly code: 'TreeConflict' | 'ValueOutOfRange';
@@ -214,6 +228,33 @@ export class RepairableWalletError extends Error {
     this.name = 'RepairableWalletError';
     this.code = code;
     this.height = height;
+  }
+}
+
+/**
+ * The server sent, in this sync pass, something no valid chain contains (a note or a sum of
+ * outputs above the money supply), and the engine refused it instead of storing it (the
+ * engine's code `ServerDataRefused`; review of the audit fixes, item 3). Thrown by sync().
+ *
+ * Nothing impossible entered the stored wallet: its summary works as before. This is NOT a
+ * RepairableWalletError and must never lead to a repair offer: a server can send such an answer
+ * to a healthy wallet whenever it likes, and an offer to repair would let it talk the user into
+ * wiping good data and rescanning against that same server. It is a failed pass; passes go on
+ * failing while this server keeps sending it, and the cure is another server (the i18n key
+ * `sync.serverDataRefused` says so).
+ *
+ * The message starts with a sentence of Celari's own that names the lightwalletd server, in
+ * front of the engine's text: lib/repair.ts isServerSideError reads a failed pass's message,
+ * and a failure it takes for the server's never adds up to the "stuck sync" repair offer.
+ */
+export class ServerDataRefusedError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    const detail = options?.cause instanceof Error ? ` (${options.cause.message})` : '';
+    super(
+      `the lightwalletd server sent data that no valid Zcash chain contains; it was refused, not stored${detail}`,
+      options,
+    );
+    this.name = 'ServerDataRefusedError';
   }
 }
 
@@ -255,6 +296,15 @@ export type SpendRefusal =
   // the wallet while the network can still mine it.
   /** The wallet holds blocks the server does not have: its tip stays above the server's. Another server, or a repair. */
   | { reason: 'walletTipAhead' }
+  /**
+   * The wallet has not scanned up to its chain tip, also after the catch-up pass the engine runs
+   * before a build (the engine's `TipNotScanned`, patches/webzjs/0007). Nothing is built on a tip
+   * that is only a height the server named. An honest wallet meets this while it syncs (a long
+   * restore, a pass that ended at its time budget) and can spend once the sync has caught up: so
+   * it is said as "still syncing", not as a fault. A wallet that stays here is being named blocks
+   * its server does not deliver: another server.
+   */
+  | { reason: 'stillSyncing' }
   /** A chain tip above what the device's clock allows: the clock is behind, or the server reports blocks that do not exist yet. */
   | { reason: 'tipAboveClock' }
   /** The newest blocks' times cannot be a real chain's by the device's clock: the clock is wrong, or the server made them up. */
@@ -332,7 +382,11 @@ export interface ZcashEngine {
   addViewAccount(ufvk: string, birthday: number): Promise<number>;
   exportDb(): Promise<Uint8Array>;
 
-  /** One sync pass. Throws RepairableWalletError when the wallet's data needs a repair (see repair()). */
+  /**
+   * One sync pass. Throws RepairableWalletError when the wallet's data needs a repair (see
+   * repair()), and ServerDataRefusedError when the server's answer was refused with nothing
+   * stored (another server, never a repair).
+   */
   sync(): Promise<void>;
   /**
    * Whether sync passes fetch the wallet's own transactions in full from the server
