@@ -15,7 +15,7 @@ pub(crate) use account::Accounts;
 pub(crate) use block::MemoryWalletBlock;
 pub use memory_wallet::{
     ImplausibleTipTime, MemoryWalletDb, ScanQueueObserver, ScanQueueSize, TIP_SPAN_MIN_BLOCKS,
-    TIP_TIME_AHEAD_SECS, WallClock,
+    TIP_TIME_AHEAD_SECS, UnbuildableTip, WallClock,
 };
 pub(crate) use nullifier::Nullifier;
 

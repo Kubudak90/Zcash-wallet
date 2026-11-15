@@ -227,12 +227,37 @@ impl TransactionEntry {
     /// server chose it. A tip inflated with empty blocks before the build puts the expiry
     /// height as many blocks further above the real chain, and a wait counted from the target
     /// height would end while the real chain can still mine the transaction.
-    /// `EXPIRY_TIP_SPAN_BLOCKS` is the inflation that `MemoryWalletDb::implausible_tip_time`
-    /// lets through; see there for what bounds it and what does not.
+    /// `EXPIRY_TIP_SPAN_BLOCKS` is the inflation that `MemoryWalletDb::unbuildable_tip` lets
+    /// through for a wallet that was at the real tip a moment ago.
     ///
     /// After NU7 (25 s blocks, expiry 120 blocks above the target) this is about 6.8 hours;
     /// for a ZIP 318 canonical crossing, whose expiry is 30 to 60 days away, a quarter more
     /// than that.
+    ///
+    /// # Where this wait is too short (the residual of M2; open, the mechanism is not decided)
+    ///
+    /// The wait is right when the tip the transaction was built on was at most
+    /// `EXPIRY_TIP_SPAN_BLOCKS` above the real one, and with its margins (a quarter, half an
+    /// hour) it still outlasts the real chain up to about 850 blocks after NU7:
+    /// 24,332 s >= (K + 121) x 25 s for K <= 852. Nothing here knows K. What the build check
+    /// bounds it to depends on how old the wallet's last real block was when the server
+    /// began to lie (`MemoryWalletDb::implausible_tip_time`, "What it does not bound"):
+    ///
+    /// - synced a moment before: K < 600, covered;
+    /// - offline for D seconds, then synced from a server that serves made-up blocks 13 s
+    ///   apart from the wallet's last block: K is about D / 25 + 576. From D of about two
+    ///   hours on the wait is too short: after ten hours offline the transaction can be mined
+    ///   for about 14.8 hours (K about 2,000), and its inputs are released, and it is shown
+    ///   as expired, after 6.8;
+    /// - a server that also gave false times for real blocks: K up to the tip ceiling's lead
+    ///   (`MemoryWalletDb::set_tip_ceiling`), some thousands of blocks.
+    ///
+    /// In those cases a payment the server withheld can still be mined after the wallet has
+    /// let its user pay again: the audit's M2, with the precondition that the wallet was
+    /// offline for hours, or has only this server's word for its blocks' times, before the
+    /// payment. The constants here are deliberately unchanged until the mechanism is chosen
+    /// (a longer wait costs every honest user whose payment was dropped hours of locked
+    /// funds).
     pub fn expiry_wait<P: consensus::Parameters>(&self, params: &P) -> Option<time::Duration> {
         let expiry = self.expiry_height.filter(|e| u32::from(*e) != 0)?;
         // A transaction the wallet built has its target height; the height it was first
@@ -247,10 +272,16 @@ impl TransactionEntry {
 
 /// The most blocks a server can put a wallet's chain tip above the real chain's before the
 /// wallet builds a transaction on it, where the times of the blocks the wallet held before are
-/// true: `MemoryWalletDb::implausible_tip_time` refuses a tip whose blocks are less than half
-/// the target spacing apart on average or whose time is more than two hours ahead of the
-/// clock, and 600 blocks at half of NU7's 25 s are a little over two hours. The wall-clock wait
-/// of the expiry rule counts from this far below the tip ([`TransactionEntry::expiry_wait`]).
+/// true and the last of them is not older than a few minutes: `MemoryWalletDb::unbuildable_tip`
+/// refuses a tip the wallet has not scanned, one that is less than half the target spacing per
+/// block later than any block scanned below it, and one whose time is more than two hours
+/// ahead of the clock, and 600 blocks at half of NU7's 25 s are a little over two hours. The
+/// wall-clock wait of the expiry rule counts from this far below the tip
+/// ([`TransactionEntry::expiry_wait`]).
+///
+/// Not a bound for a wallet whose last real block is older (it was offline), or whose block
+/// times are a server's inventions: see the residual described at
+/// [`TransactionEntry::expiry_wait`]. Unchanged on purpose until that is decided.
 pub const EXPIRY_TIP_SPAN_BLOCKS: u32 = 600;
 
 /// Added to the wall-clock wait of the expiry rule, in seconds: blocks that come late.

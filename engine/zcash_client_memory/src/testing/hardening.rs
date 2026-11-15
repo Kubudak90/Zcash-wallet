@@ -2325,6 +2325,150 @@ pub(super) mod repair {
     }
 }
 
+/// Review of the M2 fix, "tip lie, no blocks". The wallet's chain tip is the height the
+/// server named in `GetLatestBlock`: `update_chain_tip` takes it before a block of it arrives,
+/// and it stays when the pass then fails. Nothing in the engine keeps a transaction from being
+/// built on such a tip (that is upstream's builder, and the caller's decision), so the engine
+/// has to be able to say that the tip is not one to build on: `unbuildable_tip`.
+#[allow(deprecated)] // zcash_client_backend::zip321: the engine has no direct zip321 dependency.
+mod tip_lie {
+    use std::convert::Infallible;
+    use std::num::NonZeroU8;
+
+    use incrementalmerkletree::{Level, frontier::Frontier};
+    use time::OffsetDateTime;
+    use zcash_client_backend::{
+        data_api::{
+            Account as _, WalletCommitmentTrees, WalletRead, WalletWrite,
+            chain::{ChainState, CommitmentTreeRoot},
+            testing::{
+                AddressType, InitialChainState, TestBuilder, pool::ShieldedPoolTester,
+                sapling::SaplingPoolTester, single_output_change_strategy,
+            },
+            wallet::{ConfirmationsPolicy, TargetHeight, input_selection::GreedyInputSelector},
+        },
+        fees::StandardFeeRule,
+        wallet::OvkPolicy,
+        zip321::{Payment, TransactionRequest},
+    };
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::{
+        ShieldedPool,
+        consensus::{BlockHeight, NetworkUpgrade, Parameters},
+        value::Zatoshis,
+    };
+
+    use crate::UnbuildableTip;
+
+    /// The precondition the attack needs, and that older funds meet: the wallet's note is in
+    /// a completed subtree (its last block reported by the server and scanned), so that the
+    /// unscanned blocks up to the server's tip do not make it unspendable. The server then
+    /// names a tip 3,000 blocks above the real one and serves no block.
+    ///
+    /// The engine alone builds: target and expiry 3,000 blocks above the real chain, anchored
+    /// at the last real checkpoint, so the transaction is valid on the real chain for as long.
+    /// `unbuildable_tip` is what tells the caller not to.
+    #[test]
+    fn a_tip_the_server_only_named_is_not_built_on_though_a_note_in_a_completed_shard_is_spendable() {
+        let shard = 1u64 << 16;
+        let zat = Zatoshis::const_from_u64;
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(crate::testing::TestMemDbFactory::new())
+            .with_block_cache(crate::MemBlockCache::new())
+            .with_initial_chain_state(|rng, network| {
+                let birthday = network.activation_height(NetworkUpgrade::Nu5).unwrap() + 1000;
+                // Two notes short of completing Sapling subtree 0.
+                let (prior_sapling_roots, sapling_tree) =
+                    Frontier::random_with_prior_subtree_roots(rng, (shard - 2).into(), NonZeroU8::new(16).unwrap());
+                assert!(prior_sapling_roots.is_empty());
+                InitialChainState {
+                    chain_state: ChainState::new(
+                        birthday - 1,
+                        BlockHash([5; 32]),
+                        sapling_tree,
+                        Frontier::empty(),
+                        Frontier::empty(),
+                    ),
+                    prior_sapling_roots: vec![],
+                    prior_orchard_roots: vec![],
+                }
+            })
+            .with_account_having_current_birthday()
+            .build();
+        let account = st.test_account().cloned().unwrap();
+        let fvk = st.test_account_sapling().cloned().unwrap();
+        let other = SaplingPoolTester::sk_to_fvk(&SaplingPoolTester::sk(&[0xf5; 32]));
+        let network = *st.network();
+
+        // The wallet's note, the note that completes subtree 0, one that begins subtree 1,
+        // and some blocks on top.
+        let (h_note, _, _) = st.generate_next_block(&fvk, AddressType::DefaultExternal, zat(600_000));
+        let (h_complete, _, _) = st.generate_next_block(&other, AddressType::DefaultExternal, zat(7_000));
+        let complete = st.latest_cached_block().unwrap().chain_state().final_sapling_tree().clone();
+        assert_eq!(complete.tree_size(), shard);
+        st.generate_next_block(&other, AddressType::DefaultExternal, zat(8_000));
+        for _ in 0..12 {
+            st.generate_empty_block();
+        }
+        let real_tip = st.latest_cached_block().unwrap().height();
+        // An honest pass: the root of the completed subtree with its last block, then the blocks.
+        st.wallet_mut()
+            .put_sapling_subtree_roots(
+                0,
+                &[CommitmentTreeRoot::from_parts(h_complete, complete.value().unwrap().root(Some(Level::from(16))))],
+            )
+            .unwrap();
+        st.scan_cached_blocks(h_note, (real_tip - h_note + 1) as usize);
+        assert_eq!(st.wallet().max_scanned_height(), Some(real_tip));
+        // The clock: the test framework's blocks carry time 0, and there are too few of them
+        // for the spacing rule; the time check has nothing against them.
+        let now = OffsetDateTime::from_unix_timestamp(600).unwrap();
+        assert_eq!(st.wallet().unbuildable_tip(now), None, "an honest wallet at its tip builds");
+
+        // The lie: a tip 3,000 blocks on. The pass that would fetch them fails; the tip stays.
+        let lie = real_tip + 3_000;
+        st.wallet_mut().update_chain_tip(lie).unwrap();
+        let db = st.wallet();
+        assert_eq!(db.chain_height().unwrap(), Some(lie));
+        assert_eq!(db.max_scanned_height(), Some(real_tip));
+        assert_eq!(db.implausible_tip_time(now), None, "the scanned blocks are the real ones");
+        let (target, anchor) = db.get_target_and_anchor_heights(ConfirmationsPolicy::MIN.trusted()).unwrap().unwrap();
+        assert_eq!(target, TargetHeight::from(lie + 1), "the target is the server's");
+        assert!(anchor >= h_complete && anchor <= real_tip, "the anchor is a real checkpoint: {anchor:?}");
+
+        // What the caller is told.
+        assert_eq!(
+            db.unbuildable_tip(now),
+            Some(UnbuildableTip::NotScanned { chain_tip: lie, scanned_to: Some(real_tip) })
+        );
+
+        // And what happens to a caller that does not ask: the note is spendable, and the
+        // transaction is built for the server's height.
+        let to = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[0xf6; 32]));
+        let request =
+            TransactionRequest::new(vec![Payment::without_memo(to.to_zcash_address(&network), zat(200_000))]).unwrap();
+        let change = single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Sapling);
+        let proposal = st
+            .propose_transfer(account.id(), &GreedyInputSelector::new(), &change, request, ConfirmationsPolicy::MIN)
+            .expect("the note in the completed subtree is spendable under the unscanned tip");
+        let txids = st
+            .create_proposed_transactions::<Infallible, _, Infallible, _>(account.usk(), OvkPolicy::Sender, &proposal)
+            .expect("the engine builds on the tip it was given");
+        let built = st.wallet().tx_table.get(&txids[0]).cloned().unwrap();
+        let delta = zcash_primitives::transaction::builder::default_tx_expiry_delta(
+            zcash_protocol::consensus::BranchId::for_height(&network, lie + 1),
+        );
+        assert_eq!(built.target_height().map(BlockHeight::from), Some(lie + 1));
+        assert_eq!(built.expiry_height(), Some(lie + 1 + delta), "3,000 blocks above anything the real chain can refuse it at");
+        // (Having built does not change the answer.)
+        assert!(matches!(st.wallet().unbuildable_tip(now), Some(UnbuildableTip::NotScanned { .. })));
+
+        // An honest server's tip drops the one that was only named (SYNC-1): built on again.
+        st.wallet_mut().update_chain_tip(real_tip).unwrap();
+        assert_eq!(st.wallet().unbuildable_tip(now), None);
+    }
+}
+
 /// Audit 2026-11-14, M2: the expiry rule of a transaction the wallet built also waits for the
 /// wall clock, over data a build before this one stored (the funded golden fixture: its
 /// unmined send was stored by the live build, with its creation time and target height).

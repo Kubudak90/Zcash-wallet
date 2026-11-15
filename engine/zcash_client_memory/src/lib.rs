@@ -33,7 +33,7 @@ pub use types::{
     Account, AccountId, EXPIRY_TIP_SPAN_BLOCKS, ImplausibleTipTime, MemoryWalletDb, ReceivedNote,
     ReceivedNoteTable, ReceivedTransparentOutput, ScanQueueObserver, ScanQueueSize, SentNoteTable,
     SentOutput, SentOutputId, TIP_SPAN_MIN_BLOCKS, TIP_TIME_AHEAD_SECS, TransactionEntry,
-    TransactionTable, TransparentOutputs, WallClock,
+    TransactionTable, TransparentOutputs, UnbuildableTip, WallClock,
 };
 pub(crate) use types::*;
 
