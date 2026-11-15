@@ -10,7 +10,7 @@ d96470b7d4dfca2679dc14cb91857019b1f7957e9230ba74adb27ed0d0875dc0  ./webzjs-keys/
 ab01d522953252ac38bfebedf17a2049db7aca39804b860e11ecc8b67156235b  ./webzjs-wallet/snippets/wasm_thread-8ee53d0673203880/src/wasm32/js/module_worker_start.js
 8a1b206907df127c5477d4ae4d78799a5bae18ca31b6b386fe835a0bb7fe55e7  ./webzjs-wallet/snippets/wasm_thread-8ee53d0673203880/src/wasm32/js/module_workers_polyfill.min.js
 8734a73a2e907697cafea5b69ab331c494de999f19497aeed5b5dca4cb36fa81  ./webzjs-wallet/snippets/wasm_thread-8ee53d0673203880/src/wasm32/js/web_worker_module.bundler.js
-9efe360d9ec5e5cbea4d01f62029bd0e22fa0646f0c942554a597f7e67d90057  ./webzjs-wallet/webzjs_wallet.d.ts
-efb9662624b18ea4af3bc3271063c7862cbc9754b5dfe28fef4af0f5ee95e821  ./webzjs-wallet/webzjs_wallet.js
-699f1701005ac3dffd96c8c14c38b6d0a1306e622fa0f88a04688d0f937d198a  ./webzjs-wallet/webzjs_wallet_bg.wasm
-10d123c9d4ac12385e775d0dbd2d4f0c0dad1fbe62d413cbebe5c6b54bcb9e0e  ./webzjs-wallet/webzjs_wallet_bg.wasm.d.ts
+60bf9ed4b1d869ad093a1358ebde37e86dba85de2fc14f4495a67bf27503634f  ./webzjs-wallet/webzjs_wallet.d.ts
+91d43fb1c69bdc8d5869351eb8384f77d80e1c1bb9cb92542ff794d1963de138  ./webzjs-wallet/webzjs_wallet.js
+47004a1cb2601fa9a3cefc7e03497b97c7498099f015ad75053f483a288c5d53  ./webzjs-wallet/webzjs_wallet_bg.wasm
+998feb5cb88ea5c5fc6fbb06504434435385524f7a4bdcceacf50937182091ce  ./webzjs-wallet/webzjs_wallet_bg.wasm.d.ts
