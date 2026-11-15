@@ -1699,9 +1699,10 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             // not stored yet count: an outpoint reported again is not counted twice, and
             // outputs stored before (by an older build, or in an earlier pass) never make an
             // honest output fail (reviewer R1). A refusal rolls this output back and fails the
-            // pass's `refresh_utxos`, with code ServerDataRefused: the outputs of the response
-            // stored before this one are each possible, and nothing the wallet held changed
-            // for the worse, so it is the server's answer that is wrong, not the wallet.
+            // pass's `refresh_utxos`, with code ServerDataRefused: it is the server's answer
+            // that is wrong, not the wallet. (The outputs of the response before this one stay
+            // stored, each a possible amount and together at most MAX_MONEY, as any output a
+            // server reports does; the summary goes on working.)
             if is_new {
                 let total = db
                     .utxo_response_totals

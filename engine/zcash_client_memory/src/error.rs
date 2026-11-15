@@ -103,15 +103,20 @@ pub enum Error {
     /// without a code), and never for what a server sends: that is [`Self::ServerDataRefused`].
     #[error("ValueOutOfRange: {0}")]
     ValueOutOfRange(String),
-    /// Something the server sent in this pass that no valid chain can hold, refused before
-    /// any of it was stored (review of the audit fixes, item 3): a note above MAX_MONEY in a
-    /// compact block or a fetched transaction (M8), one transaction's transparent outputs or
-    /// one UTXO response summing above MAX_MONEY (M3). Code `ServerDataRefused`.
+    /// Something the server sent in this pass that no valid chain can hold, refused instead
+    /// of stored (review of the audit fixes, item 3): a note above MAX_MONEY in a compact
+    /// block or a fetched transaction (M8), one transaction's transparent outputs or one UTXO
+    /// response summing above MAX_MONEY (M3). Code `ServerDataRefused`.
     ///
-    /// The stored wallet is exactly as it was before the pass, so there is nothing to repair:
-    /// the app must NOT offer the repair rescan for this code (a server could otherwise send
-    /// one impossible amount to a healthy wallet and talk its user into wiping good state and
+    /// Nothing impossible entered the wallet, so there is nothing for a repair to cure: the
+    /// app must NOT offer the repair rescan for this code (a server could otherwise send one
+    /// impossible amount to a healthy wallet and talk its user into wiping good state and
     /// rescanning against that same server). It is a failed pass whose cure is another server.
+    ///
+    /// What is stored: for a block or a fetched transaction, nothing of it (the write is rolled
+    /// back). For a UTXO response, not the output that crosses MAX_MONEY nor any after it; the
+    /// outputs before it are stored, each a possible amount, as any output a server reports is
+    /// (the wallet cannot check one against the chain). The summary goes on working.
     #[error("ServerDataRefused: {0}")]
     ServerDataRefused(String),
     /// A note commitment tree conflicts with what the server reports (audit 2026-11-14, M9).
