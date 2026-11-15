@@ -267,6 +267,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             wall_clock: self.wall_clock.clone(),
             tip_ceiling: self.tip_ceiling,
             tip_deferred: self.tip_deferred,
+            chain_floor: self.chain_floor,
         }
     }
 
@@ -1791,6 +1792,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         let zip318 = self.pool_migration_params(&self.params);
         #[cfg(feature = "orchard")]
         let chain_tip = self.chain_tip_height();
+        // Audit 2026-11-14, M2: nothing that leaves an earlier send able to be mined with it.
+        self.check_resolves_earlier_sends(transactions)?;
         self.transactionally(|db| {
             for sent_tx in transactions {
                 #[cfg_attr(not(feature = "orchard"), allow(unused_variables))]

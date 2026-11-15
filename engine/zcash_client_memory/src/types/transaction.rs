@@ -234,7 +234,7 @@ impl TransactionEntry {
     /// for a ZIP 318 canonical crossing, whose expiry is 30 to 60 days away, a quarter more
     /// than that.
     ///
-    /// # Where this wait is too short (the residual of M2; open, the mechanism is not decided)
+    /// # Where this wait is too short (the residual of M2, which the conflict rule covers)
     ///
     /// The wait is right when the tip the transaction was built on was at most
     /// `EXPIRY_TIP_SPAN_BLOCKS` above the real one, and with its margins (a quarter, half an
@@ -253,11 +253,12 @@ impl TransactionEntry {
     ///   (`MemoryWalletDb::set_tip_ceiling`), some thousands of blocks.
     ///
     /// In those cases a payment the server withheld can still be mined after the wallet has
-    /// let its user pay again: the audit's M2, with the precondition that the wallet was
-    /// offline for hours, or has only this server's word for its blocks' times, before the
-    /// payment. The constants here are deliberately unchanged until the mechanism is chosen
-    /// (a longer wait costs every honest user whose payment was dropped hours of locked
-    /// funds).
+    /// shown it as expired and offered its inputs again. That no longer makes a double payment:
+    /// every payment after it must spend something of it (`earlier_sends.rs`,
+    /// `MemoryWalletDb::unresolved_sends`), so the chain mines at most one of the two. The
+    /// constants here are unchanged; what the conflict rule would allow for them is an owner's
+    /// decision (a shorter wait shows a dropped payment as expired sooner, a longer one locks
+    /// an honest user's funds longer).
     pub fn expiry_wait<P: consensus::Parameters>(&self, params: &P) -> Option<time::Duration> {
         let expiry = self.expiry_height.filter(|e| u32::from(*e) != 0)?;
         // A transaction the wallet built has its target height; the height it was first
@@ -281,7 +282,8 @@ impl TransactionEntry {
 ///
 /// Not a bound for a wallet whose last real block is older (it was offline), or whose block
 /// times are a server's inventions: see the residual described at
-/// [`TransactionEntry::expiry_wait`]. Unchanged on purpose until that is decided.
+/// [`TransactionEntry::expiry_wait`], which the conflict rule (`earlier_sends.rs`) keeps from
+/// becoming a double payment. Unchanged.
 pub const EXPIRY_TIP_SPAN_BLOCKS: u32 = 600;
 
 /// Added to the wall-clock wait of the expiry rule, in seconds: blocks that come late.

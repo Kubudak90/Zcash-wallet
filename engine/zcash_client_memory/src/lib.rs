@@ -7,6 +7,7 @@
 
 mod block_source;
 mod db_ops;
+mod earlier_sends;
 mod error;
 mod input_source;
 mod ll;
@@ -27,6 +28,7 @@ mod wallet_write;
 
 pub use block_source::*;
 pub use serialization::FORMAT_VERSION;
+pub use earlier_sends::UnresolvedSend;
 pub use error::{Error, is_tree_conflict};
 pub use wallet_write::RescanReset;
 pub use types::{
