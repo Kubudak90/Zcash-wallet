@@ -361,6 +361,9 @@ export const en = {
     'Nothing was sent: the transaction was prepared on a chain that is ahead of the network’s, so it would have stayed valid far longer than it should. Try again; a new one is built.',
   'send.refused.serverNotAnswering':
     'Nothing was sent: the server stopped answering just before the transaction was to go out. Try again; if it happens again, choose another server you trust in Settings.',
+  // Audit 2026-11-14, M2, the conflict rule (patches/webzjs/0008).
+  'send.refused.earlierSendUnresolved':
+    'Nothing was sent: an earlier payment that shows as expired could still go through. To make sure only one of the two can, this payment has to use some of the same funds, and it cannot right now: they may be waiting for your last payment to confirm, or be too few for this amount. Try again in a few minutes, or with a smaller amount.',
   // Review of the audit fixes (one block): a wallet that has not scanned up to its chain tip,
   // and a sync pass whose server sent what no chain contains (never a reason to repair).
   'send.refused.stillSyncing':

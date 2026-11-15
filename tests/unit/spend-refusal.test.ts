@@ -64,7 +64,18 @@ const TIP_NOT_SCANNED = refusal(
   'TipNotScanned: Not building yet: the wallet has scanned up to block 3600000, and the chain tip it was told is 3603000. A transaction is built only once the wallet has scanned up to its chain tip. Nothing was built or sent; wait for the sync to finish and try again. If the sync does not get there, the server is not delivering the blocks it reports: try another server.',
   { code: 'TipNotScanned', wallet_tip: 3_603_000, scanned_to: 3_600_000 },
 );
+// Audit 2026-11-14, M2, the conflict rule (patches/webzjs/0008): from pczt_create with the
+// expiry height; from pczt_send as the wallet database's coded error, without numbers.
+const EARLIER_SEND_UNRESOLVED = refusal(
+  'EarlierSendUnresolved: Not building: an earlier payment of this wallet that shows as expired can still be mined, up to block 3546941, and this payment cannot spend any of its funds now (they are waiting for a payment to confirm, or are too few for this amount). Without that both could be mined. Nothing was built or sent; try again in a few minutes, or with a smaller amount.',
+  { code: 'EarlierSendUnresolved', expiry_height: 3_546_941 },
+);
+const EARLIER_SEND_UNRESOLVED_STORE = refusal(
+  'EarlierSendUnresolved: an earlier payment of this wallet (9268274095c7e32495e5549277115bf4d436bd745646fe7362d7efb558a4e2da), shown as expired, can still be mined up to height 3546941, and this transaction spends none of its funds, so both could be mined. Nothing was stored or sent.',
+  { code: 'EarlierSendUnresolved' },
+);
 const M2_REFUSALS: [Error, SpendRefusal['reason']][] = [
+  [EARLIER_SEND_UNRESOLVED, 'earlierSendUnresolved'],
   [WALLET_TIP_AHEAD, 'walletTipAhead'],
   [TIP_NOT_SCANNED, 'stillSyncing'],
   [TIP_ABOVE_CLOCK, 'tipAboveClock'],
@@ -153,6 +164,25 @@ describe('the refusals of audit 2026-11-14, M2 and INFO-1', () => {
       // The banner for a server ahead of the clock says it too, and that nothing is lost.
       expect(t('network.serverAhead')).toMatch(lang === 'tr' ? /cihazının saatini kontrol et/ : /check your device clock/);
       expect(t('network.serverAhead')).toMatch(lang === 'tr' ? /Hiçbir şey kaybolmaz/ : /Nothing is lost/);
+    }
+  });
+});
+
+// The conflict rule (patches/webzjs/0008): the wallet database's own refusal reaches pczt_send's
+// caller with its code (and no numbers); it was raised before anything was stored.
+describe('EarlierSendUnresolved', () => {
+  it('is a refusal from the store as well, by its code only', () => {
+    expect(refusalOf(sendError(EARLIER_SEND_UNRESOLVED_STORE))).toEqual({ reason: 'earlierSendUnresolved' });
+    const textOnly = new Error(EARLIER_SEND_UNRESOLVED_STORE.message);
+    expect(sendError(textOnly)).toBe(textOnly);
+  });
+
+  it('says what to try in both languages', () => {
+    for (const lang of ['en', 'tr'] as Lang[]) {
+      const t = (key: Parameters<typeof translate>[1], vars?: Parameters<typeof translate>[2]) => translate(lang, key, vars);
+      const line = refusalText({ reason: 'earlierSendUnresolved' }, t, lang);
+      expect(line).toMatch(lang === 'tr' ? /daha küçük bir tutarla/ : /smaller amount/);
+      expect(line).toMatch(lang === 'tr' ? /Birkaç dakika sonra/ : /in a few minutes/);
     }
   });
 });

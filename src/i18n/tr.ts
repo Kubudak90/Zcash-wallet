@@ -362,6 +362,9 @@ export const tr: Record<MessageKey, string> = {
     'Hiçbir şey gönderilmedi: işlem, ağın ilerisindeki bir zincire göre hazırlanmıştı; bu yüzden olması gerekenden çok daha uzun süre geçerli kalacaktı. Tekrar dene; yeni bir işlem oluşturulur.',
   'send.refused.serverNotAnswering':
     'Hiçbir şey gönderilmedi: sunucu, işlem gönderilmeden hemen önce yanıt vermeyi bıraktı. Tekrar dene; yine olursa Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  // Denetim 2026-11-14, M2, çakışma kuralı (patches/webzjs/0008).
+  'send.refused.earlierSendUnresolved':
+    'Hiçbir şey gönderilmedi: süresi dolmuş görünen önceki bir ödeme hâlâ gerçekleşebilir. İkisinden yalnızca birinin gerçekleşebilmesi için bu ödemenin aynı paranın bir kısmını kullanması gerekiyor ve şu an kullanamıyor: o para son ödemenin onaylanmasını bekliyor olabilir ya da bu tutar için yetersiz kalabilir. Birkaç dakika sonra ya da daha küçük bir tutarla tekrar dene.',
   // Denetim düzeltmelerinin incelemesi (tek blok): zincirin ucuna kadar taramamış cüzdan ve
   // sunucunun hiçbir zincirde bulunmayan veri gönderdiği eşitleme (asla onarım gerekçesi değil).
   'send.refused.stillSyncing':

@@ -59,6 +59,8 @@ export function refusalText(refusal: SpendRefusal, t: Translate, lang: Lang): st
       return t('send.refused.expiryTooFar');
     case 'serverNotAnswering':
       return t('send.refused.serverNotAnswering');
+    case 'earlierSendUnresolved':
+      return t('send.refused.earlierSendUnresolved');
   }
 }
 

@@ -107,6 +107,13 @@ declare module '@chainsafe/webzjs-wallet' {
      * (`code` "TipAboveClock"). undefined, null or 0 removes it. Not saved.
      */
     set_tip_ceiling(height?: number | null): void;
+    /**
+     * patches/webzjs/0008 (audit 2026-11-14, M2): a height the real chain has surely reached by
+     * the device's clock. While an earlier payment shown as expired has its expiry height above
+     * it, every new payment spends something of that payment (or is refused with `code`
+     * "EarlierSendUnresolved"). undefined, null or 0 removes it. Not saved.
+     */
+    set_chain_floor(height?: number | null): void;
     get_wallet_summary(): Promise<WalletSummary | undefined>;
     /**
      * patches/webzjs/0005 (audit 2026-11-14, M1.2): every account id with its UFVK, encoded for

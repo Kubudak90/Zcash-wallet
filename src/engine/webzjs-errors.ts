@@ -43,7 +43,7 @@ export function openError(e: unknown): unknown {
  * properties. All are raised before anything is stored or broadcast.
  */
 const REFUSAL =
-  /^(UpgradePending|PcztWrongBranch|PcztExpired|WalletTipAhead|TipNotScanned|TipAboveClock|TipTimeImplausible|PcztExpiryTooFar|TipReadTimeout): /;
+  /^(UpgradePending|PcztWrongBranch|PcztExpired|WalletTipAhead|TipNotScanned|TipAboveClock|TipTimeImplausible|PcztExpiryTooFar|TipReadTimeout|EarlierSendUnresolved): /;
 /** The numbers of UpgradePending in its text, for an Error that lost its properties on the way. */
 const UPGRADE_PENDING = /^UpgradePending: Network upgrade at height (\d+) in (\d+) blocks/;
 /**
@@ -106,6 +106,11 @@ function refusal(e: unknown, message: string, trustText: boolean): SpendRefusedE
     // Audit 2026-11-14, INFO-1: the server did not report its tip while pczt_send held the database.
     case 'TipReadTimeout':
       return new SpendRefusedError({ reason: 'serverNotAnswering' }, { cause: e });
+    // Audit 2026-11-14, M2, the conflict rule (patches/webzjs/0008): an earlier payment shown as
+    // expired may still be mined, and this one cannot spend anything of it right now (from
+    // pczt_create before anything is built; from pczt_send before anything is stored).
+    case 'EarlierSendUnresolved':
+      return new SpendRefusedError({ reason: 'earlierSendUnresolved' }, { cause: e });
     default:
       return null;
   }
