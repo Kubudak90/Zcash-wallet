@@ -314,7 +314,7 @@ function idbDelete(page: Page, key: string): Promise<void> {
 }
 
 const V1_NOTICE =
-  'Celari updated how this wallet’s recovery phrase is stored. You see this once, only if the wallet was created with Celari before 31 October 2026 and has not been opened since. If you have opened this wallet in this browser after 31 October 2026, someone may have replaced it: compare the Receive address with one you used before, or remove the wallet and restore it from your own recovery phrase.';
+  'Celari updated how this wallet’s recovery phrase is stored. You see this once, only if the wallet was created with Celari on or before 31 October 2026 and has not been opened since. If you have opened this wallet in this browser after 31 October 2026, someone may have replaced it: compare the Receive address with one you used before, or remove the wallet and restore it from your own recovery phrase.';
 const MISMATCH =
   'The wallet data saved in this browser does not belong together: it was replaced, maybe by someone else. Nothing was opened or changed. Remove the wallet from this browser and restore it from your own recovery phrase.';
 
