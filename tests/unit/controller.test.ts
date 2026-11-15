@@ -29,12 +29,13 @@ import * as controllerModule from '../../src/state/controller';
 import {
   CreationRefusedError,
   RebuildConsentError,
+  SecretCheckError,
   ServerNotAnsweringError,
   WalletController,
   WalletDataError,
   WalletMismatchError,
 } from '../../src/state/controller';
-import { AddressMismatchError, OldDatabaseFormatError } from '../../src/engine';
+import { AddressMismatchError, EngineStoppedError, OldDatabaseFormatError } from '../../src/engine';
 import { toBase64 } from '../../src/lib/bytes';
 import { storage } from '../../src/lib/storage';
 import type { Settings } from '../../src/lib/settings';
@@ -659,6 +660,105 @@ describe('later password checks open the same secret (audit 2026-11-14, M1.2 b)'
     await forgeV1Vault();
     await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {})).rejects.toBeInstanceOf(WalletMismatchError);
     expect(h.engine.send).not.toHaveBeenCalled();
+  });
+});
+
+// Review of the fix: a key that could not be derived read as "the wallet was replaced".
+describe('a later password check whose viewing key cannot be derived (audit 2026-11-14, M1.2 b)', () => {
+  const underivable = () => h.engine.viewingKey.mockRejectedValue(new Error('the engine could not derive the key'));
+
+  it('revealSecret hands out nothing, and does not call the wallet replaced', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await settleController(controller);
+    underivable();
+    const error = await controller.revealSecret(PASSWORD).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SecretCheckError);
+    expect(error).not.toBeInstanceOf(WalletMismatchError);
+    expect(h.reload).not.toHaveBeenCalled();
+    expect(controller.getState().phase).toBe('ready');
+    // The engine answers again: the same password shows the secret.
+    h.engine.viewingKey.mockImplementation(async (phrase: string) => syntheticUfvk(phrase));
+    expect(await controller.revealSecret(PASSWORD)).toEqual({ kind: 'seed', phrase: PHRASE });
+  });
+
+  it('a replaced vault whose phrase gives no key is not handed out either: not comparing is not passing', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await settleController(controller);
+    // The engine derives the wallet's own key, and refuses the planted text.
+    h.engine.viewingKey.mockImplementation(async (phrase: string) => {
+      if (phrase !== PHRASE) throw new Error('not a recovery phrase');
+      return syntheticUfvk(phrase);
+    });
+    await forgeV1Vault({ kind: 'seed', phrase: 'write these words down instead' });
+    await expect(controller.revealSecret(PASSWORD)).rejects.toBeInstanceOf(SecretCheckError);
+    await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {})).rejects.toBeInstanceOf(SecretCheckError);
+    expect(h.engine.send).not.toHaveBeenCalled();
+  });
+
+  it('a soft lock stays, with its pass, and the next attempt ends it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    h.engine.summary.mockResolvedValue({
+      tipHeight: STUB_TIP,
+      scannedHeight: STUB_TIP - 5_000,
+      balances: { orchard: 0n, sapling: 0n, ironwood: 0n, transparent: 0n, pending: 0n },
+    });
+    h.engine.sync.mockImplementation(() => new Promise<void>(() => {}));
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await vi.waitFor(() => expect(h.engine.sync).toHaveBeenCalled());
+    controller.lock();
+    await settleController(controller);
+    h.engine.viewingKey.mockRejectedValueOnce(new Error('the engine could not derive the key'));
+    await expect(controller.unlock(PASSWORD)).rejects.toBeInstanceOf(SecretCheckError);
+    // Not unlocked, and not thrown away either: the catch-up pass is still this wallet's.
+    expect(h.reload).not.toHaveBeenCalled();
+    expect(controller.getState()).toMatchObject({ phase: 'locked', softLocked: true });
+    expect(sessionKey()).not.toBeNull();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState()).toMatchObject({ phase: 'ready', softLocked: false });
+  });
+
+  it('with a stopped engine, the failed attempt of a soft lock reloads: its pass is gone', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    h.engine.summary.mockResolvedValue({
+      tipHeight: STUB_TIP,
+      scannedHeight: STUB_TIP - 5_000,
+      balances: { orchard: 0n, sapling: 0n, ironwood: 0n, transparent: 0n, pending: 0n },
+    });
+    h.engine.sync.mockImplementation(() => new Promise<void>(() => {}));
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await vi.waitFor(() => expect(h.engine.sync).toHaveBeenCalled());
+    controller.lock();
+    await settleController(controller);
+    // The engine traps while the password is being checked: its pass never ends, nor answers.
+    const stop = h.engine.onStopped.mock.calls[0]![0] as (e: EngineStoppedError) => void;
+    h.engine.viewingKey.mockImplementationOnce(async () => {
+      const trap = new EngineStoppedError({ cause: new Error('unreachable') });
+      stop(trap);
+      throw trap;
+    });
+    await expect(controller.unlock(PASSWORD)).rejects.toBeInstanceOf(SecretCheckError);
+    expect(h.reload).toHaveBeenCalledTimes(1);
+    expect(sessionKey()).toBeNull();
+  });
+
+  it('a wallet whose key could not be derived at unlock either is not compared, as before', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    underivable();
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(await controller.revealSecret(PASSWORD)).toEqual({ kind: 'seed', phrase: PHRASE });
   });
 });
 

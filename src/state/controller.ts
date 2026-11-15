@@ -268,6 +268,19 @@ export class WalletMismatchError extends Error {
 }
 
 /**
+ * A password check after unlock opened a secret whose viewing key could not be derived, so it
+ * could not be compared with the one this session opened (isBoundSecret). Neither a wrong
+ * password nor a replaced wallet: nothing was handed out, signed, unlocked or changed, and
+ * trying again (or reloading) may do.
+ */
+export class SecretCheckError extends Error {
+  constructor() {
+    super('the wallet could not be checked against the one this session opened; nothing was shown or changed. Try again, or reload the page');
+    this.name = 'SecretCheckError';
+  }
+}
+
+/**
  * Unlocking would rebuild the wallet database from the secret of a version 1 vault: the database
  * is missing ('missing') or in an older engine's format ('oldFormat'). Asked first (audit
  * 2026-11-14, M1.3): unlock(password, { rebuild: true }) goes on, rescanning from `birthday`.
@@ -849,6 +862,17 @@ export class WalletController {
    * Whether `secret`, opened by a password check after unlock, is the one unlock opened (audit
    * 2026-11-14, M1.2, part b): a vault replaced since, sealed under the session's database key,
    * opens with the same password. Without a key kept at unlock nothing can be compared.
+   *
+   * When this secret's key cannot be derived, SecretCheckError is thrown: neither "the same" nor
+   * "another". Not the same, the way unlock goes on without a key it cannot derive: a key was
+   * derived for this wallet at unlock, in this session, so a secret that now gives none is either
+   * an engine that has broken since or another secret, and taking it as the same would hand out
+   * (revealSecret) or sign with whatever a replaced vault holds as long as the engine cannot
+   * derive a key from it; a planted text shown as the recovery phrase is one the user writes
+   * down. Not another either, as it read before: a failed derivation is no evidence of a swap,
+   * and "replaced" made a soft lock reload and throw away its catch-up pass for a wallet that
+   * may be fine. So nothing comes out and nothing is given up; the caller's own failure
+   * handling applies (unlockSoft stays locked).
    */
   private async isBoundSecret(secret: Secret): Promise<boolean> {
     if (this.boundKey === null) {
@@ -856,8 +880,9 @@ export class WalletController {
       return true;
     }
     const ufvk = await this.secretViewingKey(secret);
+    if (ufvk === null) throw new SecretCheckError();
     // The same items on both sides: each is the secret's own key, so none may be missing.
-    return ufvk !== null && sameViewingKey(this.boundKey, ufvk) === 'match';
+    return sameViewingKey(this.boundKey, ufvk) === 'match';
   }
 
   /**
@@ -929,14 +954,16 @@ export class WalletController {
       // replaced during the soft lock keeps the salt, so it is compared with the secret this
       // session opened; another one reloads to the lock screen, where unlock() checks it in full
       // (reviewer D4-R2).
+      // One whose key cannot be derived is not compared (SecretCheckError): the soft lock stays.
       const { secret } = await unlockVault(record, password, this.writeVersion);
       if (!(await this.isBoundSecret(secret))) {
         this.walletGone();
         throw new WalletMismatchError();
       }
     } catch (e) {
-      // The pass ended during the attempt, and its reload waited for it.
-      if (!(e instanceof WalletMismatchError) && !this.syncing) this.reloadLocked();
+      // The pass ended during the attempt, and its reload waited for it. So did the reload of an
+      // engine that stopped meanwhile (engineStopped): its pass is gone, though it never ends.
+      if (!(e instanceof WalletMismatchError) && (!this.syncing || this.stopped)) this.reloadLocked();
       throw e;
     } finally {
       this.unlocking = false;
@@ -1100,7 +1127,8 @@ export class WalletController {
       throw new Error('the wallet was removed or replaced in another tab');
     }
     // Never stores an upgrade (only unlock() does, after its checks), and never hands out a
-    // secret other than the one this session opened (audit 2026-11-14, M1.2, part b).
+    // secret other than the one this session opened (audit 2026-11-14, M1.2, part b), nor one
+    // that could not be compared with it (SecretCheckError).
     const { secret } = await unlockVault(record!, password, this.writeVersion);
     if (!(await this.isBoundSecret(secret))) throw new WalletMismatchError();
     return secret;
