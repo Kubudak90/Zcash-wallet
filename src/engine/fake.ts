@@ -201,6 +201,11 @@ export interface FakeKnobs {
    * rows are not the account's own (audit 2026-11-14, M1): AddressMismatchError.
    */
   addressMismatch?: boolean;
+  /**
+   * Keep addSeedAccount() and addViewAccount() from answering until this is cleared, like a
+   * server that holds the request for the birthday's tree state open while a wallet is created.
+   */
+  holdAccount?: boolean;
   /** Set by the fake: the last value setHistoryEnhancement() received (undefined: never called). */
   historyEnhancement?: boolean;
   /** Set by the fake: the txids rebroadcast() was called with, in order. */
@@ -478,10 +483,12 @@ export class FakeEngine implements ZcashEngine {
   }
 
   async addSeedAccount(phrase: string, birthday: number): Promise<number> {
+    while (knobs().holdAccount) await sleep(50);
     return this.add('seed', phrase, birthday);
   }
 
   async addViewAccount(ufvk: string, birthday: number): Promise<number> {
+    while (knobs().holdAccount) await sleep(50);
     return this.add('view', ufvk, birthday);
   }
 

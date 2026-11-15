@@ -27,6 +27,7 @@ vi.mock('../../src/engine', async (importOriginal) =>
 
 import * as controllerModule from '../../src/state/controller';
 import {
+  CreationRefusedError,
   RebuildConsentError,
   ServerNotAnsweringError,
   WalletController,
@@ -238,6 +239,86 @@ describe('the birthday sealed with the secret (audit 2026-11-14, L4.4)', () => {
     await controller.unlock(PASSWORD);
     expect(h.engine.addSeedAccount).toHaveBeenCalledWith(PHRASE, 3_400_000);
   });
+});
+
+// Review of the L10 fix: the setup screens' idle return could show Welcome while createWallet
+// was in flight, and a second flow then interleaved with the first.
+describe('one wallet is created at a time (audit 2026-11-14, L10)', () => {
+  const OTHER_PHRASE = 'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong';
+  const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+
+  /** An engine that remembers the account it holds, and exports it: a database is its wallet's or it is not. */
+  function statefulEngine() {
+    let held: string | null = null;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    h.engine.open.mockImplementation(async () => {
+      held = null;
+      return null;
+    });
+    // The first account waits on the server (the tree state at the birthday); later ones do not.
+    h.engine.addSeedAccount.mockImplementationOnce(async (phrase: string) => {
+      await gate;
+      held = phrase;
+      return 0;
+    });
+    h.engine.addSeedAccount.mockImplementation(async (phrase: string) => {
+      held = phrase;
+      return 0;
+    });
+    h.engine.exportDb.mockImplementation(async () => new TextEncoder().encode(`database of ${held}`));
+    return { release };
+  }
+
+  it('refuses a second creation while one runs; the first stores its own wallet and keeps the tab lock', async () => {
+    const { release } = statefulEngine();
+    await controller.boot();
+    const first = controller.createWallet({ kind: 'seed', phrase: PHRASE }, STUB_TIP - 10, 'the first password');
+    await vi.waitFor(() => expect(h.engine.addSeedAccount).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+    // Welcome showed meanwhile, and another flow reached its Finish.
+    await expect(
+      controller.createWallet({ kind: 'seed', phrase: OTHER_PHRASE }, STUB_TIP - 10, 'the second password'),
+    ).rejects.toBeInstanceOf(CreationRefusedError);
+    expect(writes).toEqual([]);
+    expect(h.engine.open).toHaveBeenCalledTimes(1);
+    release();
+    await first;
+
+    expect(writes).toEqual(['saveWallet']);
+    expect(controller.getState().phase).toBe('ready');
+    // The session's tab lock is still held: nothing released it under the open wallet.
+    expect(h.locks.held).toBe(true);
+    // Vault #1 holds secret #1, and the database stored with it is wallet #1's.
+    const { secret, key } = await unlockVault(memory.get('vault') as VaultRecord, 'the first password');
+    expect(secret).toMatchObject({ kind: 'seed', phrase: PHRASE });
+    expect(text(await decryptDb(key, memory.get('db') as EncryptedBlob))).toBe(`database of ${PHRASE}`);
+  }, 20_000);
+
+  it('a creation that failed lets the next one start', async () => {
+    await controller.boot();
+    h.engine.addSeedAccount.mockRejectedValueOnce(new Error('the server did not answer'));
+    await expect(controller.createWallet({ kind: 'seed', phrase: PHRASE }, STUB_TIP - 10, PASSWORD)).rejects.toThrow('did not answer');
+    expect(h.locks.held).toBe(false);
+    await controller.createWallet({ kind: 'seed', phrase: PHRASE }, STUB_TIP - 10, PASSWORD);
+    expect(controller.getState().phase).toBe('ready');
+    expect(writes).toEqual(['saveWallet']);
+  }, 20_000);
+
+  it('refuses to create a wallet over the one that is open, and leaves its engine and tab lock alone', async () => {
+    await controller.boot();
+    await controller.createWallet({ kind: 'seed', phrase: PHRASE }, STUB_TIP - 10, PASSWORD);
+    await settleController(controller);
+    writes.length = 0;
+    // A flow left behind reaches its Finish after the first one ended.
+    await expect(
+      controller.createWallet({ kind: 'seed', phrase: OTHER_PHRASE }, STUB_TIP - 10, 'the second password'),
+    ).rejects.toBeInstanceOf(CreationRefusedError);
+    // The engine still holds the open wallet (open(null) would have emptied it), and the lock is held.
+    expect(h.engine.open).toHaveBeenCalledTimes(1);
+    expect(h.locks.held).toBe(true);
+    expect(writes).toEqual([]);
+    expect(controller.getState().phase).toBe('ready');
+  }, 20_000);
 });
 
 describe('a wallet the engine cannot summarise (audit 2026-11-14, M3)', () => {

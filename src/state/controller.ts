@@ -294,6 +294,17 @@ export class RepairConsentError extends Error {
   }
 }
 
+/**
+ * createWallet() did not start: another wallet is being created on this page, or one is open
+ * or stored already. Nothing was opened, stored or changed.
+ */
+export class CreationRefusedError extends Error {
+  constructor(why: string) {
+    super(`the wallet was not created: ${why}; nothing was changed`);
+    this.name = 'CreationRefusedError';
+  }
+}
+
 /** repairWallet() did not start: the wallet is not in a state to be repaired. Nothing was changed. */
 export class RepairRefusedError extends Error {
   constructor(why: string) {
@@ -397,6 +408,8 @@ export class WalletController {
   private softLockTimer: ReturnType<typeof setTimeout> | null = null;
   /** A password is being checked during a soft lock; the reload waits for it. */
   private unlocking = false;
+  /** createWallet() is under way: a second one is refused until it has ended. */
+  private creating = false;
   private syncing = false;
   /** Settles when the running pass has ended (syncLoop); settled while none runs. */
   private passEnded: Promise<void> = Promise.resolve();
@@ -543,8 +556,31 @@ export class WalletController {
    * Creates (or restores) a wallet and stores it. Throws OtherTabError while another page
    * has a wallet open, and storage's WalletExistsError when another page stored one since
    * this page showed onboarding; neither writes anything.
+   *
+   * One at a time, and only from onboarding (CreationRefusedError; audit 2026-11-14, L10, review
+   * of the fix). The engine holds one database: a second call while the first waits (for the
+   * password's key, or for a server) would open an empty one under it, the first would then
+   * export and store the second wallet's database with its own vault, and whichever failed
+   * would give back the tab lock the other's session relies on. After one has ended, a call
+   * left over from another flow would empty the open wallet's engine the same way, and the next
+   * save would write that over the stored database.
    */
   async createWallet(secret: Secret, birthday: number, password: string): Promise<void> {
+    // Checked and set before the first await, so two calls in the same tick cannot both pass.
+    if (this.creating) throw new CreationRefusedError('another wallet is being created');
+    if (this.key !== null || this.state.phase !== 'welcome') {
+      throw new CreationRefusedError('a wallet is already open or stored in this browser');
+    }
+    this.creating = true;
+    try {
+      await this.storeNewWallet(secret, birthday, password);
+    } finally {
+      this.creating = false;
+    }
+  }
+
+  /** createWallet(), once it is the only one running. */
+  private async storeNewWallet(secret: Secret, birthday: number, password: string): Promise<void> {
     await this.takeTabLock();
     let record: VaultRecord;
     let key: DbKey;

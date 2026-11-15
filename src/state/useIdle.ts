@@ -3,7 +3,7 @@
 // typed password or an unsaved recovery phrase (the lock screen, Create, Restore, the password
 // step) share it (audit 2026-11-14, L10). The rules are lib/autoLock.ts's dueAutoLock.
 
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { HIDDEN_LOCK_MS, dueAutoLock, type AutoLockReason } from '../lib/autoLock';
 
@@ -97,4 +97,34 @@ export function useIdle(
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [active, minutes, watchHidden]);
+}
+
+/**
+ * The idle return of the Create and Restore flows: `onCancel` (back to Welcome, dropping the
+ * phrase or key held so far) after `minutes` without input, as useIdle counts them. Not while
+ * the wallet is being created: the returned function wraps the password step's submit, and from
+ * its call until it settles nothing fires (audit 2026-11-14, L10, review of the fix). A server
+ * that holds a request open, or a device that sleeps right after Finish, kept a creation in
+ * flight past the idle time; Welcome then showed, and a second flow could start while the first
+ * was still writing its wallet (the controller refuses that one too: CreationRefusedError).
+ * After a creation that failed the count starts again, with the error on screen.
+ */
+export function useSetupIdle(minutes: number, onCancel: () => void): <T>(create: () => Promise<T>) => Promise<T> {
+  const [creating, setCreating] = useState(false);
+  // Read by the callback as well: a timer due in the same tick as the submit runs before the
+  // render that stops it.
+  const inFlight = useRef(false);
+  useIdle(!creating, minutes, () => {
+    if (!inFlight.current) onCancel();
+  });
+  return useCallback(async (create) => {
+    inFlight.current = true;
+    setCreating(true);
+    try {
+      return await create();
+    } finally {
+      inFlight.current = false;
+      setCreating(false);
+    }
+  }, []);
 }

@@ -3,7 +3,7 @@ import { generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english';
 import { expect, test } from './helpers';
 
-import { PASSWORD, UA, createWallet, fillVerification, nav, saveServer, setHidden, storedEntry } from './helpers';
+import { PASSWORD, UA, createWallet, fakeEngine, fillVerification, nav, saveServer, setHidden, setKnobs, storedEntry } from './helpers';
 
 test('create, receive, send, shield, lock and unlock', async ({ page }) => {
   await createWallet(page);
@@ -325,6 +325,64 @@ test.describe('idle on the setup screens (audit 2026-11-14, L10)', () => {
   test('Create left idle goes back to Welcome and drops the phrase', async ({ page }) => {
     await page.clock.install();
     await toPasswordStep(page);
+    await page.clock.fastForward(15 * 60_000 + 15_000);
+    await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeVisible();
+    expect(await storedEntry(page, 'vault')).toBeUndefined();
+  });
+
+  // Review of the fix: the return to Welcome could fire while the wallet was being created (a
+  // server that holds a request open, or a device that sleeps right after Finish), and a second
+  // flow then ran into the first.
+  test('Create does not go back to Welcome while the wallet is being created', async ({ page }) => {
+    await page.clock.install();
+    // The network check that the new wallet's birthday waits for does not answer.
+    await fakeEngine(page, { holdNetworkCheck: true });
+    await toPasswordStep(page);
+    await page.getByRole('button', { name: 'Create wallet' }).click();
+    await expect(page.getByText('Creating wallet…')).toBeVisible();
+    await page.clock.fastForward(15 * 60_000 + 15_000);
+    await expect(page.getByText('Creating wallet…')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeHidden();
+    // The server answers at last: the wallet the flow was for opens.
+    await setKnobs(page, { holdNetworkCheck: false });
+    await page.clock.fastForward(1_000);
+    await expect(page.getByTestId('sync-status')).toBeVisible({ timeout: 20_000 });
+    expect(await storedEntry(page, 'vault')).toBeDefined();
+  });
+
+  test('Restore does not go back to Welcome while the wallet is being created', async ({ page }) => {
+    await page.clock.install();
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Restore an existing wallet' }).click();
+    await page.getByRole('textbox').fill(generateMnemonic(wordlist, 256));
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByLabel('Month', { exact: true }).fill('2025-03');
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByLabel('Password', { exact: true }).fill(PASSWORD);
+    await page.getByLabel('Password (again)').fill(PASSWORD);
+    // The server holds the request the new account waits for.
+    await setKnobs(page, { holdAccount: true });
+    await page.getByRole('button', { name: 'Create wallet' }).click();
+    await expect(page.getByText('Creating wallet…')).toBeVisible();
+    // The creation is past the tab lock (its wait is a timer too) and waits for the server.
+    await expect.poll(() => page.evaluate(async () => (await navigator.locks.query()).held?.length)).toBe(1);
+    // Asleep overnight right after Finish: the timers stood still, the wall clock did not.
+    await page.clock.setSystemTime((await page.evaluate(() => Date.now())) + 8 * 3600_000);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.clock.fastForward(15 * 60_000 + 15_000);
+    await expect(page.getByText('Creating wallet…')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeHidden();
+    await setKnobs(page, { holdAccount: false });
+    await page.clock.fastForward(1_000);
+    await expect(page.getByTestId('sync-status')).toBeVisible({ timeout: 20_000 });
+  });
+
+  test('a creation that failed starts the idle time again, on the password step', async ({ page }) => {
+    await page.clock.install();
+    await fakeEngine(page, { networkUnreachable: true });
+    await toPasswordStep(page);
+    await page.getByRole('button', { name: 'Create wallet' }).click();
+    await expect(page.getByText(/has not created the wallet yet/)).toBeVisible();
     await page.clock.fastForward(15 * 60_000 + 15_000);
     await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeVisible();
     expect(await storedEntry(page, 'vault')).toBeUndefined();
