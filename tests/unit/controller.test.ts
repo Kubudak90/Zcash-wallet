@@ -35,8 +35,20 @@ import {
   WalletDataError,
   WalletMismatchError,
 } from '../../src/state/controller';
-import { AddressMismatchError, EngineStoppedError, OldDatabaseFormatError } from '../../src/engine';
+import {
+  AddressMismatchError,
+  EngineStoppedError,
+  OldDatabaseFormatError,
+  SpendRefusedError,
+  type HistoryItem,
+} from '../../src/engine';
 import { tipCeiling } from '../../src/engine/webzjs-upgrades';
+import {
+  NO_EARLIER_PAYMENTS,
+  earlierPayments,
+  earlierPaymentsFingerprint,
+  recipientTag,
+} from '../../src/lib/earlierPayments';
 import { toBase64 } from '../../src/lib/bytes';
 import { serverAfterReload } from '../../src/lib/serverUrl';
 import { storage } from '../../src/lib/storage';
@@ -506,7 +518,7 @@ describe('reload and broadcast during a spend (audit 2026-11-14, L9)', () => {
 
   it('Reload during a payment waits for it, saves, then reloads', async () => {
     const { release, stages } = parkedSend();
-    const sent = controller.send(UA_TO, 10_000n, PASSWORD, (s) => stages.push(s));
+    const sent = controller.send(UA_TO, 10_000n, PASSWORD, (s) => stages.push(s), undefined, NO_EARLIER_PAYMENTS);
     await vi.waitFor(() => expect(stages).toContain('proving'));
     controller.restartEngine();
     expect(h.reload).not.toHaveBeenCalled();
@@ -520,7 +532,7 @@ describe('reload and broadcast during a spend (audit 2026-11-14, L9)', () => {
 
   it('Reload after the engine stopped reloads at once, spend or not', async () => {
     parkedSend();
-    void controller.send(UA_TO, 10_000n, PASSWORD, () => {}).catch(() => {});
+    void controller.send(UA_TO, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS).catch(() => {});
     await vi.waitFor(() => expect(controller.getState().spending).toBe(true));
     (controller as unknown as { stopped: boolean }).stopped = true;
     controller.restartEngine();
@@ -529,7 +541,7 @@ describe('reload and broadcast during a spend (audit 2026-11-14, L9)', () => {
 
   it('a wallet removed during a payment is never broadcast', async () => {
     const { release, stages } = parkedSend();
-    const sent = controller.send(UA_TO, 10_000n, PASSWORD, (s) => stages.push(s));
+    const sent = controller.send(UA_TO, 10_000n, PASSWORD, (s) => stages.push(s), undefined, NO_EARLIER_PAYMENTS);
     await vi.waitFor(() => expect(stages).toContain('proving'));
     await controller.wipe();
     release();
@@ -539,7 +551,7 @@ describe('reload and broadcast during a spend (audit 2026-11-14, L9)', () => {
 
   it('a reload drops the leave prompt of a running payment first', async () => {
     const { release } = parkedSend();
-    void controller.send(UA_TO, 10_000n, PASSWORD, () => {}).catch(() => {});
+    void controller.send(UA_TO, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS).catch(() => {});
     await vi.waitFor(() => expect(h.listeners.get('beforeunload')?.size).toBe(1));
     h.reload.mockImplementation(() => {
       // The prompt would hold the reload up behind a dialog.
@@ -550,6 +562,164 @@ describe('reload and broadcast during a spend (audit 2026-11-14, L9)', () => {
     (controller as unknown as { reloadLocked(): void }).reloadLocked();
     expect(h.reload).toHaveBeenCalledTimes(1);
     release();
+  });
+});
+
+// --- earlier payments to the same recipient (the residual of the M2 conflict rule) ---------------
+
+describe('a payment whose earlier payments to the same recipient changed while it was confirmed', () => {
+  const R = ENGINE_FRESH_UA;
+  const OTHER = ENGINE_FULL_UA;
+  const NOW_S = Math.floor(Date.now() / 1000);
+  /** The wallet's payment `n` to `to`, with `status` as History shows it. */
+  const sent = (n: number, to: string, status: HistoryItem['status'], confirmations = 0): HistoryItem => ({
+    txid: n.toString(16).padStart(64, '0'),
+    type: 'sent',
+    valueZats: -50_000n,
+    feeZats: 10_000n,
+    height: status === 'confirmed' ? STUB_TIP - confirmations + 1 : null,
+    confirmations: status === 'confirmed' ? confirmations : 0,
+    status,
+    memo: null,
+    timestamp: status === 'confirmed' ? NOW_S - 600 : null,
+    pool: 'ironwood',
+    recipientTags: [recipientTag(to)],
+  });
+  /** What the confirm step shows for `to` and sends along, from `history`. */
+  const shown = (history: HistoryItem[], to = R) => earlierPaymentsFingerprint(earlierPayments(history, to, Date.now()));
+
+  /** The engine's history: what `history` holds when it is read. */
+  let history: HistoryItem[];
+  /** What happens in the engine's send between the build and the proof, before beforeBroadcast. */
+  let duringBuild: () => void;
+  let broadcasts: number;
+  let stages: string[];
+
+  beforeEach(async () => {
+    history = [];
+    duringBuild = () => {};
+    broadcasts = 0;
+    stages = [];
+    h.engine.history.mockImplementation(async () => history);
+    // As WebzjsEngine.send walks it: build, sign, prove, beforeBroadcast, then pczt_send.
+    h.engine.send.mockImplementation(async (_id, _to, _zats, opts) => {
+      opts.onStage?.('building');
+      duringBuild();
+      opts.onStage?.('proving');
+      await opts.beforeBroadcast();
+      opts.onStage?.('broadcasting');
+      broadcasts += 1;
+    });
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await settleController(controller);
+    await vi.waitFor(() => expect((controller as unknown as { syncing: boolean }).syncing).toBe(false));
+    // No pass from here on: what is written and read is the payment's alone.
+    stopController(controller);
+    writes.length = 0;
+  });
+
+  const pay = (fingerprint: string, to = R) =>
+    controller.send(to, 10_000n, PASSWORD, (s) => stages.push(s), undefined, fingerprint);
+
+  const refused = async (sending: Promise<void>) => {
+    const error = await sending.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(SpendRefusedError);
+    expect((error as SpendRefusedError).refusal).toEqual({ reason: 'earlierPaymentsChanged' });
+  };
+
+  it('sends as before when there is no earlier payment to the address', async () => {
+    history = [sent(1, OTHER, 'expired')];
+    await pay(NO_EARLIER_PAYMENTS);
+    expect(broadcasts).toBe(1);
+    expect(h.engine.send).toHaveBeenCalledTimes(1);
+    // Saved after the broadcast, as every payment is.
+    expect(writes).toEqual(['setDb']);
+  });
+
+  it('sends when the earlier payments are still those shown, an expired one included', async () => {
+    history = [sent(1, R, 'expired'), sent(2, R, 'confirmed', 3)];
+    await pay(shown(history));
+    expect(broadcasts).toBe(1);
+  });
+
+  it('builds nothing when an expired payment shown is reported as mined before the build', async () => {
+    const before = [sent(1, R, 'expired')];
+    const fingerprint = shown(before);
+    // The server's reorg lands while the user types the password.
+    history = [sent(1, R, 'confirmed', 1)];
+    await refused(pay(fingerprint));
+    expect(h.engine.send).not.toHaveBeenCalled();
+    expect(broadcasts).toBe(0);
+    // Nothing stored, and the confirm step gets the list as it is now.
+    expect(writes).toEqual([]);
+    expect(controller.getState().history).toEqual(history);
+    expect(controller.getState().spending).toBe(false);
+  });
+
+  it('broadcasts nothing when an expired payment shown is reported as mined between the build and the broadcast', async () => {
+    history = [sent(1, R, 'expired')];
+    const fingerprint = shown(history);
+    // The engine's catch-up pass inside the build scans the block that has it.
+    duringBuild = () => {
+      history = [sent(1, R, 'confirmed', 1)];
+    };
+    await refused(pay(fingerprint));
+    expect(h.engine.send).toHaveBeenCalledTimes(1);
+    expect(broadcasts).toBe(0);
+    expect(stages).not.toContain('broadcasting');
+    expect(writes).toEqual([]);
+    expect(controller.getState().history).toEqual(history);
+  });
+
+  it('refuses every change of the list: an entry that comes or goes, and every change of status', async () => {
+    const cases: [string, HistoryItem[], HistoryItem[]][] = [
+      ['a new entry', [sent(1, R, 'confirmed', 2)], [sent(1, R, 'confirmed', 2), sent(2, R, 'pending')]],
+      ['an entry gone', [sent(1, R, 'expired'), sent(2, R, 'pending')], [sent(2, R, 'pending')]],
+      ['expired to pending', [sent(1, R, 'expired')], [sent(1, R, 'pending')]],
+      ['pending to confirmed', [sent(1, R, 'pending')], [sent(1, R, 'confirmed', 1)]],
+      ['pending to expired', [sent(1, R, 'pending')], [sent(1, R, 'expired')]],
+      ['shown none, there is one', [], [sent(1, R, 'expired')]],
+    ];
+    for (const [name, before, after] of cases) {
+      history = after;
+      await refused(pay(shown(before))).catch((e: unknown) => {
+        throw new Error(`${name}: ${String(e)}`);
+      });
+    }
+    expect(h.engine.send).not.toHaveBeenCalled();
+  });
+
+  it('sends when a payment shown only gained confirmations, or the order changed', async () => {
+    const before = [sent(1, R, 'confirmed', 1), sent(2, R, 'expired')];
+    history = [sent(2, R, 'expired'), sent(1, R, 'confirmed', 6)];
+    await pay(shown(before));
+    expect(broadcasts).toBe(1);
+  });
+
+  it('is not held up by a change of a payment to another address', async () => {
+    history = [sent(1, OTHER, 'expired')];
+    duringBuild = () => {
+      history = [sent(1, OTHER, 'confirmed', 1)];
+    };
+    await pay(NO_EARLIER_PAYMENTS);
+    expect(broadcasts).toBe(1);
+  });
+
+  it('sends nothing when the history cannot be read before the broadcast', async () => {
+    history = [sent(1, R, 'expired')];
+    const fingerprint = shown(history);
+    duringBuild = () => {
+      h.engine.history.mockRejectedValue(new Error('database busy'));
+    };
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(pay(fingerprint)).rejects.toThrow('database busy');
+    expect(broadcasts).toBe(0);
+    expect(writes).toEqual([]);
   });
 });
 
@@ -757,7 +927,7 @@ describe('later password checks open the same secret (audit 2026-11-14, M1.2 b)'
 
   it('a send stops before it signs with a replaced vault\'s phrase', async () => {
     await forgeV1Vault();
-    await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {})).rejects.toBeInstanceOf(WalletMismatchError);
+    await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS)).rejects.toBeInstanceOf(WalletMismatchError);
     expect(h.engine.send).not.toHaveBeenCalled();
   });
 });
@@ -796,7 +966,7 @@ describe('a later password check whose viewing key cannot be derived (audit 2026
     });
     await forgeV1Vault({ kind: 'seed', phrase: 'write these words down instead' });
     await expect(controller.revealSecret(PASSWORD)).rejects.toBeInstanceOf(SecretCheckError);
-    await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {})).rejects.toBeInstanceOf(SecretCheckError);
+    await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS)).rejects.toBeInstanceOf(SecretCheckError);
     expect(h.engine.send).not.toHaveBeenCalled();
   });
 

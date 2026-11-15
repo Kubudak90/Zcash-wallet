@@ -24,6 +24,7 @@ import {
   EngineStoppedError,
   NewerDatabaseFormatError,
   OldDatabaseFormatError,
+  SpendRefusedError,
   loadEngine,
   type Addresses,
   type HistoryItem,
@@ -35,6 +36,7 @@ import {
 } from '../engine';
 import { isShieldedOnlyUnified, shieldedFallback } from '../lib/address';
 import { chainCeiling, newWalletBirthdayAt, shownBirthday } from '../lib/birthday';
+import { earlierPayments, earlierPaymentsFingerprint } from '../lib/earlierPayments';
 import { canSpend, nextCheck, type NetworkCheck } from '../lib/network';
 import { isStuck, isWalletBusy, nextStuckStreak, repairableOffer, type RepairOffer, type StuckStreak } from '../lib/repair';
 import { serverAfterReload } from '../lib/serverUrl';
@@ -1925,19 +1927,66 @@ export class WalletController {
     return secret.phrase;
   }
 
-  /** `memo`: optional UTF-8 text for a shielded recipient, see ZcashEngine.send. */
+  /**
+   * `memo`: optional UTF-8 text for a shielded recipient, see ZcashEngine.send.
+   *
+   * `earlierPaymentsShown`: the fingerprint of the earlier payments to `to` the confirm step
+   * showed (lib/earlierPayments.ts; that of none when it showed none). The wallet's history must
+   * give the same right before the payment is built and again right before it is broadcast
+   * (checkEarlierPayments); otherwise nothing is built or sent, and the payment is refused with
+   * `earlierPaymentsChanged`. A payment to the same recipient that changed state while the user
+   * confirmed (one shown as expired that the server now reports as mined) is seen before a
+   * second one goes out (the residual of the M2 conflict rule, earlier_sends.rs).
+   */
   async send(
     to: string,
     zats: bigint,
     password: string,
     onStage: (s: SendStage) => void,
-    memo?: string,
+    memo: string | undefined,
+    earlierPaymentsShown: string,
   ): Promise<void> {
     await this.spend(onStage, async (stage, beforeBroadcast) => {
       const id = this.requireAccount();
       const phrase = await this.spendingPhrase(password);
-      await this.eng.send(id, to, zats, { phrase, onStage: stage, beforeBroadcast }, memo);
+      // Before the build: after the password, the last wait before it (the engine's own catch-up
+      // pass inside pczt_create comes after, so the check before the broadcast is needed too).
+      await this.checkEarlierPayments(id, to, earlierPaymentsShown);
+      await this.eng.send(
+        id,
+        to,
+        zats,
+        {
+          phrase,
+          onStage: stage,
+          beforeBroadcast: async () => {
+            await beforeBroadcast();
+            // The last thing before pczt_send stores and broadcasts the proved transaction: no
+            // pass runs during a spend (syncLoop), but the build's catch-up pass and the clock
+            // (pending to expired) may have changed the history since the check above.
+            await this.checkEarlierPayments(id, to, earlierPaymentsShown);
+          },
+        },
+        memo,
+      );
     });
+  }
+
+  /**
+   * Refuses the payment (SpendRefusedError `earlierPaymentsChanged`) unless the engine's history,
+   * read now, gives the earlier payments to `to` the confirm step showed (`shown`, their
+   * fingerprint): the same entries with the same statuses. History is read as refresh() reads it
+   * (HISTORY_LIMIT entries), as the confirm step's list comes from it. When they differ, that
+   * reading becomes the state's history, so the step shows the list as it is now. Nothing has
+   * been stored or broadcast at either call, and nothing is held back: a refusal here leaves the
+   * wallet as a refusal of the engine's does. A history that cannot be read fails the payment
+   * there, with nothing sent either.
+   */
+  private async checkEarlierPayments(account: number, to: string, shown: string): Promise<void> {
+    const history = await this.eng.history(account, HISTORY_LIMIT);
+    if (earlierPaymentsFingerprint(earlierPayments(history, to, Date.now())) === shown) return;
+    this.set({ history });
+    throw new SpendRefusedError({ reason: 'earlierPaymentsChanged' });
   }
 
   async shield(password: string, onStage: (s: SendStage) => void): Promise<void> {

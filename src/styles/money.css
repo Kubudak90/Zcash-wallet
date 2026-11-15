@@ -588,6 +588,11 @@ textarea.memo {
   padding: 22px 20px;
 }
 
+/* Send: the earlier payments to the address changed while the user confirmed, said above the password. */
+.confirm-panel > .notice {
+  margin-bottom: 16px;
+}
+
 .spend-note {
   display: flex;
   gap: 10px;

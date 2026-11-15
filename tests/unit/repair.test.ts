@@ -33,6 +33,7 @@ import {
 } from '../../src/state/controller';
 import { OldDatabaseFormatError, RepairableWalletError, ServerDataRefusedError, type Summary } from '../../src/engine';
 import { tipCeiling } from '../../src/engine/webzjs-upgrades';
+import { NO_EARLIER_PAYMENTS } from '../../src/lib/earlierPayments';
 import { storage } from '../../src/lib/storage';
 import { decryptDb, encryptDb, type DbKey, type EncryptedBlob, type VaultRecord } from '../../src/lib/vault';
 
@@ -376,7 +377,7 @@ describe('repairWallet()', () => {
     });
     expect(controller.getState().meta?.accountId).toBe(0);
     expect(controller.getState().sync.error).toBeNull();
-    await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {})).rejects.toBeInstanceOf(RepairRescanError);
+    await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS)).rejects.toBeInstanceOf(RepairRescanError);
     await expect(controller.shield(PASSWORD, () => {})).rejects.toBeInstanceOf(RepairRescanError);
     expect(h.engine.send).not.toHaveBeenCalled();
     expect(h.engine.shield).not.toHaveBeenCalled();
@@ -388,7 +389,7 @@ describe('repairWallet()', () => {
     expect(writes).toEqual(['saveRepair', 'setDb', 'dropRepairBackup']);
     expect(backup()).toBeUndefined();
     expect(controller.getState().summary).toEqual(AT_TIP);
-    await controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {});
+    await controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS);
     expect(h.engine.send).toHaveBeenCalledTimes(1);
     expect(h.engine.repair).toHaveBeenCalledTimes(1);
   });
@@ -446,7 +447,7 @@ describe('repairWallet()', () => {
     await until(() => controller.getState().repairRescan === null, 'the rescan to end');
     expect(backup()).toBeUndefined();
     expect(controller.getState().sync).toMatchObject({ networkTip: STUB_TIP, catchUp: null, status: 'idle' });
-    await controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {});
+    await controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS);
     expect(h.engine.send).toHaveBeenCalledTimes(1);
   });
 
@@ -594,7 +595,7 @@ describe('repairWallet()', () => {
     await next.unlock(PASSWORD);
     expect(next.getState()).toMatchObject({ phase: 'ready', accountId: 0, repairRescan: { rescanFrom: null }, dataProblem: null });
     expect(h.engine.open).toHaveBeenLastCalledWith(REPAIRED);
-    await expect(next.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {})).rejects.toBeInstanceOf(RepairRescanError);
+    await expect(next.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS)).rejects.toBeInstanceOf(RepairRescanError);
     stopController(next);
     model.release();
     await settleController(next);
@@ -696,7 +697,7 @@ describe('repairWallet()', () => {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => (release = resolve));
       h.engine.send.mockImplementation(async () => gate);
-      const sent = controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {});
+      const sent = controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS);
       await until(() => h.engine.send.mock.calls.length === 1, 'the send');
       await expect(controller.repairWallet()).rejects.toBeInstanceOf(RepairRefusedError);
       expect(h.engine.repair).not.toHaveBeenCalled();
@@ -718,7 +719,7 @@ describe('repairWallet()', () => {
       await until(() => h.engine.repair.mock.calls.length === 1, 'the repair');
       expect(controller.getState().repairing).toBe(true);
       await expect(controller.repairWallet()).rejects.toBeInstanceOf(RepairRefusedError);
-      await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {})).rejects.toBeInstanceOf(RepairRescanError);
+      await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS)).rejects.toBeInstanceOf(RepairRescanError);
       expect(h.engine.send).not.toHaveBeenCalled();
       release();
       await first;
@@ -784,7 +785,7 @@ describe('repairWallet()', () => {
       expect(snapshot()).toEqual(stored);
       expect(controller.getState()).toMatchObject({ phase: 'ready', repairing: false, repairRescan: null });
       // Usable again: a payment is not refused for a repair that is not running...
-      await controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {});
+      await controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS);
       expect(h.engine.send).toHaveBeenCalledTimes(1);
       // ...and once the pass does end, the loop goes on by itself.
       release();
@@ -914,7 +915,7 @@ describe('unlocking a database the engine refuses to open as repairable (reviewe
     expect(memory.get('db')).not.toEqual(stored);
     expect((memory.get('meta') as { accountId?: number }).accountId).toBe(0);
     expect(memory.has('db-legacy')).toBe(false);
-    await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {})).rejects.toBeInstanceOf(RepairRescanError);
+    await expect(controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS)).rejects.toBeInstanceOf(RepairRescanError);
   });
 
   it('under a version 1 vault it is the repair that is asked for, and the vault is stored upgraded only after it', async () => {
