@@ -191,6 +191,31 @@ describe('a settings change (audit 2026-11-14, L5)', () => {
     });
   });
 
+  // Only the keys of the change are checked: sanitising the whole stored object on every write
+  // would rewrite a server the user typed in another form, and drop what a newer build stored.
+  it('an unrelated toggle writes everything else back exactly as stored: unnormalised, out of range or unknown', async () => {
+    const { mergeSettings } = await import('../../src/lib/settings');
+    const stored = {
+      lang: 'de',
+      // Normalisable, but not in the normal form: reading normalises it, a write must not.
+      serverUrl: 'https://Lightd.Example.com/',
+      autoLockMinutes: 1e9,
+      hideBalances: 'yes',
+      // What a newer build may store next to today's keys.
+      theme: { name: 'dark', contrast: 2 },
+    };
+    expect(mergeSettings(stored, { historyEnhancement: false })).toEqual({ ...stored, historyEnhancement: false });
+    // Reading them is where they are checked, with nothing written back.
+    const { sanitizeSettings } = await import('../../src/lib/settings');
+    expect(sanitizeSettings(mergeSettings(stored, { historyEnhancement: false })).settings).toEqual({
+      lang: 'en',
+      serverUrl: 'https://lightd.example.com',
+      autoLockMinutes: 60,
+      hideBalances: false,
+      historyEnhancement: false,
+    });
+  });
+
   it('sanitises the keys it changes', async () => {
     const { mergeSettings } = await import('../../src/lib/settings');
     expect(mergeSettings({ lang: 'tr' }, { autoLockMinutes: 1e9 })).toMatchObject({ lang: 'tr', autoLockMinutes: 60 });

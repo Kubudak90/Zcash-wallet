@@ -31,8 +31,9 @@ import {
   WalletController,
   WalletDataError,
 } from '../../src/state/controller';
-import { RepairableWalletError, type Summary } from '../../src/engine';
+import { OldDatabaseFormatError, RepairableWalletError, type Summary } from '../../src/engine';
 import { tipCeiling } from '../../src/engine/webzjs-upgrades';
+import { storage } from '../../src/lib/storage';
 import { decryptDb, encryptDb, type DbKey, type EncryptedBlob, type VaultRecord } from '../../src/lib/vault';
 
 // The opt-in repair rescan (audit 2026-11-14, REPAIR; reviewer issues D4-R4, D4-R9): the offer
@@ -425,6 +426,119 @@ describe('repairWallet()', () => {
     expect(controller.getState().sync).toMatchObject({ networkTip: STUB_TIP, catchUp: null, status: 'idle' });
     await controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {});
     expect(h.engine.send).toHaveBeenCalledTimes(1);
+  });
+
+  // A pass counts as having reached the tip only once it is saved: what is stored is then the
+  // rescanned database, and only then the copy from before may go.
+  it('a pass at the tip that was not saved drops nothing: not its own copy, not what another wallet stored', async () => {
+    const model = brokenWallet(AT_TIP);
+    await openWallet();
+    await idle();
+    model.hold();
+    await controller.repairWallet();
+    await inner().persisting;
+    expect(backup()).toBeDefined();
+    // Another tab removed this wallet and stored another, mid-rescan after an engine upgrade,
+    // while the pass here was running: its save finds another vault, and writes nothing.
+    await storeWallet({ password: 'another wallet here' });
+    const others = { iv: 'b3RoZXIgaXY=', ct: 'b3RoZXIgY3Q=' };
+    memory.set('db-legacy', others);
+    writes.length = 0;
+    model.release();
+    await until(() => h.reload.mock.calls.length > 0, 'the reload');
+    await idle();
+    expect(writes).toEqual([]);
+    expect(memory.get('db-legacy')).toEqual(others);
+    // As far as this page knows the rescan is not done: nothing says it reached the tip.
+    expect(controller.getState().repairRescan).not.toBeNull();
+    expect(controller.getState().summary).toEqual(AT_TIP);
+  });
+
+  it('nor does the copy an engine upgrade kept go without a save', async () => {
+    // Version 2, an older engine's database: rebuilt without asking, the old blob kept as db-legacy.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    h.engine.open.mockImplementation(async (db: Uint8Array | null) => {
+      if (db) throw new OldDatabaseFormatError();
+      return null;
+    });
+    h.engine.sync.mockImplementation(() => gate);
+    await openWallet();
+    await inner().persisting;
+    expect(controller.getState().upgradeRescan).toBe(true);
+    expect(memory.has('db-legacy')).toBe(true);
+    // Replaced in another tab, by a wallet with a copy of its own.
+    await storeWallet({ password: 'another wallet here' });
+    const others = { iv: 'b3RoZXIgaXY=', ct: 'b3RoZXIgY3Q=' };
+    memory.set('db-legacy', others);
+    writes.length = 0;
+    release();
+    await until(() => h.reload.mock.calls.length > 0, 'the reload');
+    await idle();
+    expect(writes).toEqual([]);
+    expect(memory.get('db-legacy')).toEqual(others);
+    expect(controller.getState().upgradeRescan).toBe(true);
+  });
+
+  // The repair's export and write run in line with the saves (persist): none under way may
+  // land after it with an older export, and none asked for meanwhile may overtake it.
+  it('waits for a save under way, so no export from before the repair is written over the repaired database', async () => {
+    brokenWallet();
+    await openWallet();
+    await idle();
+    writes.length = 0;
+    // A save (a fresh address, say) is being written: the browser has not finished it.
+    let finish!: () => void;
+    const slow = new Promise<void>((resolve) => (finish = resolve));
+    const setDb = storage.setDb.bind(storage);
+    const spy = vi.spyOn(storage, 'setDb').mockImplementationOnce(async (blob, salt) => {
+      await slow;
+      return setDb(blob, salt);
+    });
+    const saved = (controller as unknown as { persist(): Promise<boolean> }).persist();
+    await until(() => spy.mock.calls.length === 1, 'the save to reach storage');
+
+    const repaired = controller.repairWallet();
+    for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
+    // Behind the save: the engine has not been asked, and nothing is written.
+    expect(h.engine.repair).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+    finish();
+    expect(await saved).toBe(true);
+    await repaired;
+    expect(writes).toEqual(['setDb', 'saveRepair']);
+    expect(await decryptDb(inner().key!, memory.get('db') as EncryptedBlob)).toEqual(REPAIRED);
+    expect(await decryptDb(inner().key!, backup()!)).toEqual(DB_BYTES);
+  });
+
+  it('a save asked for during the repair lands after it, with the repaired database', async () => {
+    const model = brokenWallet();
+    await openWallet();
+    await idle();
+    writes.length = 0;
+    let proceed!: () => void;
+    const held = new Promise<void>((resolve) => (proceed = resolve));
+    h.engine.repair.mockImplementation(async () => {
+      await held;
+      model.repaired = true;
+      model.synced = false;
+      return { rescanFrom: RESCAN_FROM };
+    });
+    model.hold();
+    const repaired = controller.repairWallet();
+    await until(() => h.engine.repair.mock.calls.length === 1, 'the repair to reach the engine');
+    // A fresh address is recorded meanwhile: its save must not export or write before the repair has.
+    const exportsBefore = h.engine.exportDb.mock.calls.length;
+    const saved = (controller as unknown as { persist(): Promise<boolean> }).persist();
+    for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect(h.engine.exportDb.mock.calls.length).toBe(exportsBefore);
+    expect(writes).toEqual([]);
+    proceed();
+    await repaired;
+    await saved;
+    expect(writes.slice(0, 2)).toEqual(['saveRepair', 'setDb']);
+    expect(await decryptDb(inner().key!, memory.get('db') as EncryptedBlob)).toEqual(REPAIRED);
+    model.release();
   });
 
   it('a second repair before the rescan ended keeps the first copy, the original', async () => {
