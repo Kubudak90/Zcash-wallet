@@ -23,9 +23,13 @@ export interface RawHistoryEntry {
   pool: string;
   /**
    * The encoded addresses the wallet recorded for the transaction's outputs to others (the
-   * `to_address` of its sent notes), read when the glue reports them. The vendored glue does not
-   * (its TransactionHistoryEntry has no such field): every entry then lacks recipientTags, and the
-   * confirm step finds no earlier payment to any address (lib/earlierPayments.ts).
+   * `to_address` of its sent notes; patches/webzjs/0009): for a 'Sent' entry each one once, at
+   * most 16; an empty array for every other entry and for a payment whose outputs the wallet does
+   * not know. For a payment this wallet made, the address it was given (lower-case where bech32);
+   * after a restore from the seed, the receiver the payment went to, as an address, which is the
+   * address paid only where that had one receiver. Read defensively: a glue without the field
+   * (before 0009) leaves every entry without recipientTags, and the confirm step then finds no
+   * earlier payment to any address (lib/earlierPayments.ts).
    */
   recipients?: unknown;
 }
