@@ -878,6 +878,79 @@ pub(super) mod over_range_notes {
         assert_eq!(stored.value(), Some(Zatoshis::const_from_u64(MAX_MONEY)));
     }
 
+    /// Audit 2026-11-14, M8, end to end through the scanner (review of the fixes, item 5): a
+    /// compact block whose Sapling output decrypts, with the wallet's key, to a note of
+    /// 2^64 - 1 zatoshis. The scan fails with code ServerDataRefused, nothing is stored (not
+    /// the block either), and the same wallet scans the honest block at that height next.
+    ///
+    /// The output is made from a real one: a compact ciphertext is a stream cipher's without
+    /// its tag, so flipping the eight value bytes changes the value the wallet decrypts, and
+    /// the commitment is recomputed for the changed note, as a server that knows a wallet's
+    /// address can do for any note it encrypts itself.
+    #[test]
+    fn audit_m8_compact_block_with_a_note_above_max_money_is_refused() {
+        use zcash_client_backend::data_api::chain::error::Error as ChainError;
+
+        let cache = SharedCache::default();
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(crate::testing::TestMemDbFactory::new())
+            .with_block_cache(cache.clone())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let dfvk = st.test_account_sapling().cloned().unwrap();
+        let value = 50_000u64;
+        let (h, _, _) = st.generate_next_block(&dfvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(value));
+        st.scan_cached_blocks(h, 1);
+        let honest_note = st.wallet().received_notes.iter().next().cloned().unwrap();
+        assert_eq!(honest_note.value(), Some(Zatoshis::const_from_u64(value)));
+
+        // The next block, honest: an empty one. And the server's version of it, holding the
+        // output of block h again with its value bytes flipped to 2^64 - 1.
+        let (h1, _) = st.generate_empty_block();
+        let honest_block = cache.block(h1);
+        let Note::Sapling(crafted) = with_raw_value(honest_note.note(), u64::MAX) else {
+            unreachable!("a Sapling note")
+        };
+        let mut tx = cache.block(h).vtx[0].clone();
+        assert_eq!(tx.outputs.len(), 1);
+        // The compact plaintext: lead byte, diversifier (11 bytes), value (8 bytes, little
+        // endian), rseed.
+        for (byte, flip) in tx.outputs[0].ciphertext[12..20].iter_mut().zip((value ^ u64::MAX).to_le_bytes()) {
+            *byte ^= flip;
+        }
+        tx.outputs[0].cmu = crafted.cmu().to_bytes().to_vec();
+        tx.txid = vec![0x4d; 32];
+        tx.index = 1;
+        let mut lying_block = honest_block.clone();
+        lying_block.vtx = vec![tx];
+        lying_block.chain_metadata.as_mut().unwrap().sapling_commitment_tree_size += 1;
+        cache.put(lying_block);
+
+        let before = {
+            let mut b = vec![];
+            st.wallet().encode(&mut b).unwrap();
+            b
+        };
+        match st.try_scan_cached_blocks(h1, 1) {
+            Err(ChainError::Wallet(e)) => {
+                assert_eq!(e.code(), Some("ServerDataRefused"), "{e}");
+                assert!(e.to_string().contains("note above MAX_MONEY"), "{e}");
+            }
+            other => panic!("expected the wallet to refuse the note, got {other:?}"),
+        }
+        let mut after = vec![];
+        st.wallet().encode(&mut after).unwrap();
+        assert!(after == before, "the refused pass stored nothing");
+        assert_eq!(st.wallet().received_notes.iter().count(), 1);
+
+        // Another server: the honest block at that height is scanned, and the wallet is the
+        // one it was, one block on.
+        cache.put(honest_block);
+        st.scan_cached_blocks(h1, 1);
+        assert_eq!(st.wallet().max_scanned_height(), Some(h1));
+        assert_eq!(st.get_total_balance(st.test_account().unwrap().id()), Zatoshis::const_from_u64(value));
+    }
+
     /// Audit 2026-11-14, M8: the same for the Orchard and Ironwood pools.
     #[test]
     fn audit_m8_orchard_note_above_max_money() {
