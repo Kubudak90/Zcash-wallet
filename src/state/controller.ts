@@ -182,6 +182,13 @@ const REBROADCAST_TIMEOUT_MS = 60_000;
  */
 const REPAIR_BUSY_WAIT_MS = 15_000;
 const REPAIR_BUSY_RETRY_MS = 250;
+/**
+ * How long repairWallet() waits for the running pass to end before it gives up, with nothing
+ * changed. A pass at the tip takes seconds, and a catch-up pass ends at its time budget (300 s,
+ * docs/engine-port.md Decision 8), so most are over within this; one a server holds open never
+ * ends, and the confirmation must not show "repairing" behind it for ever with payments refused.
+ */
+const REPAIR_PASS_WAIT_MS = 2 * 60_000;
 
 /** The shielded address one opening of the Receive screen shows. */
 export interface ReceiveAddress {
@@ -1447,7 +1454,8 @@ export class WalletController {
    *
    * Refused (RepairRefusedError) unless the wallet is open and idle: no payment, a key to save
    * with, an engine that can repair. The sync loop is stopped and the running pass waited for,
-   * since the engine refuses while anything holds its database. Then the database is exported as
+   * since the engine refuses while anything holds its database; a pass that has not ended after
+   * REPAIR_PASS_WAIT_MS refuses the repair too, with nothing changed. Then the database is exported as
    * it is, repaired, exported again, and both are stored in one write guarded by the vault's
    * salt, with the account's id in the metadata (storage.saveRepair): the copy from before stays
    * until a saved pass reaches the tip (finishRepairRescan). Until then nothing can be spent.
@@ -1472,7 +1480,19 @@ export class WalletController {
     try {
       if (this.syncTimer) clearTimeout(this.syncTimer);
       this.syncTimer = null;
-      await this.passEnded;
+      // Bounded: the pass may hang. Nothing has been touched yet, so giving up here leaves the
+      // wallet as it was; the pass schedules the next one itself when it does end (syncLoop).
+      let waited: ReturnType<typeof setTimeout> | undefined;
+      const ended = await Promise.race([
+        this.passEnded.then(() => true),
+        new Promise<false>((resolve) => (waited = setTimeout(() => resolve(false), REPAIR_PASS_WAIT_MS))),
+      ]);
+      clearTimeout(waited);
+      if (!ended) {
+        throw new RepairRefusedError(
+          `the running sync pass did not end within ${REPAIR_PASS_WAIT_MS / 60_000} minutes; try again once it has ended, or reload the page if it has stalled`,
+        );
+      }
       // In line with the saves (persist): one under way lands first, and one asked for meanwhile
       // (a fresh address) waits, so no older export is ever written over the repaired database.
       const stored = this.persisting.then(async () => {

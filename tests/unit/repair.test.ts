@@ -592,6 +592,42 @@ describe('repairWallet()', () => {
       expect(controller.getState().repairRescan).toEqual({ rescanFrom: RESCAN_FROM });
     });
 
+    // Review of the fix: the wait for the running pass had no bound, so behind a pass a server
+    // holds open the confirmation span for ever and nothing else of the wallet could be used.
+    it('gives up on a pass that does not end, refused with nothing changed, and the wallet goes on', async () => {
+      let running = false;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      h.engine.sync.mockImplementationOnce(async () => {
+        running = true;
+        await gate;
+        running = false;
+      });
+      await openWallet();
+      await until(() => running, 'the pass');
+      await inner().persisting;
+      const stored = snapshot();
+      fakeClock();
+      const refused = controller.repairWallet().catch((e: unknown) => e);
+      await elapse(60_000);
+      // Still waiting: a pass that is only slow gets its time.
+      expect(controller.getState().repairing).toBe(true);
+      await elapse(10 * 60_000);
+      const error = await refused;
+      expect(error).toBeInstanceOf(RepairRefusedError);
+      expect((error as Error).message).toMatch(/sync pass/);
+      expect(h.engine.repair).not.toHaveBeenCalled();
+      expect(snapshot()).toEqual(stored);
+      expect(controller.getState()).toMatchObject({ phase: 'ready', repairing: false, repairRescan: null });
+      // Usable again: a payment is not refused for a repair that is not running...
+      await controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {});
+      expect(h.engine.send).toHaveBeenCalledTimes(1);
+      // ...and once the pass does end, the loop goes on by itself.
+      release();
+      await elapse(60_000);
+      expect(h.engine.sync.mock.calls.length).toBeGreaterThan(1);
+    });
+
     it('asks again when something else held it for a moment', async () => {
       brokenWallet();
       await openWallet();
