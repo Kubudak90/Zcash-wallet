@@ -1384,7 +1384,7 @@ pub(super) mod repair {
     use super::over_range_notes::{inject, inject_into};
     use crate::{
         AccountId, ReceivedNote, RescanReset, SentOutput, SentOutputId, TransactionEntry,
-        types::memory_wallet::PoolTree,
+        types::{data_requests::TxQueryType, memory_wallet::PoolTree},
     };
 
     type St = TestState<crate::MemBlockCache, MemoryWalletDb<LocalNetwork>, LocalNetwork>;
@@ -1487,7 +1487,9 @@ pub(super) mod repair {
         /// Transparent outputs with a recorded spend, and those spends.
         spent_transparent: Vec<(OutPoint, TxOut, BTreeSet<TxId>)>,
         locks: String,
-        retrieval: String,
+        /// The retrieval requests, one text per entry. A repair keeps every one and adds
+        /// status requests ([`status_requests_added`]).
+        retrieval: BTreeSet<String>,
     }
 
     fn kept<P: Parameters>(db: &MemoryWalletDb<P>) -> Kept {
@@ -1529,8 +1531,26 @@ pub(super) mod repair {
                 })
                 .collect(),
             locks: format!("{:?}", db.output_locks),
-            retrieval: format!("{:?}", db.tx_retrieval_queue),
+            retrieval: db.tx_retrieval_queue.0.iter().map(|entry| format!("{entry:?}")).collect(),
         }
+    }
+
+    /// The status requests a repair adds (review of the fixes, item 4): one for each kept
+    /// transaction the wallet did not create that funds a kept transparent output or is
+    /// recorded as spending one. No rescan finds such a transaction again (a spent output is
+    /// in no UTXO response, and its transaction holds nothing the wallet decrypts), so without
+    /// the server's answer its history row would stay unmined, shown as pending, for good.
+    fn status_requests_added<P: Parameters>(db: &MemoryWalletDb<P>) -> BTreeSet<TxId> {
+        db.transparent
+            .iter()
+            .map(|o| *o.outpoint().txid())
+            .chain(db.transparent.spends.values().flatten().copied())
+            .filter(|txid| db.tx_table.get(txid).is_some_and(|tx| tx.created().is_none()))
+            .collect()
+    }
+
+    fn status_entry(txid: &TxId) -> String {
+        format!("{:?}", (&(*txid, TxQueryType::Status), &None::<TxId>))
     }
 
     /// `after` holds everything `before` held, field by field (so that a failure names the
@@ -1547,7 +1567,7 @@ pub(super) mod repair {
         }
         assert_eq!(after.spent_transparent, before.spent_transparent, "spent transparent outputs");
         assert_eq!(after.locks, before.locks, "output locks");
-        assert_eq!(after.retrieval, before.retrieval, "retrieval requests");
+        assert!(after.retrieval.is_superset(&before.retrieval), "retrieval requests");
     }
 
     /// Whether the wallet created the transaction (it holds its creation time).
@@ -1688,7 +1708,11 @@ pub(super) mod repair {
         assert_eq!(balances(db), before_balances, "the same balances");
         let after_notes: Vec<ReceivedNote> = db.received_notes.iter().cloned().collect();
         assert_eq!(after_notes, before_notes, "the same notes, positions, nullifiers and memos");
-        assert_eq!(kept(db), before_kept);
+        // Everything kept is as it was; the repair added one request, for the status of the
+        // transaction whose output the wallet shielded (item 4, tested on its own below).
+        let mut expected_kept = kept(db);
+        assert!(expected_kept.retrieval.remove(&status_entry(shielded_input.txid())));
+        assert_eq!(expected_kept, before_kept);
         assert_eq!(
             db.transparent.iter().map(|o| (o.outpoint().clone(), o.txout().clone())).collect::<Vec<_>>(),
             before_transparent,
@@ -1696,8 +1720,9 @@ pub(super) mod repair {
         );
         assert_eq!(db.transparent.iter().count(), 2, "the unspent output is back");
         // Every transaction is mined where it was, except the one whose only output the
-        // wallet has spent: no honest UTXO query lists a spent output, so nothing reports
-        // its height again (reviewer R6: say so in the app).
+        // wallet has spent: no honest UTXO query lists a spent output, so no block and no
+        // UTXO response reports its height again. The repair queued a status request for
+        // it, whose answer does (`audit_repair_asks_for_the_status_of_kept_foreign_transactions`).
         let after_txs: BTreeMap<TxId, TransactionEntry> =
             db.tx_table.iter().map(|(txid, tx)| (*txid, tx.clone())).collect();
         assert_eq!(after_txs.keys().collect::<Vec<_>>(), before_txs.keys().collect::<Vec<_>>());
@@ -1727,6 +1752,77 @@ pub(super) mod repair {
         assert!(db.suggest_scan_ranges().unwrap().is_empty(), "the rescan is complete");
         funded::assert_holds_every_kind_of_row(db);
         assert_writes_v1(db);
+    }
+
+    /// Review of the fixes, item 4. The repair un-mines every transaction, and one the wallet
+    /// did not create also forgets its expiry and observation height. The rescan mines again
+    /// what it finds in a block (notes, spends of notes) and what a UTXO response lists; the
+    /// transaction that funded a transparent output the wallet has since spent is in neither,
+    /// so its history row stayed unmined, shown as pending, for good. The repair now queues a
+    /// status request for each such kept transaction, and the server's answer settles it:
+    /// mined where it was, or, for a server that does not know it, the request ends.
+    #[test]
+    fn audit_repair_asks_for_the_status_of_kept_foreign_transactions() {
+        let mut st = funded_wallet();
+        st.generate_and_scan_empty_blocks(12);
+        let birthday = st.test_account().unwrap().birthday().height();
+        let tip = st.wallet().chain_tip_height().unwrap();
+        let before_kept = kept(st.wallet());
+        // The transaction that funded the transparent output the wallet shielded.
+        let funding = *before_kept.spent_transparent[0].0.txid();
+        let before = st.wallet().tx_table.get(&funding).cloned().unwrap();
+        assert!(before.created().is_none(), "the wallet did not create it");
+        let mined = before.mined_height().expect("mined before the repair");
+        let before_history = history(st.wallet())[&funding].clone();
+        let status = TransactionDataRequest::GetStatus(funding);
+        assert!(!st.wallet().transaction_data_requests().unwrap().contains(&status), "mined: nothing to ask");
+        let dropped = droppable_outputs(st.wallet());
+        let unspent = utxo_row(st.wallet(), &dropped[0]);
+
+        let two = [st.wallet().snapshot(), st.wallet().snapshot()];
+        st.wallet_mut().reset_for_rescan().expect("the repair");
+        {
+            let db = st.wallet();
+            assert_eq!(status_requests_added(db), BTreeSet::from([funding]), "the one transaction no rescan finds");
+            let after = kept(db);
+            let added: Vec<_> = after.retrieval.difference(&before_kept.retrieval).cloned().collect();
+            assert_eq!(added, vec![status_entry(&funding)], "exactly its status request is new");
+            assert!(db.transaction_data_requests().unwrap().contains(&status), "and it is asked for");
+            // Not for the transactions of the wallet's notes: the rescan finds those, and a
+            // server's word must not mine one it does not (reviewer R3).
+            for rn in db.received_notes.iter().filter(|rn| !created_by_wallet(db, &rn.txid())) {
+                assert!(!after.retrieval.contains(&status_entry(&rn.txid())), "{:?}", rn.note_id());
+            }
+        }
+        assert_writes_v1(st.wallet());
+
+        // The rescan alone leaves it unmined, as before; the request stays open.
+        st.wallet_mut().update_chain_tip(tip).unwrap();
+        st.wallet_mut().put_received_transparent_utxo(&unspent).unwrap();
+        rescan(&mut st, birthday, birthday + 3, tip);
+        assert_eq!(st.wallet().tx_table.get(&funding).unwrap().mined_height(), None);
+        assert!(st.wallet().transaction_data_requests().unwrap().contains(&status));
+        assert_ne!(history(st.wallet())[&funding], before_history, "the row a user saw as pending");
+
+        // The server's answer: mined where it was. The row is the one before the repair, and
+        // the request is at rest (kept, as every status request of a mined transaction is).
+        WalletWrite::set_transaction_status(st.wallet_mut(), funding, TransactionStatus::Mined(mined)).unwrap();
+        let after = st.wallet().tx_table.get(&funding).cloned().unwrap();
+        assert_eq!((after.mined_height(), after.block()), (Some(mined), before.block()));
+        assert_eq!(history(st.wallet())[&funding], before_history, "the history row is back");
+        assert!(!st.wallet().transaction_data_requests().unwrap().contains(&status));
+        assert_writes_v1(st.wallet());
+
+        // A server that does not know the transaction (or says it is in no block): the
+        // request ends, and the row stays unmined.
+        for (mut db, answer) in two.into_iter().zip([TransactionStatus::TxidNotRecognized, TransactionStatus::NotInMainChain]) {
+            db.reset_for_rescan().expect("the repair");
+            assert!(db.transaction_data_requests().unwrap().contains(&status));
+            WalletWrite::set_transaction_status(&mut db, funding, answer).unwrap();
+            assert!(!db.transaction_data_requests().unwrap().contains(&status), "{answer:?}");
+            assert!(!kept(&db).retrieval.contains(&status_entry(&funding)), "{answer:?}: the entry is gone");
+            assert_eq!(db.tx_table.get(&funding).unwrap().mined_height(), None);
+        }
     }
 
     /// The repair on the funded golden fixture (a blob as the live build wrote it): the

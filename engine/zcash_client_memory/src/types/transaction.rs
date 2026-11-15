@@ -462,6 +462,10 @@ impl TransactionTable {
     /// the transaction in a block again (`put_tx_meta`); raw data fetched again restores the
     /// expiry (`put_tx_data`). Transactions the wallet created keep both: it built them, and
     /// one still in the mempool must keep its inputs spent.
+    ///
+    /// A kept transaction that no block scan finds again (one that only funds or spends a
+    /// transparent output of the wallet) would stay like this, and its history row pending,
+    /// for good: `MemoryWalletDb::reset_for_rescan` queues a status request for each.
     pub(crate) fn reset_for_rescan(&mut self) {
         for entry in self.0.values_mut() {
             entry.block = None;

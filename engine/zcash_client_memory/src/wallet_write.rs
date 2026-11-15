@@ -193,7 +193,8 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// Kept: accounts and birthdays, addresses and their exposure, received notes with their
     /// memos, change flags and recorded spends, sent outputs with their memos, transactions
     /// with their raw data and fees, transparent outputs the wallet created or has a spend
-    /// recorded for, the transaction retrieval queue, the remaining output locks and the
+    /// recorded for, the transaction retrieval queue (with the status requests named below
+    /// added to it), the remaining output locks and the
     /// anchor retention interval. The blocks from the birthday to the chain tip are queued
     /// for scanning, overriding `Scanned`.
     ///
@@ -205,7 +206,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// spendable until the notes have their positions back: spend only once the rescan has
     /// completed. A sync pass puts the subtree roots again (honest roots insert into the
     /// empty trees), re-adds the unspent transparent outputs from the birthday, and asks
-    /// again for the status of the wallet's unmined transactions. Until that pass has put
+    /// again for the status of the wallet's unmined transactions; a status request is queued
+    /// here for each kept transaction the wallet did not create that funds a kept
+    /// transparent output or spends one, which no rescan would find. Until that pass has put
     /// subtree roots or scanned a block, `get_wallet_summary` returns `None`, as for a wallet
     /// that has not synced yet: there is nothing to estimate the tree sizes from.
     ///
@@ -836,6 +839,31 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .retain(|_, dependent| dependent.is_none_or(|d| !dropped_txs.contains(&d)));
         self.transparent.spend_map.retain(|(spender, _)| !dropped_txs.contains(spender));
         self.output_locks.0.retain(|(txid, _, _), _| !dropped_txs.contains(txid));
+
+        // The status of the kept transactions that no rescan finds again is asked from the
+        // server (review of the fixes, item 4): those the wallet did not create whose trace
+        // is a kept transparent output they fund, or one they are recorded as spending. A
+        // spent output is in no UTXO response and such a transaction holds nothing the wallet
+        // decrypts, so nothing would give it its height back: unmined, without an expiry, its
+        // history row read as pending for good. The answer settles it either way
+        // (`set_transaction_status`): mined at the height the server names, or, for a server
+        // that does not know it, the request ends and the row stays unmined.
+        //
+        // Only these. A transaction with a note of the wallet is mined again when the rescan
+        // finds it in a block, and by nothing else: a status answer is the server's word,
+        // which must not bring back a note of a transaction no block holds (reviewer R3). For
+        // these transparent ones the server's word adds nothing it could not claim with a
+        // UTXO response, and asking tells it nothing new: it already answers for the address.
+        let unsettled: BTreeSet<TxId> = self
+            .transparent
+            .iter()
+            .map(|o| *o.outpoint.txid())
+            .chain(self.transparent.spends.values().flatten().copied())
+            .filter(|txid| self.tx_table.get(txid).is_some_and(|t| t.created().is_none()))
+            .collect();
+        for txid in unsettled {
+            self.tx_retrieval_queue.queue_status(txid);
+        }
 
         // The scan queue. Below the birthday it stays, except that ranges an explicit rescan
         // had queued or scanned there are to be scanned again (their blocks are gone too).
