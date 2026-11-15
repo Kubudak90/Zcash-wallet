@@ -17,6 +17,8 @@
 // One page at a time opens the wallet (lib/tabLock.ts): every page saves its own
 // copy of the database over the stored one.
 
+// The clock's ceiling for the chain tip: a rule of mainnet's block times, not of one engine (pure, no wasm).
+import { tipCeiling } from '../engine/webzjs-upgrades';
 import {
   AddressMismatchError,
   EngineStoppedError,
@@ -1630,7 +1632,17 @@ export class WalletController {
 
   /**
    * Reads the network tip before and after a pass, while the engine can
-   * answer; null if the server did not.
+   * answer; null if the server did not, or not believably.
+   *
+   * A tip above the highest block the clock allows the chain (tipCeiling) was never the chain's
+   * (audit 2026-11-14, M2): the engine does not raise the wallet's tip to it (set_tip_ceiling;
+   * SyncProgress.tipDeferred counts what it left out), so the wallet can never get within
+   * CATCH_UP_BLOCKS of it. The highest answer is kept for the session, so one such answer, taken,
+   * left "reached the tip" false until the page reloaded: an upgrade's or a repair's copy was
+   * never dropped, spending stayed refused after a repair, and the catch-up never ended. Such
+   * an answer counts as none: nothing is kept of it, and a pass read against it has not reached
+   * a tip anyone vouches for. A tip kept from before is capped the same way, should the clock
+   * have been set back since.
    */
   private async readTip(): Promise<number | null> {
     try {
@@ -1640,8 +1652,13 @@ export class WalletController {
         this.eng.latestHeight(),
         sleep(TIP_TIMEOUT_MS).then(() => Promise.reject(new Error('no answer from the server for the chain tip'))),
       ]);
+      const ceiling = tipCeiling(new Date());
+      if (height > ceiling) {
+        console.warn(`the server reports tip ${height}, above ${ceiling} the clock allows; not taken as the network's tip`);
+        return null;
+      }
       // Servers behind one lightwalletd URL can be a block apart; never step back.
-      return Math.max(height, this.state.sync.networkTip ?? 0);
+      return Math.min(Math.max(height, this.state.sync.networkTip ?? 0), ceiling);
     } catch {
       return null;
     }

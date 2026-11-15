@@ -36,6 +36,7 @@ import {
   WalletMismatchError,
 } from '../../src/state/controller';
 import { AddressMismatchError, EngineStoppedError, OldDatabaseFormatError } from '../../src/engine';
+import { tipCeiling } from '../../src/engine/webzjs-upgrades';
 import { toBase64 } from '../../src/lib/bytes';
 import { serverAfterReload } from '../../src/lib/serverUrl';
 import { storage } from '../../src/lib/storage';
@@ -152,6 +153,74 @@ describe('new wallet birthday (audit 2026-11-14, L6)', () => {
   it('takes an honest tip under the cap as it is', async () => {
     await controller.boot();
     expect(await controller.newWalletBirthday()).toBe(newWalletBirthday(STUB_TIP));
+  });
+});
+
+// Review of the M2 fix: the engine does not take a tip above what the clock allows the chain
+// (tipCeiling), but the controller kept the highest tip any answer named, for the whole session.
+describe('the network tip the controller keeps (audit 2026-11-14, M2)', () => {
+  const inner = () => controller as unknown as { syncing: boolean; kickSync(): void; readTip(): Promise<number | null> };
+  const pass = async () => {
+    const before = h.engine.sync.mock.calls.length;
+    inner().kickSync();
+    await vi.waitFor(() => expect(h.engine.sync.mock.calls.length).toBeGreaterThan(before));
+    await vi.waitFor(() => expect(inner().syncing).toBe(false));
+  };
+
+  it('an answer above the ceiling is not the chain\'s tip: not kept, and no catch-up is counted to it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await vi.waitFor(() => expect(controller.getState().sync.status).toBe('idle'));
+    expect(controller.getState().sync.networkTip).toBe(STUB_TIP);
+
+    h.engine.latestHeight.mockResolvedValue(tipCeiling(new Date()) + 1);
+    await pass();
+    expect(controller.getState().sync).toMatchObject({ networkTip: STUB_TIP, catchUp: null, status: 'idle' });
+
+    // Honest again, a few blocks on: the wallet is at the tip, as it was.
+    h.engine.latestHeight.mockResolvedValue(STUB_TIP + 3);
+    await pass();
+    expect(controller.getState().sync).toMatchObject({ networkTip: STUB_TIP + 3, catchUp: null, status: 'idle' });
+  });
+
+  it('an answer at the ceiling or under it is taken, and the highest one is kept as before', async () => {
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await vi.waitFor(() => expect(controller.getState().sync.status).toBe('idle'));
+    stopController(controller);
+    await settleController(controller);
+    const ceiling = tipCeiling(new Date());
+    h.engine.latestHeight.mockResolvedValueOnce(ceiling);
+    expect(await inner().readTip()).toBe(ceiling);
+    h.engine.latestHeight.mockResolvedValueOnce(ceiling + 1);
+    expect(await inner().readTip()).toBeNull();
+    // Servers behind one URL can be a block apart: never a step back from the tip shown.
+    (controller as unknown as { setSync(p: object): void }).setSync({ networkTip: STUB_TIP + 5 });
+    h.engine.latestHeight.mockResolvedValueOnce(STUB_TIP + 4);
+    expect(await inner().readTip()).toBe(STUB_TIP + 5);
+  });
+
+  it('a kept tip is capped again when the clock steps back under it', async () => {
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    await vi.waitFor(() => expect(controller.getState().sync.status).toBe('idle'));
+    stopController(controller);
+    await settleController(controller);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    // A clock set a year ahead allowed a tip that the clock set right does not.
+    const now = Date.now();
+    vi.setSystemTime(now + 365 * 86_400_000);
+    const far = tipCeiling(new Date()) - 10;
+    h.engine.latestHeight.mockResolvedValueOnce(far);
+    expect(await inner().readTip()).toBe(far);
+    (controller as unknown as { setSync(p: object): void }).setSync({ networkTip: far });
+    vi.setSystemTime(now);
+    h.engine.latestHeight.mockResolvedValueOnce(STUB_TIP);
+    expect(await inner().readTip()).toBe(tipCeiling(new Date()));
   });
 });
 

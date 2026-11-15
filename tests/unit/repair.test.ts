@@ -32,6 +32,7 @@ import {
   WalletDataError,
 } from '../../src/state/controller';
 import { RepairableWalletError, type Summary } from '../../src/engine';
+import { tipCeiling } from '../../src/engine/webzjs-upgrades';
 import { decryptDb, encryptDb, type DbKey, type EncryptedBlob, type VaultRecord } from '../../src/lib/vault';
 
 // The opt-in repair rescan (audit 2026-11-14, REPAIR; reviewer issues D4-R4, D4-R9): the offer
@@ -397,6 +398,33 @@ describe('repairWallet()', () => {
     expect(backup()).toBeUndefined();
     expect(model.repaired).toBe(true);
     expect(h.engine.repair).toHaveBeenCalledTimes(1);
+  });
+
+  // Review of the M2 fix: the tip the controller keeps was the highest any answer of the session
+  // named, so one answer above what the clock allows the chain kept "reached the tip" false for
+  // the rest of the session: the copy stayed, and spending stayed refused.
+  it('one tip answer above what the clock allows does not keep the copy for the rest of the session', async () => {
+    brokenWallet(AT_TIP);
+    await openWallet();
+    await idle();
+    // One server of the pool reports a tip that cannot exist yet.
+    h.engine.latestHeight.mockResolvedValue(tipCeiling(new Date()) + 50_000);
+    await controller.repairWallet();
+    await idle();
+    // Not believed, so the wallet's own count says nothing about the tip: the copy stays.
+    expect(controller.getState().summary).toEqual(AT_TIP);
+    expect(backup()).toBeDefined();
+    expect(controller.getState().repairRescan).not.toBeNull();
+    expect(controller.getState().sync.networkTip ?? 0).toBeLessThanOrEqual(tipCeiling(new Date()));
+
+    // The next answers are honest: the rescan has reached the tip.
+    h.engine.latestHeight.mockResolvedValue(STUB_TIP);
+    inner().kickSync();
+    await until(() => controller.getState().repairRescan === null, 'the rescan to end');
+    expect(backup()).toBeUndefined();
+    expect(controller.getState().sync).toMatchObject({ networkTip: STUB_TIP, catchUp: null, status: 'idle' });
+    await controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {});
+    expect(h.engine.send).toHaveBeenCalledTimes(1);
   });
 
   it('a second repair before the rescan ended keeps the first copy, the original', async () => {
