@@ -288,7 +288,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .filter(|(rn, block, _, _)| self.note_has_confirmations(rn, Some(*block), target_height, &policy))
             .map(|(rn, _, _, _)| rn.note_id())
             .collect();
-        let required = self.required_conflict_notes(target, &confirmed);
+        let required = self.required_conflict_notes(&confirmed);
         if !required.is_empty() {
             // A stable sort: the required notes first, each group in the order above.
             eligible.sort_by_key(|(rn, _, _, _)| !required.contains(&rn.note_id()));

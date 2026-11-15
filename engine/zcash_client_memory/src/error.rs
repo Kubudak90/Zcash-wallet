@@ -176,6 +176,19 @@ impl Error {
     }
 }
 
+impl Error {
+    /// The numbers of an error with a [`code`](Self::code), for the glue to hand to JavaScript
+    /// with the code: `expiry_height` for `EarlierSendUnresolved` (the height up to which the
+    /// earlier payment can be mined, from which the app estimates when the chain floor reaches
+    /// it); none for the others.
+    pub fn details(&self) -> Vec<(&'static str, u32)> {
+        match self {
+            Error::EarlierSendUnresolved { expiry_height, .. } => vec![("expiry_height", u32::from(*expiry_height))],
+            _ => vec![],
+        }
+    }
+}
+
 /// Whether a note commitment tree error is a conflict between a stored node and one being
 /// inserted (audit 2026-11-14, M9): a subtree root or block range the server reports that
 /// differs from what the tree holds. `put_*_subtree_roots` returns `ShardTreeError` itself

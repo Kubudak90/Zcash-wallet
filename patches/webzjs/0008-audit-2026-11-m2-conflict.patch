@@ -13,23 +13,32 @@ mined and hides. The user pays again, and the server has both mined. The wait an
 checks of 0006 and 0007 are unchanged; what changes is that the second payment cannot be mined
 together with the first.
 
-- The rule (in the engine): while the wallet no longer counts an earlier send of its own that
-  pays someone outside the wallet, and the chain floor is below its expiry height, a new
-  payment must spend one of its inputs, or an output of a transaction that spent one of them.
-  The wallet database refuses to store a transaction that pays out and breaks it, for every
-  earlier send (`EarlierSendUnresolved`), and puts the notes that meet it first in every
-  selection. A transaction that pays only the wallet (a shielding) is not held to it.
+- The rule (in the engine): once the wall-clock wait of an earlier send of the wallet's own that
+  pays someone outside the wallet is over, and while the chain floor is below its expiry height,
+  a new payment must spend one of its inputs, or an output of a transaction this wallet built
+  that spent one of them (each link proven from the bytes the wallet built: never from which
+  transaction a server's compact block says spent a nullifier or carried a note). The switch is
+  the clock, not the tip, which a server can move back below the expiry height. The wallet
+  database refuses to store a transaction that pays out and breaks it, for every earlier send
+  (`EarlierSendUnresolved`, with `expiry_height`), and puts the notes that meet it first in
+  every selection. A transaction that pays only the wallet (a shielding) is not held to it.
 - `pczt_create` and `propose_transfer` propose through `propose_resolving_earlier_sends`: the
   greedy selector spends a pool alone when that pool covers the payment and drops the notes of
   the others, so with earlier sends to rule out the payment is proposed from one pool holding a
   note of each (Ironwood, Orchard, Sapling), then from all; the first proposal that rules out
-  every earlier send is taken, otherwise the refusal `EarlierSendUnresolved` (`expiry_height`)
-  before anything is built (or the proposal's own error where that is what failed). Without
+  every earlier send is taken, otherwise the refusal `EarlierSendUnresolved` (`expiry_height`,
+  `blocked`) before anything is built (or the proposal's own error where that is what failed).
+  `blocked` 1: nothing of an earlier send can be spent and nothing will become spendable (an
+  input spent by a transaction the wallet did not build, or locked while the server's tip puts
+  the send back under its expiry height): refused until the chain floor reaches its expiry
+  height. `blocked` 0: the change of a payment not confirmed yet, or too little in the pool for
+  this amount. Without
   earlier sends to rule out (always, with an honest server and nothing dropped) the proposal is
   the one before.
-- `pczt_send` and `create_proposed_transactions` keep the code of a wallet database refusal
-  (`EarlierSendUnresolved` from the store, without the height) instead of a generic error:
-  nothing was stored, nothing is broadcast.
+- `pczt_send` and `create_proposed_transactions` keep the code and the numbers of a wallet
+  database refusal (`EarlierSendUnresolved` from the store, with `expiry_height`) instead of a
+  generic error: nothing was stored, nothing is broadcast. `From<zcash_client_memory::Error>`
+  keeps the numbers too (`zcash_client_memory::Error::details`).
 - `WebWallet.set_chain_floor(height?)`: a height the real chain has surely reached by the
   device's clock (the app's `chainFloor`), applied before each proposal and send. An earlier
   send whose expiry height it reaches no longer has to be ruled out. Not saved.
@@ -38,16 +47,20 @@ together with the first.
 
 Tests: `tests/earlier_sends.rs` (two withheld sends built ten hours offline on a made-up tip; the
 payment after them spends an input of each, which it did not before: the selection took only
-the older note; and the chain floor ending the rule), and `expiry.rs`'s residual test, rewritten
+the older note; one more payment while that one is unconfirmed is refused with `blocked` 0; and
+the chain floor ending the rule), and `expiry.rs`'s residual test, rewritten
 as `residual_ten_hours_offline_no_longer_double_pays` (a PCZT prepared while the earlier send
 counted is refused at `pczt_send`, nothing stored or sent; the payment made after spends the
 earlier send's input).
 
-What it leaves open (see `earlier_sends.rs` and `MemoryWalletDb::set_chain_floor`): a server that
-had the earlier send mined and hides that from the wallet until the chain floor passes its
-expiry height, after which the user pays the same recipient again; a wallet restored elsewhere,
-or another copy of it, that has no record of the earlier send; an earlier send of another
-account of the wallet (refused, never ruled out: a payment spends one account's notes).
+What it costs: where an input of an earlier send was spent by a transaction the wallet did not
+build (another device with the same seed, or only a server's claim) and nothing the wallet built
+leads on from it, payments that pay out are refused until the chain floor reaches that send's
+expiry height (days); the same for an earlier send of another account (a payment spends one
+account's notes). What it leaves open (see `earlier_sends.rs`): a server that had the earlier
+send mined and hides that from the wallet until the chain floor passes its expiry height, after
+which the user pays the same recipient again; a wallet restored elsewhere, or another copy of
+it, that has no record of the earlier send.
 
 diff --git a/crates/webzjs-wallet/src/bindgen/wallet.rs b/crates/webzjs-wallet/src/bindgen/wallet.rs
 index bc500f6..da9e9d2 100644
@@ -76,27 +89,32 @@ index bc500f6..da9e9d2 100644
      ///
      /// A pass ends at the first batch boundary after its budget has run out, having scanned
 diff --git a/crates/webzjs-wallet/src/error.rs b/crates/webzjs-wallet/src/error.rs
-index e25ad69..ad22f0f 100644
+index e25ad69..0998f32 100644
 --- a/crates/webzjs-wallet/src/error.rs
 +++ b/crates/webzjs-wallet/src/error.rs
-@@ -161,6 +161,16 @@ pub enum Error {
+@@ -161,6 +161,21 @@ pub enum Error {
      /// is stored or broadcast.
      #[error("TipReadTimeout: Refusing to send: the server did not report its chain tip within {seconds} seconds. Nothing was sent; try again, or choose another server.")]
      TipReadTimeout { seconds: u32 },
-+    /// An earlier payment of this wallet, shown as expired, can still be mined (up to
++    /// An earlier payment of this wallet whose wait is over can still be mined (up to
 +    /// `expiry_height`), and no payment this wallet can build now spends anything of it
-+    /// (audit 2026-11-14, M2, the conflict rule; `zcash_client_memory::UnresolvedSend`): its
-+    /// funds are taken by a payment that is not confirmed yet, or they cannot pay this amount
-+    /// from their pool. Raised by `pczt_create` and `propose_transfer` before anything is built;
-+    /// `pczt_send` and `create_proposed_transactions` refuse to store such a transaction with
-+    /// the wallet database's own `EarlierSendUnresolved` (as [`Error::Coded`], without the
-+    /// height).
-+    #[error("EarlierSendUnresolved: Not building: an earlier payment of this wallet that shows as expired can still be mined, up to block {expiry_height}, and this payment cannot spend any of its funds now (they are waiting for a payment to confirm, or are too few for this amount). Without that both could be mined. Nothing was built or sent; try again in a few minutes, or with a smaller amount.")]
-+    EarlierSendUnresolved { expiry_height: u32 },
++    /// (audit 2026-11-14, M2, the conflict rule; `zcash_client_memory::UnresolvedSend`).
++    /// `blocked` 0: something of it may become spendable soon (the change of a payment that is
++    /// not confirmed yet), or it cannot pay this amount from its pool: try again in a few
++    /// minutes or with a smaller amount. `blocked` 1: nothing of it can be spent (an input
++    /// spent by a transaction this wallet did not build, or locked while the server's tip puts
++    /// the earlier payment back under its expiry height): payments that pay out are refused
++    /// until the chain floor reaches `expiry_height` (the app estimates when). Raised by
++    /// `pczt_create` and `propose_transfer` before anything is built; `pczt_send` and
++    /// `create_proposed_transactions` refuse to store such a transaction with the wallet
++    /// database's own `EarlierSendUnresolved` (as [`Error::Coded`], with `expiry_height` and
++    /// without `blocked`).
++    #[error("EarlierSendUnresolved: Not building: an earlier payment of this wallet can still be mined, up to block {expiry_height}, and this payment cannot spend any of its funds now (blocked: {blocked}; 0: they may become spendable soon or are too few for this amount, 1: none can be spent until the chain is past that block). Without that both could be mined. Nothing was built or sent.")]
++    EarlierSendUnresolved { expiry_height: u32, blocked: u32 },
      // The errors below also reach JavaScript with a stable code, like the three refusals above
      // (audit 2026-11-14, ERR-CODES, REPAIR-JS, M1).
      /// An error that had a code where it was raised, kept as its code and its text: a wallet
-@@ -197,7 +207,8 @@ impl Error {
+@@ -197,7 +212,8 @@ impl Error {
      /// (`pczt_create`, `pczt_shield`, `pczt_send`), `PcztWrongBranch` and `PcztExpired`
      /// (`pczt_send`); since the audit of 2026-11-14 (M2) also `WalletTipAhead`,
      /// `TipNotScanned` and `TipTimeImplausible` (`pczt_create`, `pczt_shield`), `TipAboveClock`
@@ -106,7 +124,7 @@ index e25ad69..ad22f0f 100644
      ///
      /// The wallet database's own codes (`zcash_client_memory::Error::code`, audit
      /// 2026-11-14), from `sync`, `get_wallet_summary` and every other call that reads or
-@@ -223,6 +234,7 @@ impl Error {
+@@ -223,6 +239,7 @@ impl Error {
              Error::TipTimeImplausible { .. } => Some("TipTimeImplausible"),
              Error::PcztExpiryTooFar { .. } => Some("PcztExpiryTooFar"),
              Error::TipReadTimeout { .. } => Some("TipReadTimeout"),
@@ -114,16 +132,41 @@ index e25ad69..ad22f0f 100644
              Error::Coded { code, .. } => Some(code),
              // Only when made directly: `From<zcash_client_memory::Error>` makes `Coded` of these.
              Error::MemoryClient(e) => e.code(),
-@@ -263,6 +275,7 @@ impl Error {
+@@ -263,6 +280,9 @@ impl Error {
                  vec![("expiry_height", *expiry_height), ("max_expiry", *max_expiry)]
              }
              Error::TipReadTimeout { seconds } => vec![("seconds", *seconds)],
-+            Error::EarlierSendUnresolved { expiry_height } => vec![("expiry_height", *expiry_height)],
++            Error::EarlierSendUnresolved { expiry_height, blocked } => {
++                vec![("expiry_height", *expiry_height), ("blocked", *blocked)]
++            }
              Error::Coded { details, .. } => details.clone(),
              _ => vec![],
          }
+@@ -325,6 +345,13 @@ pub(crate) fn wallet_error_code<E: std::error::Error + 'static>(e: &E) -> Option
+         .and_then(|e| e.code())
+ }
+ 
++/// A wallet database error inside another crate's error type as a coded [`Error`] (its code,
++/// numbers and text), if it is the memory backend's error and has a code.
++pub(crate) fn coded_wallet_error<E: std::error::Error + 'static>(e: &E) -> Option<Error> {
++    let e = (e as &(dyn std::error::Error + 'static)).downcast_ref::<zcash_client_memory::Error>()?;
++    e.code().map(|code| Error::coded(code, e.details(), e.to_string()))
++}
++
+ /// A JS `Error` with the error's text ([`Error::message`]) as message; an error with a
+ /// [`code`](Error::code) also gets the properties `code` (string) and its
+ /// [`details`](Error::details) (numbers), e.g. `{ message: "PcztExpired: Refusing to send: …",
+@@ -375,7 +402,7 @@ impl From<zcash_client_memory::Error> for Error {
+                 let text = e.to_string();
+                 // The backend's own coded variants start with the code already.
+                 let text = if has_code_prefix(&text, code) { text } else { format!("Memory client error: {text}") };
+-                Error::coded(code, vec![], text)
++                Error::coded(code, e.details(), text)
+             }
+             None => Error::MemoryClient(e),
+         }
 diff --git a/crates/webzjs-wallet/src/progress.rs b/crates/webzjs-wallet/src/progress.rs
-index a5f78df..cd79a6d 100644
+index a5f78df..52102c6 100644
 --- a/crates/webzjs-wallet/src/progress.rs
 +++ b/crates/webzjs-wallet/src/progress.rs
 @@ -25,8 +25,12 @@ use async_trait::async_trait;
@@ -151,7 +194,7 @@ index a5f78df..cd79a6d 100644
      /// Reports the scan queue to `counters` now and after every later write.
      fn report_scan_queue_to(&mut self, counters: Arc<SyncCounters>);
  
-@@ -297,6 +302,27 @@ pub trait ScanQueueSource {
+@@ -297,6 +302,24 @@ pub trait ScanQueueSource {
      /// database's chain tip at `now`, because the wallet has not scanned up to it, or because
      /// the times of the blocks it has scanned cannot be a real chain's.
      fn unbuildable_tip(&self, now: time::OffsetDateTime) -> Option<UnbuildableTip>;
@@ -159,27 +202,24 @@ index a5f78df..cd79a6d 100644
 +    /// A height the real chain has surely reached (`MemoryWalletDb::set_chain_floor`).
 +    fn set_chain_floor(&mut self, floor: Option<BlockHeight>);
 +
-+    /// `MemoryWalletDb::unresolved_send_pools`: each earlier send a payment at `target` must
-+    /// conflict with (txid, expiry height), with the pools in which `account` can spend
-+    /// something that rules it out.
++    /// `MemoryWalletDb::unresolved_send_pools`: each earlier send a payment must conflict with
++    /// (txid, expiry height), with the pools in which `account` can spend something that rules
++    /// it out at `target`, and, where there is none, whether something may become spendable
++    /// soon (`ResolutionOptions::waiting`).
 +    fn unresolved_send_pools(
 +        &self,
 +        account: <Self as InputSource>::AccountId,
 +        target: TargetHeight,
 +        policy: ConfirmationsPolicy,
-+    ) -> Result<Vec<(TxId, BlockHeight, Vec<ShieldedPool>)>, <Self as InputSource>::Error>;
++    ) -> Result<Vec<(TxId, BlockHeight, Vec<ShieldedPool>, bool)>, <Self as InputSource>::Error>;
 +
 +    /// `MemoryWalletDb::unresolved_send_missed_by`: the first earlier send that a transaction
-+    /// spending `inputs` at `target` leaves able to be mined with it.
-+    fn unresolved_send_missed_by(
-+        &self,
-+        target: BlockHeight,
-+        inputs: &[<Self as InputSource>::NoteRef],
-+    ) -> Option<(TxId, BlockHeight)>;
++    /// spending `inputs` leaves able to be mined with it.
++    fn unresolved_send_missed_by(&self, inputs: &[<Self as InputSource>::NoteRef]) -> Option<(TxId, BlockHeight)>;
  }
  
  impl<P: Parameters> ScanQueueSource for MemoryWalletDb<P> {
-@@ -315,6 +341,30 @@ impl<P: Parameters> ScanQueueSource for MemoryWalletDb<P> {
+@@ -315,6 +338,26 @@ impl<P: Parameters> ScanQueueSource for MemoryWalletDb<P> {
      fn unbuildable_tip(&self, now: time::OffsetDateTime) -> Option<UnbuildableTip> {
          MemoryWalletDb::unbuildable_tip(self, now)
      }
@@ -193,29 +233,25 @@ index a5f78df..cd79a6d 100644
 +        account: zcash_client_memory::AccountId,
 +        target: TargetHeight,
 +        policy: ConfirmationsPolicy,
-+    ) -> Result<Vec<(TxId, BlockHeight, Vec<ShieldedPool>)>, zcash_client_memory::Error> {
++    ) -> Result<Vec<(TxId, BlockHeight, Vec<ShieldedPool>, bool)>, zcash_client_memory::Error> {
 +        Ok(MemoryWalletDb::unresolved_send_pools(self, account, target, policy)?
 +            .into_iter()
-+            .map(|(send, pools)| (send.txid, send.expiry_height, pools.into_iter().collect()))
++            .map(|(send, options)| (send.txid, send.expiry_height, options.pools.into_iter().collect(), options.waiting))
 +            .collect())
 +    }
 +
-+    fn unresolved_send_missed_by(
-+        &self,
-+        target: BlockHeight,
-+        inputs: &[zcash_client_backend::wallet::NoteId],
-+    ) -> Option<(TxId, BlockHeight)> {
-+        MemoryWalletDb::unresolved_send_missed_by(self, target, inputs)
++    fn unresolved_send_missed_by(&self, inputs: &[zcash_client_backend::wallet::NoteId]) -> Option<(TxId, BlockHeight)> {
++        MemoryWalletDb::unresolved_send_missed_by(self, inputs)
 +    }
  }
  
  /// A `BlockCache` that forwards to another cache and reports progress to `SyncCounters`.
 diff --git a/crates/webzjs-wallet/src/tests/earlier_sends.rs b/crates/webzjs-wallet/src/tests/earlier_sends.rs
 new file mode 100644
-index 0000000..3a56b09
+index 0000000..94f6738
 --- /dev/null
 +++ b/crates/webzjs-wallet/src/tests/earlier_sends.rs
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,123 @@
 +//! Audit 2026-11-14, M2, the conflict rule: once the wallet no longer counts an earlier send of
 +//! its own (its expiry height passed on the wallet's chain and the wall-clock wait is over), a
 +//! new payment spends at least one input of it, so that the two cannot both be mined, however
@@ -229,7 +265,7 @@ index 0000000..3a56b09
 +use zcash_primitives::transaction::TxId;
 +
 +use super::expiry::{funded, send, status, stored, NOTE, REAL_TIP};
-+use super::nu7_pipeline::{chain_time, ironwood_spendable, tip, W};
++use super::nu7_pipeline::{chain_time, ironwood_spendable, recipient, tip, tx_count, W};
 +use crate::bindgen::transaction_history::TransactionStatusType;
 +
 +/// The nullifiers a stored transaction reveals (every shielded pool), read from its raw bytes:
@@ -309,6 +345,19 @@ index 0000000..3a56b09
 +    assert!(conflict(&wallet, p, alice).await, "P spends an input of C: at most one of them is mined");
 +    assert!(conflict(&wallet, p, x).await, "and one of X");
 +    assert_eq!(mock.count("SendTransaction"), 3);
++
++    // One more payment while P is not mined: both inputs are P's now, and P's change is not
++    // mined yet. Refused before anything is built, as one that may go through in a few minutes
++    // (`blocked` 0), with the expiry height of an earlier send.
++    let (_, x_expiry, _, _) = stored(&wallet, x).await;
++    let (_, c_expiry, _, _) = stored(&wallet, alice).await;
++    let txs = tx_count(&wallet).await;
++    let refused = wallet.pczt_create(c.account, recipient(), 100_000, None).await.expect_err("refused");
++    assert_eq!(refused.code(), Some("EarlierSendUnresolved"), "{refused}");
++    let details = refused.details();
++    assert!(details.contains(&("blocked", 0)), "{details:?}");
++    assert!(details.contains(&("expiry_height", x_expiry)) || details.contains(&("expiry_height", c_expiry)), "{details:?}");
++    assert_eq!(tx_count(&wallet).await, txs);
 +}
 +
 +/// The chain floor ends the rule: once the app's floor (a height the real chain has surely
@@ -327,7 +376,7 @@ index 0000000..3a56b09
 +    assert!(!conflict(&wallet, p, alice).await, "nothing of C any more");
 +}
 diff --git a/crates/webzjs-wallet/src/tests/expiry.rs b/crates/webzjs-wallet/src/tests/expiry.rs
-index 72f1c71..56d1d59 100644
+index 72f1c71..79ea56f 100644
 --- a/crates/webzjs-wallet/src/tests/expiry.rs
 +++ b/crates/webzjs-wallet/src/tests/expiry.rs
 @@ -9,8 +9,8 @@
@@ -418,7 +467,7 @@ index 72f1c71..56d1d59 100644
      clock.set(created + wait);
      wallet.set_tip_ceiling(None);
      wallet.sync().await.unwrap();
-@@ -356,6 +365,18 @@ async fn residual_ten_hours_offline_builds_on_an_inflated_tip() {
+@@ -356,6 +365,19 @@ async fn residual_ten_hours_offline_builds_on_an_inflated_tip() {
      assert_eq!(ironwood_spendable(&wallet, c.account).await, 2 * NOTE, "the input is spendable again");
      let real_tip_then = real_tip_now + u32::try_from(wait / 25).unwrap();
      assert!(real_tip_then + 1_000 < expiry, "the real chain is still 1,000 blocks short of the expiry height");
@@ -429,6 +478,7 @@ index 72f1c71..56d1d59 100644
 +    let refused = wallet.pczt_send(sign_and_prove(early, &c.usk)).await.expect_err("refused");
 +    assert_eq!(refused.code(), Some("EarlierSendUnresolved"), "{refused}");
 +    assert!(refused.message().starts_with("EarlierSendUnresolved: "), "{refused}");
++    assert_eq!(refused.details(), vec![("expiry_height", expiry)], "the store's refusal names the earlier send's expiry");
 +    assert_eq!((tx_count(&wallet).await, mock.count("SendTransaction")), (txs, sent), "nothing stored or sent");
 +
 +    // NEW: a payment made now spends the first one's input; the chain mines at most one of them.
@@ -447,7 +497,7 @@ index c201556..bfc0c7a 100644
  mod expiry;
 +mod earlier_sends;
 diff --git a/crates/webzjs-wallet/src/wallet.rs b/crates/webzjs-wallet/src/wallet.rs
-index 26febe2..e600e79 100644
+index 26febe2..55f930b 100644
 --- a/crates/webzjs-wallet/src/wallet.rs
 +++ b/crates/webzjs-wallet/src/wallet.rs
 @@ -144,6 +144,9 @@ pub struct Wallet<W, T> {
@@ -508,7 +558,7 @@ index 26febe2..e600e79 100644
      /// `Error::TipAboveClock` if the server's tip or the wallet's is above the tip ceiling.
      fn check_tip_ceiling(&self, network_tip: BlockHeight, wallet_tip: BlockHeight) -> Result<(), Error> {
          match self.ceiling() {
-@@ -722,6 +752,90 @@ where
+@@ -722,6 +752,98 @@ where
      /// update and its last batch; for that the catch-up is one pass with the wallet's pass
      /// budget (`sync`, not `sync_to_tip`: a restore that has hours to go is not run from
      /// here), and the refusal says that the wallet is still syncing.
@@ -525,7 +575,9 @@ index 26febe2..e600e79 100644
 +    /// `Error::EarlierSendUnresolved` (and the proposal error of the last try where that is
 +    /// what failed, e.g. too little money in all). The database refuses to store a transaction
 +    /// that breaks the rule anyway (`pczt_send`); this only spares the user a payment built,
-+    /// signed and proven for nothing.
++    /// signed and proven for nothing. The refusal says whether something may become spendable
++    /// soon (`blocked` 0, also where the pools could not pay this amount) or nothing can until
++    /// the chain floor reaches the earlier payment's expiry height (`blocked` 1).
 +    ///
 +    /// Without such payments (always, with an honest server and nothing dropped) this is the
 +    /// proposal as before.
@@ -561,18 +613,24 @@ index 26febe2..e600e79 100644
 +        if earlier.is_empty() {
 +            return propose(db, &SpendPolicy::default());
 +        }
-+        let refusal = |expiry: BlockHeight| Error::EarlierSendUnresolved { expiry_height: expiry.into() };
-+        if let Some((txid, expiry, _)) = earlier.iter().find(|(_, _, pools)| pools.is_empty()) {
++        let refusal = |expiry: BlockHeight, blocked: bool| Error::EarlierSendUnresolved {
++            expiry_height: expiry.into(),
++            blocked: u32::from(blocked),
++        };
++        // Where nothing can rule an earlier send out now: blocked if nothing may become
++        // spendable either (that send first, the one that lasts).
++        let stuck = || earlier.iter().filter(|(_, _, pools, _)| pools.is_empty());
++        if let Some((txid, expiry, _, waiting)) = stuck().find(|(_, _, _, waiting)| !waiting).or_else(|| stuck().next()) {
 +            tracing::warn!("proposal: nothing this account can spend now rules out the earlier send {txid}");
-+            return Err(refusal(*expiry));
++            return Err(refusal(*expiry, !waiting));
 +        }
 +        let mut policies: Vec<SpendPolicy> = [ShieldedPool::Ironwood, ShieldedPool::Orchard, ShieldedPool::Sapling]
 +            .into_iter()
-+            .filter(|pool| earlier.iter().all(|(_, _, pools)| pools.contains(pool)))
++            .filter(|pool| earlier.iter().all(|(_, _, pools, _)| pools.contains(pool)))
 +            .map(|pool| SpendPolicy::shielded_pools([pool]))
 +            .collect();
 +        policies.push(SpendPolicy::default());
-+        let mut outcome = Err(refusal(earlier[0].1));
++        let mut outcome = Err(refusal(earlier[0].1, false));
 +        for policy in &policies {
 +            outcome = match propose(db, policy) {
 +                Ok(proposal) => {
@@ -582,11 +640,11 @@ index 26febe2..e600e79 100644
 +                        .filter_map(|step| step.shielded_inputs())
 +                        .flat_map(|inputs| inputs.notes().iter().map(|note| *note.internal_note_id()))
 +                        .collect();
-+                    match db.unresolved_send_missed_by(target, &inputs) {
++                    match db.unresolved_send_missed_by(&inputs) {
 +                        None => return Ok(proposal),
 +                        Some((txid, expiry)) => {
 +                            tracing::warn!("proposal: spends nothing of the earlier send {txid}");
-+                            Err(refusal(expiry))
++                            Err(refusal(expiry, false))
 +                        }
 +                    }
 +                }
@@ -599,7 +657,7 @@ index 26febe2..e600e79 100644
      async fn catch_up_before_building(&self, action: &str) -> Result<BlockHeight, Error> {
          let mut network_tip = self.network_tip().await?;
          let not_synced = || Error::Generic(format!("Wallet has not been synced yet. Please sync before {action}."));
-@@ -813,8 +927,6 @@ where
+@@ -813,8 +935,6 @@ where
          to_address: ZcashAddress,
          value: u64,
      ) -> Result<Proposal<StandardFeeRule, NoteRef>, Error> {
@@ -608,7 +666,7 @@ index 26febe2..e600e79 100644
          let change_strategy = self.change_strategy().await?;
          let request = TransactionRequest::new(vec![Payment::without_memo(
              to_address,
-@@ -830,21 +942,8 @@ where
+@@ -830,21 +950,8 @@ where
                  .get_target_and_anchor_heights(self.min_confirmations.trusted())?
          );
          let mut db = self.db.write().await;
@@ -632,7 +690,7 @@ index 26febe2..e600e79 100644
          tracing::info!("Transfer proposal created");
          Ok(proposal)
      }
-@@ -884,7 +983,15 @@ where
+@@ -884,7 +991,14 @@ where
          )
          .map_err(|e| {
              tracing::error!("create_proposed_transactions failed: {:?}", e);
@@ -640,16 +698,15 @@ index 26febe2..e600e79 100644
 +            match &e {
 +                // The wallet database's refusal keeps its code (audit 2026-11-14, M2:
 +                // `EarlierSendUnresolved`): nothing was stored.
-+                zcash_client_backend::data_api::error::Error::DataSource(db_error) => match crate::error::wallet_error_code(db_error) {
-+                    Some(code) => Error::coded(code, vec![], db_error.to_string()),
-+                    None => Error::FailedToCreateTransaction,
-+                },
++                zcash_client_backend::data_api::error::Error::DataSource(db_error) => {
++                    crate::error::coded_wallet_error(db_error).unwrap_or(Error::FailedToCreateTransaction)
++                }
 +                _ => Error::FailedToCreateTransaction,
 +            }
          })?;
          Ok(transactions)
      }
-@@ -1088,21 +1195,8 @@ where
+@@ -1088,21 +1202,8 @@ where
          // Create the PCZT.
          let change_strategy = self.change_strategy().await?;
  
@@ -672,7 +729,7 @@ index 26febe2..e600e79 100644
          tracing::info!("PCZT proposal created");
          let pczt = create_pczt_from_proposal::<
              _,
-@@ -1252,6 +1346,7 @@ where
+@@ -1252,6 +1353,7 @@ where
              let network_tip = network_tip?;
              // A tip above what the device's clock allows vouches for nothing (M2).
              self.check_tip_ceiling(network_tip, wallet_tip)?;
@@ -680,7 +737,7 @@ index 26febe2..e600e79 100644
              extract_and_store_minable_pczt(&self.network, &mut *db, &self.clock, pczt, network_tip)?
          };
          self.send_authorized_transactions(&NonEmpty::new(txid))
-@@ -1284,7 +1379,7 @@ where
+@@ -1284,7 +1386,7 @@ where
      P: Parameters,
      DbT: WalletWrite + WalletCommitmentTrees,
      <DbT as WalletRead>::AccountId: DeserializeOwned,
@@ -689,7 +746,7 @@ index 26febe2..e600e79 100644
      <DbT as WalletCommitmentTrees>::Error: Debug,
  {
      boundary::check_minable(
-@@ -1306,7 +1401,15 @@ where
+@@ -1306,7 +1408,13 @@ where
          // Orchard-protocol bundle (Orchard, Ironwood) was made under.
          None,
      )
@@ -697,10 +754,8 @@ index 26febe2..e600e79 100644
 +    .map_err(|e| match &e {
 +        // The wallet database's refusal keeps its code (audit 2026-11-14, M2:
 +        // `EarlierSendUnresolved`): nothing was stored, so nothing is broadcast.
-+        zcash_client_backend::data_api::error::Error::DataSource(db_error) => match crate::error::wallet_error_code(db_error) {
-+            Some(code) => Error::coded(code, vec![], db_error.to_string()),
-+            None => Error::PcztSend(format!("Failed to extract and store transaction from PCZT: {:?}", e)),
-+        },
++        zcash_client_backend::data_api::error::Error::DataSource(db_error) => crate::error::coded_wallet_error(db_error)
++            .unwrap_or_else(|| Error::PcztSend(format!("Failed to extract and store transaction from PCZT: {:?}", e))),
 +        _ => Error::PcztSend(format!("Failed to extract and store transaction from PCZT: {:?}", e)),
 +    })
  }

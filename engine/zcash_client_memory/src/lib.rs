@@ -28,7 +28,7 @@ mod wallet_write;
 
 pub use block_source::*;
 pub use serialization::FORMAT_VERSION;
-pub use earlier_sends::UnresolvedSend;
+pub use earlier_sends::{ResolutionOptions, UnresolvedSend};
 pub use error::{Error, is_tree_conflict};
 pub use wallet_write::RescanReset;
 pub use types::{

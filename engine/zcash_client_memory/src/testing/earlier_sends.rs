@@ -36,16 +36,23 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 
-use crate::{MemBlockCache, MemoryWalletDb, earlier_sends::Spends, testing::TestMemDbFactory};
+use super::hardening::SharedCache;
+use crate::{MemoryWalletDb, earlier_sends::Spends, testing::TestMemDbFactory};
 
-type St = TestState<MemBlockCache, MemoryWalletDb<LocalNetwork>, LocalNetwork>;
+type St = TestState<SharedCache, MemoryWalletDb<LocalNetwork>, LocalNetwork>;
 
 /// A wallet with a Sapling note of each of `values` (oldest first), and a clock (which the
 /// test sets) at the test framework's.
 fn wallet(values: &[u64]) -> (St, Arc<AtomicI64>) {
+    wallet_with_cache(values, SharedCache::default())
+}
+
+/// [`wallet`], with a block cache the test keeps a handle to (to serve blocks as a server makes
+/// them up).
+fn wallet_with_cache(values: &[u64], cache: SharedCache) -> (St, Arc<AtomicI64>) {
     let mut st = TestBuilder::new()
         .with_data_store_factory(TestMemDbFactory::new())
-        .with_block_cache(MemBlockCache::new())
+        .with_block_cache(cache)
         .with_account_from_sapling_activation(BlockHash([0; 32]))
         .build();
     let dfvk = st.test_account_sapling().cloned().unwrap();
@@ -130,7 +137,7 @@ fn target(st: &St) -> BlockHeight {
 }
 
 fn unresolved(st: &St) -> Vec<TxId> {
-    st.wallet().unresolved_sends(target(st)).into_iter().map(|u| u.txid).collect()
+    st.wallet().unresolved_sends().into_iter().map(|u| u.txid).collect()
 }
 
 /// The chain passes the expiry height of every unmined send, and the clock the wall-clock wait
@@ -152,7 +159,13 @@ fn release(st: &mut St, clock: &Arc<AtomicI64>) {
         st.scan_cached_blocks(tip + 1, n as usize);
     }
     assert!(st.wallet().chain_tip_height().unwrap() >= expiry);
-    clock.store(until.unix_timestamp(), Relaxed);
+    // The test framework's clock (the creation time of what the wallet builds next) moves on
+    // with the wallet's.
+    let ahead = until.unix_timestamp() - clock.load(Relaxed);
+    if ahead > 0 {
+        st.clock().tick(std::time::Duration::from_secs(ahead as u64));
+        clock.store(until.unix_timestamp(), Relaxed);
+    }
 }
 
 fn earlier_send_unresolved(e: &crate::Error) -> bool {
@@ -321,15 +334,15 @@ fn the_rule_follows_a_spend_of_the_earlier_input_through_its_change() {
     assert_eq!(x_change.len(), 1);
 
     // X pending: C's input is X's now, X's change is not mined.
-    let pools = |st: &St| -> Vec<(TxId, BTreeSet<ShieldedPool>)> {
+    let pools = |st: &St| -> Vec<(TxId, BTreeSet<ShieldedPool>, bool)> {
         st.wallet()
             .unresolved_send_pools(account, target(st).into(), ConfirmationsPolicy::MIN)
             .unwrap()
             .into_iter()
-            .map(|(u, p)| (u.txid, p))
+            .map(|(u, o)| (u.txid, o.pools, o.waiting))
             .collect()
     };
-    assert_eq!(pools(&st), vec![(c, BTreeSet::new())]);
+    assert_eq!(pools(&st), vec![(c, BTreeSet::new(), true)], "nothing now; X's change, once mined");
     let to = someone_else(&st);
     let refused = propose(&mut st, &to, 10_000);
     let refused = build(&mut st, &refused).unwrap_err();
@@ -339,11 +352,11 @@ fn the_rule_follows_a_spend_of_the_earlier_input_through_its_change() {
     let (h, _) = st.generate_next_block_including(x);
     st.scan_cached_blocks(h, 1);
     assert_eq!(unresolved(&st), vec![c], "a mined X is not taken as C's end");
-    assert_eq!(pools(&st), vec![(c, BTreeSet::from([ShieldedPool::Sapling]))]);
+    assert_eq!(pools(&st), vec![(c, BTreeSet::from([ShieldedPool::Sapling]), false)]);
     let p2 = pay(&mut st, 10_000);
     let change_nf = *st.wallet().received_notes.get(&x_change[0]).unwrap().nullifier().unwrap();
     assert!(spends(&st, p2).nullifiers.contains(&change_nf), "P2 spends X's change");
-    assert_eq!(st.wallet().unresolved_send_missed_by(target(&st), &x_change), None);
+    assert_eq!(st.wallet().unresolved_send_missed_by(&x_change), None);
 }
 
 /// A repair rescan keeps the wallet's own sends: an unresolved send stays one, and until the
@@ -357,7 +370,7 @@ fn an_unresolved_send_stays_one_across_a_repair() {
     let tip = st.wallet().chain_tip_height().unwrap();
     let reset = st.wallet_mut().reset_for_rescan().unwrap();
     assert_eq!(unresolved(&st), vec![c]);
-    assert!(st.wallet().unresolved_sends(target(&st))[0].notes.is_empty(), "its input is not found yet");
+    assert!(st.wallet().unresolved_sends()[0].notes.is_empty(), "its input is not found yet");
     let from = reset.rescan_from;
     st.scan_cached_blocks(from, usize::try_from(u32::from(tip) - u32::from(from) + 1).unwrap());
     assert_eq!(unresolved(&st), vec![c]);
@@ -384,7 +397,7 @@ fn the_rule_stores_nothing_and_reads_old_wallets() {
     assert!(encode(st.wallet()) == before, "the floor is not encoded");
     let copy = MemoryWalletDb::decode_new(&before, *st.network(), crate::PRUNING_DEPTH as usize).unwrap();
     assert_eq!(copy.chain_floor(), None);
-    assert!(copy.unresolved_sends(target(&st)).is_empty(), "no clock: no rule");
+    assert!(copy.unresolved_sends().is_empty(), "no clock: no rule");
 
     golden(GOLDEN_FUNDED, funded_network());
     golden(GOLDEN_MAINNET, zcash_protocol::consensus::Network::MainNetwork);
@@ -399,11 +412,134 @@ fn golden<P: zcash_protocol::consensus::Parameters + Clone>(name: &str, network:
     let mut db = decode();
     db.set_wall_clock(Some(Arc::new(OffsetDateTime::now_utc)));
     db.set_chain_floor(Some(BlockHeight::from_u32(1)));
-    let tip = db.chain_tip_height().map_or(BlockHeight::from_u32(1), |h| h + 1);
-    let _ = db.unresolved_sends(tip);
+    let _ = db.unresolved_sends();
     let mut again = vec![];
     db.encode(&mut again).unwrap();
     let mut plain = vec![];
     decode().encode(&mut plain).unwrap();
     assert!(again == plain, "{name}: the same bytes with the rule as without");
+}
+
+/// Review of the conflict rule, F1, attack A: the server claims that a transaction the wallet
+/// did not build spent C's input, and pays the wallet in it. The block holds C's input's
+/// nullifier and outputs to the wallet, under a txid the server chose. Neither "it spent C's
+/// input" nor "the wallet received these notes in it" is anything but the server's word, so
+/// spending those notes rules nothing out: such a payment is not stored. (Before: those notes
+/// joined C's conflict set, the selection took one, and the store let the payment through,
+/// while the real chain can still mine C.)
+#[test]
+fn a_spend_of_the_earlier_input_the_wallet_did_not_build_leads_nowhere() {
+    let (mut st, clock) = wallet(&[100_000, 100_000]);
+    let [x, _] = notes(&st)[..] else { unreachable!() };
+    let c = pay(&mut st, 20_000);
+    release(&mut st, &clock);
+    assert_eq!(unresolved(&st), vec![c]);
+
+    // The server's block: a transaction spending x, paying the wallet 30,000 (and change to it).
+    let dfvk = st.test_account_sapling().cloned().unwrap();
+    let x_nf = match st.wallet().received_notes.get(&x).unwrap().nullifier().unwrap() {
+        crate::types::nullifier::Nullifier::Sapling(nf) => *nf,
+        _ => unreachable!("a Sapling note"),
+    };
+    let own = Address::Sapling(Box::new(dfvk.default_address().1));
+    let (h, _) = st.generate_next_block_spending(&dfvk, (x_nf, Zatoshis::const_from_u64(100_000)), own, Zatoshis::const_from_u64(30_000));
+    st.scan_cached_blocks(h, 1);
+    let y: Vec<TxId> = st.wallet().received_notes.spends_of(&x).filter(|t| **t != c).copied().collect();
+    assert_eq!(y.len(), 1, "the wallet took the server's word that x is spent");
+    assert!(st.wallet().received_notes.iter().any(|n| n.txid() == y[0]), "and that it received notes in that transaction");
+
+    // A payment now: nothing the wallet holds rules C out, and nothing will (the notes received
+    // in the server's transaction do not count): blocked until the floor reaches C's expiry.
+    let account = st.test_account().unwrap().id();
+    let options = st.wallet().unresolved_send_pools(account, target(&st).into(), ConfirmationsPolicy::MIN).unwrap();
+    assert_eq!(options.len(), 1);
+    assert!(options[0].1.pools.is_empty() && !options[0].1.waiting, "{:?}", options[0].1);
+    let count = st.wallet().tx_table.iter().count();
+    let to = someone_else(&st);
+    let proposal = propose(&mut st, &to, 20_000);
+    let refused = build(&mut st, &proposal).unwrap_err();
+    assert!(earlier_send_unresolved(&refused), "{refused}");
+    assert_eq!(st.wallet().tx_table.iter().count(), count, "nothing stored");
+}
+
+/// Review of the conflict rule, F1, attack B: the wallet's own payment P1 spent C's input. The
+/// server serves a block whose transaction carries P1's txid but a note to the wallet that P1
+/// does not create (here an Orchard one; P1 has no Orchard outputs). The note is recorded as
+/// received in P1, yet spending it does not need P1 in the chain: only notes whose commitments
+/// are P1's own outputs, from the bytes the wallet built, follow C. A payment spending that note
+/// is not stored; P1's real change, once mined, still rules C out.
+#[test]
+fn a_note_the_server_attributes_to_the_wallets_own_spend_leads_nowhere() {
+    let cache = SharedCache::default();
+    let (mut st, clock) = wallet_with_cache(&[100_000, 100_000], cache.clone());
+    let c = pay(&mut st, 20_000);
+    release(&mut st, &clock);
+    let p1 = pay(&mut st, 10_000);
+    assert!(conflict(&st, p1, c), "P1 spends C's input");
+
+    // A real-looking Orchard note to the wallet, served under P1's txid.
+    let orchard_fvk = st.test_account_orchard().cloned().unwrap();
+    let (h, _, _) = st.generate_next_block(&orchard_fvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(50_000));
+    let mut block = cache.block(h);
+    block.vtx[0].txid = p1.as_ref().to_vec();
+    cache.put(block);
+    st.scan_cached_blocks(h, 1);
+    let planted: Vec<NoteId> = st
+        .wallet()
+        .received_notes
+        .iter()
+        .filter(|n| n.txid() == p1 && n.pool() == ShieldedPool::Orchard)
+        .map(|n| n.note_id())
+        .collect();
+    assert_eq!(planted.len(), 1, "the note is recorded as received in P1");
+
+    // A payment from the Orchard pool, which spends that note: not stored.
+    let count = st.wallet().tx_table.iter().count();
+    let to = someone_else(&st);
+    let account = st.test_account().unwrap().id();
+    let request = TransactionRequest::new(vec![Payment::without_memo(
+        to.to_zcash_address(st.network()),
+        Zatoshis::const_from_u64(20_000),
+    )])
+    .unwrap();
+    let change = single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Orchard);
+    let policy = zcash_client_backend::data_api::wallet::input_selection::SpendPolicy::shielded_pools([ShieldedPool::Orchard]);
+    let proposal = st
+        .propose_transfer_with_policy(account, &GreedyInputSelector::new(), &change, request, ConfirmationsPolicy::MIN, &policy)
+        .unwrap();
+    assert_eq!(inputs(&proposal), BTreeSet::from([planted[0]]), "it spends the planted note");
+    let refused = build(&mut st, &proposal).unwrap_err();
+    assert!(earlier_send_unresolved(&refused), "{refused}");
+    assert_eq!(st.wallet().tx_table.iter().count(), count, "nothing stored");
+    assert!(st.wallet().unresolved_sends().iter().all(|u| !u.is_conflict_note(&planted[0])));
+}
+
+/// Review of the conflict rule, F2: whether an earlier send is followed is decided by the clock,
+/// not by the tip. The server raises the tip past C's expiry (C shows expired once its wait is
+/// over, and the user goes to pay again), then serves a reorg that brings the tip back to C's
+/// expiry height (truncation goes back up to 100 blocks, the expiry delta is 40 here, 120 after
+/// NU7). C counts as pending again: its input is locked. Before, C was then no longer followed
+/// and the payment was built from the other note and stored, while the real chain can still
+/// mine C. Now C stays followed and the payment is refused until its input is offered again.
+#[test]
+fn a_tip_moved_back_below_the_expiry_does_not_end_the_rule() {
+    use zcash_client_backend::data_api::WalletWrite;
+
+    let (mut st, clock) = wallet(&[100_000, 100_000]);
+    let c = pay(&mut st, 20_000);
+    release(&mut st, &clock);
+    let expiry = st.wallet().tx_table.get(&c).unwrap().expiry_height().unwrap();
+    assert_eq!(unresolved(&st), vec![c]);
+
+    st.wallet_mut().truncate_to_height(expiry - 1).unwrap();
+    assert!(st.wallet().chain_tip_height().unwrap() < expiry, "the tip is below C's expiry again");
+    assert!(st.wallet().tx_table.get(&c).unwrap().is_mined_or_unexpired_for(st.wallet().params(), target(&st)), "C counts by height");
+    assert_eq!(unresolved(&st), vec![c], "and is still followed");
+
+    let count = st.wallet().tx_table.iter().count();
+    let to = someone_else(&st);
+    let proposal = propose(&mut st, &to, 20_000);
+    let refused = build(&mut st, &proposal).unwrap_err();
+    assert!(earlier_send_unresolved(&refused), "{refused}");
+    assert_eq!(st.wallet().tx_table.iter().count(), count, "nothing stored");
 }
