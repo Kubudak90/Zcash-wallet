@@ -31,6 +31,7 @@ import {
   type Summary,
   type SyncProgress,
   type ZcashEngine,
+  ServerDataRefusedError,
 } from '../engine';
 import { isShieldedOnlyUnified, shieldedFallback } from '../lib/address';
 import { chainCeiling, newWalletBirthdayAt, shownBirthday } from '../lib/birthday';
@@ -124,6 +125,12 @@ export interface WalletState {
    * Never acted on by the controller itself. Null with an engine that cannot repair.
    */
   repairOffer: RepairOffer | null;
+  /**
+   * The last pass failed because the engine refused what the server sent, storing nothing
+   * (ServerDataRefusedError; audit 2026-11-14, review of M3/M8): the remedy is another server,
+   * never a repair, so no repair offer is made for it. Cleared by the next pass that ends well.
+   */
+  serverRefused: boolean;
   /** repairWallet() is running: no pass and no payment starts meanwhile. */
   repairing: boolean;
   /**
@@ -486,6 +493,7 @@ export class WalletController {
       dataProblem: null,
       vaultUpgradedFromV1: false,
       repairOffer: null,
+      serverRefused: false,
       repairing: false,
       repairRescan: null,
     };
@@ -1427,6 +1435,7 @@ export class WalletController {
       } else {
         this.setSync({ status: 'idle', error: null, catchUp: null, progress: null, stalled: false });
       }
+      if (this.state.serverRefused) this.set({ serverRefused: false });
     } catch (e) {
       if (e instanceof EngineStoppedError || this.stopped) {
         // engineStopped() has said so; nothing is retried.
@@ -1434,8 +1443,13 @@ export class WalletController {
       } else {
         console.warn('sync failed', e);
         this.setSync({ status: 'error', error: e instanceof Error ? e.message : String(e), catchUp: null, progress: null, stalled: false });
+        // A refused answer of the server is the server's fault: it says so, and it neither offers
+        // a repair nor counts towards a stuck sync (a lying server must not talk the user into
+        // wiping good state and scanning again against it).
+        const refused = e instanceof ServerDataRefusedError;
+        if (refused !== this.state.serverRefused) this.set({ serverRefused: refused });
         // What the pass's own failure means for a repair offer; the summary's has its own (readSummary).
-        if (!synced) this.passFailed(e, tipBefore !== null, before, scannedBefore);
+        if (!synced && !refused) this.passFailed(e, tipBefore !== null, before, scannedBefore);
       }
       delay = SYNC_RETRY_MS;
     } finally {
@@ -1585,6 +1599,7 @@ export class WalletController {
         summary: null,
         dataProblem: null,
         repairOffer: null,
+      serverRefused: false,
         repairRescan: { rescanFrom },
         unsavedSpend: false,
         sync: { ...this.state.sync, status: 'starting', error: null, catchUp: null, progress: null, stalled: false, queue },

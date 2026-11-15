@@ -86,7 +86,7 @@ export function Main() {
   const { t, lang } = useI18n();
   const controller = useController();
   // Leaving the screen mid-spend would hide its outcome, so navigation waits for it.
-  const { spending, upgradeRescan, sync, settings, engineServer, reloadPending, dataProblem, repairOffer, vaultUpgradedFromV1, meta } =
+  const { spending, upgradeRescan, sync, settings, engineServer, reloadPending, dataProblem, repairOffer, serverRefused, vaultUpgradedFromV1, meta } =
     useWallet();
   // Another tab stored another server since this page started its engine (audit 2026-11-14, L5).
   const nextServer = serverAfterReload(engineServer, settings.serverUrl);
@@ -206,6 +206,17 @@ export function Main() {
             </p>
             <button type="button" className="secondary" onClick={() => controller.restartEngine()}>
               {t('engine.reload')}
+            </button>
+          </Notice>
+        )}
+        {/* The server's answer was refused and nothing of it stored: another server, not a repair. */}
+        {serverRefused && (
+          <Notice tone="warn">
+            <p data-testid="server-refused" role="status">
+              {t('sync.serverDataRefused')}
+            </p>
+            <button type="button" className="secondary" onClick={() => setTab('settings')}>
+              {t('repair.openSettings')}
             </button>
           </Notice>
         )}

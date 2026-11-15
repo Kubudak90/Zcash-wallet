@@ -31,7 +31,7 @@ import {
   WalletController,
   WalletDataError,
 } from '../../src/state/controller';
-import { OldDatabaseFormatError, RepairableWalletError, type Summary } from '../../src/engine';
+import { OldDatabaseFormatError, RepairableWalletError, ServerDataRefusedError, type Summary } from '../../src/engine';
 import { tipCeiling } from '../../src/engine/webzjs-upgrades';
 import { storage } from '../../src/lib/storage';
 import { decryptDb, encryptDb, type DbKey, type EncryptedBlob, type VaultRecord } from '../../src/lib/vault';
@@ -233,6 +233,28 @@ describe('the repair offer is raised, and never acted on', () => {
     expect(h.engine.sync.mock.calls.length).toBeGreaterThanOrEqual(6);
     expect(offer()).toBeNull();
     expect(controller.getState().sync.status).toBe('error');
+  });
+
+  it('a refused answer of the server: named as the server\'s, never a repair offer, never a stuck sync', async () => {
+    fakeClock();
+    h.engine.sync.mockImplementation(async () => {
+      throw new ServerDataRefusedError({ cause: new Error('ServerDataRefused: a note above MAX_MONEY') });
+    });
+    await openWallet();
+    await idle();
+    expect(controller.getState().serverRefused).toBe(true);
+    expect(offer()).toBeNull();
+    // Well past the stuck rule's ten passes and thirty minutes: still no offer.
+    await elapse(45 * 60_000);
+    expect(h.engine.sync.mock.calls.length).toBeGreaterThan(10);
+    expect(controller.getState().serverRefused).toBe(true);
+    expect(offer()).toBeNull();
+    expect(h.engine.repair).not.toHaveBeenCalled();
+    // A pass that ends well takes the notice away.
+    h.engine.sync.mockImplementation(async () => {});
+    await elapse(10_000);
+    await idle();
+    expect(controller.getState().serverRefused).toBe(false);
   });
 
   it('an engine that cannot repair is offered nothing', async () => {

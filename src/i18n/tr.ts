@@ -147,9 +147,9 @@ export const tr: Record<MessageKey, string> = {
 
   // İsteğe bağlı onarım taraması (denetim 2026-11-14, REPAIR): öneri, onayı ve ardından gelen tarama.
   'repair.offer.conflict':
-    'Celari bu cüzdanı eşitleyemiyor: kaydettiği zincir verileri sunucunun bildirdikleriyle uyuşmuyor, bu yüzden her eşitleme başarısız oluyor. Paran güvende. Cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltir.',
+    'Celari bu cüzdanı eşitleyemiyor: kaydettiği zincir verileri sunucunun bildirdikleriyle uyuşmuyor, bu yüzden her eşitleme başarısız oluyor. Paran güvende. Yanlış zincir bildiren bir sunucu da aynı hataya yol açar: önce Ayarlar’dan güvendiğin başka bir sunucu seç. Eşitleme orada da başarısız olursa cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltir.',
   'repair.offer.range':
-    'Bu cüzdanın kayıtlı verilerinde geçerli hiçbir Zcash zincirinde bulunamayacak tutarlar var; bu yüzden Celari bakiyeyi hesaplayamıyor ve kayıtlı cüzdanın üzerine hiçbir şey kaydetmiyor. Paran güvende. Cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltir.',
+    'Bu cüzdanın kayıtlı verilerinde geçerli hiçbir Zcash zincirinde bulunamayacak tutarlar var; bu yüzden Celari bakiyeyi hesaplayamıyor ve kayıtlı cüzdanın üzerine hiçbir şey kaydetmiyor. Paran güvende. Böyle tutarlar bir sunucudan gelir: önce Ayarlar’dan güvendiğin başka bir sunucu seç, sonra cüzdanı onar; onarım cüzdanı yeniden tarar ve sorunu düzeltir.',
   'repair.offer.summary':
     'Celari bu cüzdanın bakiyesini kayıtlı verilerinden hesaplayamıyor; bu yüzden bakiye gösterilmiyor ve Celari bunu yapabilene kadar kayıtlı cüzdanın üzerine hiçbir şey kaydetmiyor. Paran güvende. Cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltebilir.',
   'repair.offer.stuck':

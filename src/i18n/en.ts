@@ -145,9 +145,9 @@ export const en = {
 
   // The opt-in repair rescan (audit 2026-11-14, REPAIR): the offer, its confirmation, the rescan after it.
   'repair.offer.conflict':
-    'Celari cannot sync this wallet: the chain data it has saved does not match what the server reports, so every sync fails. Your funds are safe. Repairing the wallet scans it again, which fixes this.',
+    'Celari cannot sync this wallet: the chain data it has saved does not match what the server reports, so every sync fails. Your funds are safe. A server that reports a wrong chain causes the same failure: first choose another server you trust in Settings. If the sync fails there too, repairing the wallet scans it again, which fixes this.',
   'repair.offer.range':
-    'This wallet’s saved data holds amounts that no valid Zcash chain contains, so Celari cannot work out the balance and saves nothing over the stored wallet. Your funds are safe. Repairing the wallet scans it again, which fixes this.',
+    'This wallet’s saved data holds amounts that no valid Zcash chain contains, so Celari cannot work out the balance and saves nothing over the stored wallet. Your funds are safe. Such amounts come from a server: first choose another server you trust in Settings, then repair the wallet, which scans it again and fixes this.',
   'repair.offer.summary':
     'Celari cannot work out this wallet’s balance from its saved data, so the balance is not shown, and Celari saves nothing over the stored wallet until it can. Your funds are safe. Repairing the wallet scans it again, which may fix this.',
   'repair.offer.stuck':

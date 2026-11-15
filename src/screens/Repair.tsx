@@ -101,7 +101,7 @@ export function RepairNotice({ onOpenSettings }: { onOpenSettings: () => void })
           <ErrorDetails error={offer.detail} />
           {!open && (
             <div className="repair-actions">
-              {offer.reason === 'stuck' && (
+              {offer.reason !== 'summary' && (
                 <button type="button" className="secondary" onClick={onOpenSettings}>
                   {t('repair.openSettings')}
                 </button>
