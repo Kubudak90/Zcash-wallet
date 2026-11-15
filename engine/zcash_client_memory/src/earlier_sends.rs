@@ -18,8 +18,8 @@
 //! transaction in the chain, which then holds the input's nullifier). Every link is proven from
 //! the bytes the wallet built, never from what scanning recorded: which transaction a server's
 //! compact block says spent a nullifier, and which transaction it says carried a note, are its
-//! labels, and a server can attach both to a real payment to the wallet. Mined at most one of
-//! the two, whatever the server does.
+//! labels, and a server can attach both to a real payment to the wallet. While the earlier send
+//! is followed, at most one of the two is mined, whatever the server does.
 //!
 //! The wallet stores no transaction that breaks the rule
 //! ([`MemoryWalletDb::check_resolves_earlier_sends`], from `store_transactions_to_be_sent`, the
@@ -35,9 +35,15 @@
 //! again): the switch is the clock, which a server cannot move.
 //!
 //! What it does not cover: a send the server had mined and hides from the wallet until the floor
-//! passes its expiry height, after which the user pays the same recipient again; and a send this
+//! passes its expiry height, after which the user pays the same recipient again; a send this
 //! wallet has no record of (one made by another copy of the wallet, or before a restore from the
-//! phrase).
+//! phrase); and a send the server reports as mined (reviewer, second pass). "Mined" is the
+//! server's word too and ends the rule, because the wallet then shows the send as confirmed, not
+//! as expired, and a user who sees that does not pay again. A server that shows it as expired,
+//! and serves a reorg that has it mined just as the user pays again (who has not looked at the
+//! history since), gets both mined. Nothing stored tells such a send from one that was mined on
+//! time, so the engine cannot keep following it; what would cover it is in the app (showing, on
+//! the confirmation step, a payment to the same recipient that changed state).
 //!
 //! Nothing here is stored: the set is derived from what every build since format version 1
 //! keeps (the transactions the wallet built with their raw bytes, creation time and expiry, its

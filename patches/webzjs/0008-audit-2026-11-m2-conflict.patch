@@ -60,7 +60,9 @@ expiry height (days); the same for an earlier send of another account (a payment
 account's notes). What it leaves open (see `earlier_sends.rs`): a server that had the earlier
 send mined and hides that from the wallet until the chain floor passes its expiry height, after
 which the user pays the same recipient again; a wallet restored elsewhere, or another copy of
-it, that has no record of the earlier send.
+it, that has no record of the earlier send; and a server that shows the earlier send as expired
+and then, by a reorg, as mined just as the user pays again (a send reported as mined is no
+longer followed: the wallet shows it as confirmed, and "mined" is the server's word).
 
 diff --git a/crates/webzjs-wallet/src/bindgen/wallet.rs b/crates/webzjs-wallet/src/bindgen/wallet.rs
 index bc500f6..da9e9d2 100644
