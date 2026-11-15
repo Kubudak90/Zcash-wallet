@@ -240,7 +240,7 @@ git -C "$R" checkout -q main
 
 ## The fakes for a release that passes.
 
-LIVE_SETTINGS='{"success": true, "result": {"compatibility_date": "2026-11-09", "compatibility_flags": [], "bindings": [{"type": "r2_bucket", "name": "WASM", "bucket_name": "celari-app-wasm"}], "logpush": false, "observability": {"enabled": false}}}'
+LIVE_SETTINGS='{"success": true, "result": {"compatibility_date": "2026-11-09", "compatibility_flags": [], "bindings": [{"type": "r2_bucket", "name": "WASM", "bucket_name": "celari-app-wasm"}], "logpush": false, "observability": {"enabled": true}}}'
 cfput() { printf '%s\n' "$2" >"$FAKE/cf/$(san "$1")"; }
 fresh() {
   rm -rf "$FAKE"
@@ -252,7 +252,7 @@ fresh() {
   echo true >"$FAKE/gh/pvr"
   printf 'Typecheck, unit and UI tests\tsuccess\nEngine dependencies (advisories, sources, licences)\tsuccess\nBuild WebZjs from source, production build, mainnet smoke test\tsuccess\nAttest the release hash list\tsuccess\n' >"$FAKE/gh/jobs"
   cfput accounts/acct/workers/scripts/celari-app/settings "$LIVE_SETTINGS"
-  cfput accounts/acct/workers/scripts/celari-app/subdomain '{"success": true, "result": {"enabled": true, "previews_enabled": true}}'
+  cfput accounts/acct/workers/scripts/celari-app/subdomain '{"success": true, "result": {"enabled": false, "previews_enabled": false}}'
   cfput 'accounts/acct/workers/domains?service=celari-app' '{"success": true, "result": [{"hostname": "app.celariwallet.com", "service": "celari-app"}, {"hostname": "celariwallet.com", "service": "celari-site"}]}'
   cfput 'zones?account.id=acct&per_page=50' '{"success": true, "result": [{"id": "z1"}]}'
   cfput zones/z1/workers/routes '{"success": true, "result": [{"pattern": "other.example/*", "script": "something-else"}]}'
@@ -260,7 +260,7 @@ fresh() {
   cfput accounts/acct/workers/scripts '{"success": true, "result": [{"id": "celari-app", "tag": "tag1"}]}'
   cfput accounts/acct/builds/workers/tag1/triggers '{"success": true, "result": []}'
   printf 404 >"$FAKE/site/nf.code"
-  printf 'content-type: text/plain\n' >"$FAKE/site/nf.headers"
+  printf 'content-type: text/html\n' >"$FAKE/site/nf.headers"
   printf 307 >"$FAKE/site/ix.code"
   printf 'location: /\n' >"$FAKE/site/ix.headers"
   r2store "$OLD_PATH" "$tmp/old.wasm" "$OLD_SHA"
@@ -801,16 +801,16 @@ cfput accounts/acct/workers/scripts/celari-app/settings "$(jq -c '.result.compat
 expect 0 "(l) ... deployed with --accept-config-change" "accept-config-change" release "$C" --accept-config-change
 
 fresh
-printf 'content-type: text/html\n' >"$FAKE/site/nf.headers"
-expect 1 "(l) the live not_found_handling differs (a 404 page)" "DIFFERS +not_found_handling" release "$C"
+printf 'content-type: text/plain\n' >"$FAKE/site/nf.headers"
+expect 1 "(l) the live not_found_handling differs (no 404 page)" "DIFFERS +not_found_handling" release "$C"
 
 fresh
 printf 200 >"$FAKE/site/nf.code"
 expect 1 "(l) the live not_found_handling differs (SPA fallback)" 'not_found_handling: live "single-page-application"' release "$C"
 
 fresh
-cfput accounts/acct/workers/scripts/celari-app/subdomain '{"success": true, "result": {"enabled": false, "previews_enabled": false}}'
-expect 1 "(l) workers.dev differs, and it is not undone by a rollback" "workers_dev: live false.*NOT restore" release "$C"
+cfput accounts/acct/workers/scripts/celari-app/subdomain '{"success": true, "result": {"enabled": true, "previews_enabled": false}}'
+expect 1 "(l) workers.dev differs, and it is not undone by a rollback" "workers_dev: live true.*NOT restore" release "$C"
 
 fresh
 cfput 'accounts/acct/workers/domains?service=celari-app' '{"success": true, "result": []}'

@@ -29,9 +29,9 @@ then deploy without these checks, and release.sh refuses while one is.
   paths (`config.mjs` checks it, and release.sh checks the list against the last signed release
   tag).
 - `cloudflare/wrangler.toml`: the Worker's settings, equal to the live ones (release.sh compares
-  them before every deploy). `workers_dev` stays on as it is live: wallets made on the
-  workers.dev address live in that origin's storage, so turning it off is a separate owner
-  decision (audit L17), after checking that address's traffic.
+  them before every deploy). `workers_dev` and `preview_urls` are off, as they are live (read on
+  2026-11-15): wallets made on a workers.dev address live in that origin's storage, so switching
+  such an address on or off is a separate owner decision (audit L17), never a deploy's.
 - `cloudflare/package.json` and `package-lock.json`: the pinned wrangler. release.sh installs it
   with `npm ci --ignore-scripts` for every deploy and every rollback; nothing here is run with
   `npx`, which would fetch whatever version is current.
@@ -49,11 +49,13 @@ they can see of them and say so; none of these is done by a script.
 - [ ] **Release signing key.** Add the public key to `.github/allowed_signers` (the file says
       how) in a reviewed pull request, and set `gpg.format ssh` and `user.signingkey` in the
       checkout that releases. release.sh refuses to deploy until git signs with a listed key.
-- [ ] **Live settings.** Replace every `# UNCONFIRMED` value of `deploy/cloudflare/wrangler.toml`
-      with the live one (`deploy/release.sh --show-live` prints them, read-only) in a reviewed
-      pull request. release.sh refuses to deploy while one is left.
-- [ ] **Private vulnerability reporting** (GitHub: Settings > Security > Private vulnerability
-      reporting). It is the only contact `SECURITY.md` and both `security.txt` files give, and
+- [x] **Live settings.** Every `# UNCONFIRMED` value of `deploy/cloudflare/wrangler.toml` was
+      replaced with the live one on 2026-11-15 (read-only, from the Cloudflare API). If a setting
+      of the live Worker is changed in the dashboard later, `deploy/release.sh --show-live` prints
+      the live values and release.sh refuses the difference until the file follows in a reviewed
+      pull request.
+- [x] **Private vulnerability reporting** (GitHub: Settings > Security > Private vulnerability
+      reporting; turned on 2026-11-15). It is the only contact `SECURITY.md` and both `security.txt` files give, and
       the link leads nowhere while it is off. release.sh asks GitHub and warns when it is
       disabled or cannot be read; it does not stop a release for it.
 - [ ] **Protect `main`** (a branch ruleset): pull requests with review, the CI jobs "Typecheck,
@@ -92,12 +94,9 @@ they can see of them and say so; none of these is done by a script.
   checkout, so they must be byte for byte those of `origin/main` (or of the commit being
   released); otherwise the release is refused. Everything else comes from the commit being
   released (`git show`), never from the working tree.
-- `deploy/cloudflare/wrangler.toml` still marks the settings nobody has read from the live
-  Worker yet `# UNCONFIRMED` (compatibility date and flags, preview URLs, logpush,
-  observability, `html_handling`, `not_found_handling`, custom domain or route). release.sh
-  refuses to deploy while one is left. `deploy/release.sh --show-live` prints the live values
-  (read-only) next to the file's; copy them in, drop the marks, and merge that through a reviewed
-  pull request.
+- `deploy/cloudflare/wrangler.toml` has no `# UNCONFIRMED` setting left (its values were read
+  from the live Worker on 2026-11-15); release.sh refuses to deploy while a file has one.
+  `deploy/release.sh --show-live` prints the live values (read-only) next to the file's.
 - `CELARI_TEST_*` variables replace gh, curl, npm, wrangler, the Cloudflare API and R2 with
   stand-ins for `tests/scripts/`. A run that has one set stops unless `CELARI_TEST_STANDINS=1`
   is set too, and then says in capitals that it is a test. They have no place in a real run.

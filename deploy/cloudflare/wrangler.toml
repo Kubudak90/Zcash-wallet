@@ -12,35 +12,39 @@
 # A line marked UNCONFIRMED holds a value nobody has read from the live Worker yet; release.sh
 # refuses to deploy while any is left. `deploy/release.sh --show-live` prints the live values
 # (read-only), so they can be copied here and the marks removed in a reviewed commit.
+# None is left: every value below was read from the live Worker on 2026-11-15 (the Cloudflare
+# API, read-only: the script's settings and subdomain, its deployed version 3 of 2026-11-09, the
+# account's custom domains and the zone's routes).
 #
 # Only the subset of TOML that deploy/cloudflare/config.mjs reads may be used here.
 
 name = "celari-app"
 main = "worker.js"
-compatibility_date = "2026-11-09" # UNCONFIRMED: the day the Worker and its R2 bucket were created
-compatibility_flags = [] # UNCONFIRMED
-# Enabled live today (audit L17). A wallet lives in its origin's storage, so whoever used the
-# app on the workers.dev address has a vault there; turning it off is an owner decision (L17),
-# after checking that address's traffic, never a side effect of a deploy (reviewer R3).
-workers_dev = true
-preview_urls = true # UNCONFIRMED: kept as live, for the same reason as workers_dev
+compatibility_date = "2026-11-09"
+compatibility_flags = []
+# Both off live (read on 2026-11-15; the audit of 2026-11-14, L17, took workers.dev for enabled).
+# A wallet lives in its origin's storage, so whoever used the app on the workers.dev address has
+# a vault there: turning that address on or off is an owner decision (L17), never a side effect
+# of a deploy (reviewer R3), which is why a deploy states what is live.
+workers_dev = false
+preview_urls = false
 # Variables set in the dashboard stay (there are none in this file).
 keep_vars = true
-logpush = false # UNCONFIRMED
+logpush = false
 
 [observability]
-enabled = false # UNCONFIRMED
+enabled = true
 
 [assets]
 directory = "./site"
 # The engines of engines.json, and nothing else, reach handler.js first; every other path is a
 # static asset. config.mjs checks that the two lists are the same.
 run_worker_first = ["/assets/webzjs_wallet_bg-lwSo2sct.wasm"]
-html_handling = "auto-trailing-slash" # UNCONFIRMED: the default
-not_found_handling = "none" # UNCONFIRMED: the default
+html_handling = "auto-trailing-slash"
+not_found_handling = "404-page"
 
 [[routes]]
-pattern = "app.celariwallet.com" # UNCONFIRMED: a custom domain, not a zone route
+pattern = "app.celariwallet.com" # a custom domain, not a zone route
 custom_domain = true
 
 # The engine wasm, uploaded by release.sh with its SHA-256 checksum, never overwritten.

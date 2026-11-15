@@ -29,26 +29,18 @@ describe('deploy/cloudflare/wrangler.toml', () => {
     expect(parseToml(TOML).data).toMatchObject({ main: 'worker.js', keep_vars: true, assets: { directory: './site' } });
   });
 
-  it('keeps workers.dev on, as it is live: wallets made there live in that origin (reviewer R3)', () => {
-    expect(cfg.workers_dev).toBe(true);
+  it('states workers.dev and preview URLs as they are live (off): a deploy never switches an origin on or off (reviewer R3)', () => {
+    expect(cfg.workers_dev).toBe(false);
+    expect(cfg.preview_urls).toBe(false);
   });
 
   it('holds no account id or token', () => {
     expect(TOML).not.toMatch(/account_id|api_token|[0-9a-f]{32}/i);
   });
 
-  it('marks every value not read from the live Worker, so release.sh refuses until they are', () => {
-    const marked = parseToml(TOML).unconfirmed.map((l) => l.split(':')[1]!.trim().split(' ')[0]);
-    expect(marked).toEqual([
-      'compatibility_date',
-      'compatibility_flags',
-      'preview_urls',
-      'logpush',
-      'enabled',
-      'html_handling',
-      'not_found_handling',
-      'pattern',
-    ]);
+  it('has no value left that was not read from the live Worker (release.sh refuses while one is)', () => {
+    expect(parseToml(TOML).unconfirmed).toEqual([]);
+    expect(cfg).toMatchObject({ compatibility_date: '2026-11-09', logpush: false, observability: true, not_found_handling: '404-page' });
   });
 
   it('routes exactly the engines of engines.json to the Worker', () => {
@@ -163,18 +155,18 @@ describe('the wrangler.toml reader', () => {
 
   it('refuses settings it does not compare with the live Worker, and settings left to defaults', () => {
     expect(() => expectedConfig(parseToml(`account_id = "x"\n${TOML}`))).toThrow();
-    expect(() => expectedConfig(parseToml(TOML.replace(/^workers_dev = true$/m, '')))).toThrow(/workers_dev must be stated/);
+    expect(() => expectedConfig(parseToml(TOML.replace(/^workers_dev = false$/m, '')))).toThrow(/workers_dev must be stated/);
     expect(() => expectedConfig(parseToml(TOML.replace(/^keep_vars = true$/m, 'keep_vars = false')))).toThrow(/keep_vars/);
   });
 
   it('reports each difference with the live Worker, and says which ones rollback does not undo (reviewer R2)', () => {
     const want = expectedConfig(parseToml(TOML));
     expect(diffConfig(want, { ...want }).differs).toBe(false);
-    const { lines, differs } = diffConfig(want, { ...want, workers_dev: false, not_found_handling: '404-page' });
+    const { lines, differs } = diffConfig(want, { ...want, workers_dev: true, not_found_handling: 'none' });
     expect(differs).toBe(true);
     expect(lines.filter((l) => l.startsWith('DIFFERS'))).toEqual([
-      'DIFFERS  workers_dev: live false, repository true (not versioned: wrangler rollback does NOT restore it)',
-      'DIFFERS  not_found_handling: live "404-page", repository "none" (versioned)',
+      'DIFFERS  workers_dev: live true, repository false (not versioned: wrangler rollback does NOT restore it)',
+      'DIFFERS  not_found_handling: live "none", repository "404-page" (versioned)',
     ]);
   });
 });
