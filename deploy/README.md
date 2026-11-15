@@ -49,13 +49,13 @@ they can see of them and say so; none of these is done by a script.
 - [ ] **Release signing key.** Add the public key to `.github/allowed_signers` (the file says
       how) in a reviewed pull request, and set `gpg.format ssh` and `user.signingkey` in the
       checkout that releases. release.sh refuses to deploy until git signs with a listed key.
-- [x] **Live settings.** Every `# UNCONFIRMED` value of `deploy/cloudflare/wrangler.toml` was
+- [ ] **Live settings.** Every `# UNCONFIRMED` value of `deploy/cloudflare/wrangler.toml` was
       replaced with the live one on 2026-11-15 (read-only, from the Cloudflare API). If a setting
       of the live Worker is changed in the dashboard later, `deploy/release.sh --show-live` prints
       the live values and release.sh refuses the difference until the file follows in a reviewed
       pull request.
-- [x] **Private vulnerability reporting** (GitHub: Settings > Security > Private vulnerability
-      reporting; turned on 2026-11-15). It is the only contact `SECURITY.md` and both `security.txt` files give, and
+- [ ] **Private vulnerability reporting** (GitHub: Settings > Security > Private vulnerability
+      reporting). It is the only contact `SECURITY.md` and both `security.txt` files give, and
       the link leads nowhere while it is off. release.sh asks GitHub and warns when it is
       disabled or cannot be read; it does not stop a release for it.
 - [ ] **Protect `main`** (a branch ruleset): pull requests with review, the CI jobs "Typecheck,
