@@ -471,6 +471,8 @@ export const tr: Record<MessageKey, string> = {
   'settings.serverTrust':
     'Celari bu sunucunun zincir hakkında söylediklerine inanır: dürüst olmayan bir sunucu hiç olmamış ödemeleri gösterebilir, gerçek ödemeleri gizleyebilir ya da gönderdiklerini iletmeyebilir. Yalnızca güveniyorsan kaydet ve büyük bir gelen ödemeye güvenmeden önce onu başka bir sunucuda ya da bir blok gezgininde kontrol et.',
   'settings.serverShort': 'Sunucu',
+  'settings.serverPending':
+    'Sunucu başka bir sekmede {next} olarak değiştirildi. Celari yeniden yüklenene kadar bu sekme {current} üzerinden eşitlemeyi sürdürür; yeniden yüklemek cüzdanı kilitler.',
   'settings.serverSave': 'Kaydet ve yeniden başlat',
   'settings.serverConfirmSave': 'Bu sunucuya güveniyorum, kaydet ve yeniden başlat',
   'settings.serverReset': 'Varsayılana dön',

@@ -470,6 +470,8 @@ export const en = {
   'settings.serverTrust':
     'Celari believes what this server says about the chain: a dishonest server can show payments that never happened, hide real ones, or not pass on what you send. Save it only if you trust it, and check a large incoming payment on another server or a block explorer before you rely on it.',
   'settings.serverShort': 'Server',
+  'settings.serverPending':
+    'The server was changed to {next} in another tab. This tab keeps syncing through {current} until Celari reloads; reloading locks the wallet.',
   'settings.serverSave': 'Save and restart',
   'settings.serverConfirmSave': 'I trust this server, save and restart',
   'settings.serverReset': 'Reset to default',

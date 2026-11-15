@@ -34,7 +34,7 @@ import { isShieldedOnlyUnified, shieldedFallback } from '../lib/address';
 import { chainCeiling, newWalletBirthdayAt, shownBirthday } from '../lib/birthday';
 import { canSpend, nextCheck, type NetworkCheck } from '../lib/network';
 import { isStuck, isWalletBusy, nextStuckStreak, repairableOffer, type RepairOffer, type StuckStreak } from '../lib/repair';
-import { normalizeServerUrl } from '../lib/serverUrl';
+import { serverAfterReload } from '../lib/serverUrl';
 import { DEFAULT_SERVER, sanitizeSettings } from '../lib/settings';
 import { storage, type SealedSlot, type Settings, type WalletMeta } from '../lib/storage';
 import { resendable } from '../lib/resend';
@@ -68,6 +68,14 @@ export interface WalletState {
    * current build saves, which the lock screen points out (audit 2026-11-14, L4.1, L4.2).
    */
   settingsInvalid: (keyof Settings)[];
+  /**
+   * The server this page's engine was started on (boot), null before: a page uses one server
+   * until it reloads. `settings.serverUrl` is what is stored, and another tab may have stored
+   * another since; then that one only takes effect with a reload (lib/serverUrl.ts
+   * serverAfterReload), and the page says so instead of showing it as the server in use
+   * (audit 2026-11-14, L5).
+   */
+  engineServer: string | null;
   meta: WalletMeta | null;
   accountId: number | null;
   summary: Summary | null;
@@ -381,9 +389,6 @@ async function requestPersistence(): Promise<void> {
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** A server address in the form two of them are compared in: normalised when it can be, else as it is. */
-const sameServerForm = (url: string) => normalizeServerUrl(url) ?? url;
-
 /** Asks before the tab is closed or reloaded while a spend is running. */
 function confirmLeave(e: BeforeUnloadEvent) {
   e.preventDefault();
@@ -393,8 +398,6 @@ function confirmLeave(e: BeforeUnloadEvent) {
 
 export class WalletController {
   private engine: ZcashEngine | null = null;
-  /** The server the engine was started on (boot); a page uses one server until it reloads. */
-  private engineServer: string | null = null;
   private key: DbKey | null = null;
   /**
    * The viewing key of the secret unlock opened (or createWallet stored): later password checks
@@ -464,6 +467,7 @@ export class WalletController {
       bootError: null,
       settings,
       settingsInvalid: sanitizeSettings(settings).invalid,
+      engineServer: null,
       meta: null,
       accountId: null,
       summary: null,
@@ -511,8 +515,10 @@ export class WalletController {
     try {
       if (!globalThis.crossOriginIsolated) throw new Error('isolation');
       const engine = await loadEngine();
-      await engine.init(this.state.settings.serverUrl);
-      this.engineServer = this.state.settings.serverUrl;
+      // The settings shown may change while the engine starts (reloadSettings); the server it got is this one.
+      const server = this.state.settings.serverUrl;
+      await engine.init(server);
+      this.set({ engineServer: server });
       // A setting of this browser, not of the wallet database: applied to every wallet the engine opens.
       engine.setHistoryEnhancement?.(this.state.settings.historyEnhancement);
       this.engine = engine;
@@ -1261,7 +1267,11 @@ export class WalletController {
   /**
    * Stores the settings in `patch`, and only those: each change is one read-modify-write of
    * what is stored now, so a page left open never writes back settings another tab changed
-   * since (audit 2026-11-14, L5). The page then shows what is stored.
+   * since (audit 2026-11-14, L5). The page then shows what is stored. A server another tab
+   * stored meanwhile comes back with it, and is not the one this page uses: the engine keeps the
+   * server it started on (WalletState.engineServer), Home names that one, and Main says that
+   * the stored one waits for a reload. Nothing reloads by itself here: a pass or a payment may
+   * be running.
    */
   async saveSettings(patch: Partial<Settings>, { restart = false } = {}): Promise<void> {
     const settings = await storage.updateSettings(patch);
@@ -1319,7 +1329,7 @@ export class WalletController {
       return false;
     }
     this.applySettings(stored);
-    return this.engineServer !== null && sameServerForm(stored.serverUrl) !== sameServerForm(this.engineServer);
+    return serverAfterReload(this.state.engineServer, stored.serverUrl) !== null;
   }
 
   // --- sync -------------------------------------------------------------------

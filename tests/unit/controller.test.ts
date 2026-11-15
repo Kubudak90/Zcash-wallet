@@ -37,6 +37,7 @@ import {
 } from '../../src/state/controller';
 import { AddressMismatchError, EngineStoppedError, OldDatabaseFormatError } from '../../src/engine';
 import { toBase64 } from '../../src/lib/bytes';
+import { serverAfterReload } from '../../src/lib/serverUrl';
 import { storage } from '../../src/lib/storage';
 import type { Settings } from '../../src/lib/settings';
 import { chainCeiling, newWalletBirthday } from '../../src/lib/birthday';
@@ -164,6 +165,33 @@ describe('settings (audit 2026-11-14, L5)', () => {
     await controller.saveSettings({ lang: 'tr' });
     expect(memory.get('settings')).toMatchObject({ serverUrl: B, lang: 'tr' });
     expect(controller.getState().settings).toMatchObject({ serverUrl: B, lang: 'tr' });
+  });
+
+  // Review of the fix: the page then showed B as its server on Home, while its engine, started
+  // on the boot server, went on syncing through that one.
+  it('after such a change the state still names the server the engine runs on, next to the stored one', async () => {
+    await storeWallet();
+    await controller.boot();
+    await controller.unlock(PASSWORD);
+    expect(controller.getState().engineServer).toBe(testSettings().serverUrl);
+    memory.set('settings', { ...testSettings(), serverUrl: B });
+    await controller.saveSettings({ hideBalances: true });
+    const { settings, engineServer } = controller.getState();
+    expect(settings).toMatchObject({ serverUrl: B, hideBalances: true });
+    expect(engineServer).toBe(testSettings().serverUrl);
+    expect(serverAfterReload(engineServer, settings.serverUrl)).toBe(B);
+    // Nothing reloads by itself: a pass or a payment may be running.
+    expect(h.reload).not.toHaveBeenCalled();
+    expect(h.engine.init).toHaveBeenCalledTimes(1);
+  });
+
+  it('the lock screen reading the settings again does the same', async () => {
+    await storeWallet();
+    await controller.boot();
+    expect(controller.getState().engineServer).toBe(testSettings().serverUrl);
+    memory.set('settings', { ...testSettings(), serverUrl: B });
+    await controller.reloadSettings();
+    expect(controller.getState()).toMatchObject({ engineServer: testSettings().serverUrl, settings: { serverUrl: B } });
   });
 
   it('unlocking reloads onto a server another tab stored, before deriving the password', async () => {

@@ -28,3 +28,17 @@ export function normalizeServerUrl(value: string): string | null {
   if (/[?#]/.test(value)) return null;
   return url.origin + url.pathname.replace(/\/+$/, '');
 }
+
+/** A server address in the form two of them are compared in: normalised when it can be, else as it is. */
+const comparedForm = (url: string) => normalizeServerUrl(url) ?? url;
+
+/**
+ * The stored server when it is another one than the page's engine was started on (`engineServer`;
+ * null before it has): the one the page moves to when it reloads, and until then not the one it
+ * uses (audit 2026-11-14, L5). Both are compared normalised, so a server stored as 'https://x/'
+ * by an older build is not another one than 'https://x' (reviewer D4-R12); null when they are
+ * the same.
+ */
+export function serverAfterReload(engineServer: string | null, stored: string): string | null {
+  return engineServer !== null && comparedForm(stored) !== comparedForm(engineServer) ? stored : null;
+}

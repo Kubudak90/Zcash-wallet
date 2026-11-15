@@ -3,7 +3,19 @@ import { generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english';
 import { expect, test } from './helpers';
 
-import { PASSWORD, UA, createWallet, fakeEngine, fillVerification, nav, saveServer, setHidden, setKnobs, storedEntry } from './helpers';
+import {
+  PASSWORD,
+  UA,
+  createWallet,
+  fakeEngine,
+  fillVerification,
+  nav,
+  putStoredEntry,
+  saveServer,
+  setHidden,
+  setKnobs,
+  storedEntry,
+} from './helpers';
 
 test('create, receive, send, shield, lock and unlock', async ({ page }) => {
   await createWallet(page);
@@ -293,6 +305,42 @@ test('"Remove wallet" puts the server back to the default and keeps the other se
   await nav(page, 'Settings');
   await expect(page.getByLabel('Server (lightwalletd gRPC-web proxy)')).toHaveValue('https://zcash-mainnet.chainsafe.dev');
   await expect(page.getByLabel('Auto-lock')).toHaveValue('30');
+});
+
+// Review of the L5 fix: a settings change in this tab reads back what another tab stored, and
+// Home then named a server this page's engine was not using.
+test('a server another tab chose shows as waiting for a reload, and Home names the one in use', async ({ page }) => {
+  await createWallet(page);
+  const card = page.locator('.privacy-card');
+  await expect(card).toContainText('zcash-mainnet.chainsafe.dev');
+  await expect(page.getByTestId('server-pending')).toBeHidden();
+
+  // Another tab (a lock screen's "Use the default server", or Settings elsewhere) stored a server.
+  await nav(page, 'Settings');
+  await page.getByLabel('Auto-lock').selectOption('30');
+  await expect.poll(async () => ((await storedEntry(page, 'settings')) as { autoLockMinutes?: number })?.autoLockMinutes).toBe(30);
+  await putStoredEntry(page, 'settings', {
+    ...((await storedEntry(page, 'settings')) as object),
+    serverUrl: 'https://lightd.example.com',
+  });
+  // An unrelated change here reads the stored settings back.
+  await page.getByLabel('Auto-lock').selectOption('60');
+
+  const pending = page.getByTestId('server-pending');
+  await expect(pending).toContainText('lightd.example.com');
+  await expect(pending).toContainText('zcash-mainnet.chainsafe.dev');
+  await nav(page, 'Balance');
+  await expect(pending).toBeVisible();
+  // The server this page syncs through, not the one it will use after a reload.
+  await expect(card).toContainText('zcash-mainnet.chainsafe.dev');
+  await expect(card).not.toContainText('lightd.example.com');
+
+  await pending.locator('..').getByRole('button', { name: 'Reload Celari' }).click();
+  await expect(page.getByRole('heading', { name: 'Your wallet is locked' })).toBeVisible();
+  await page.getByLabel('Password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await expect(card).toContainText('lightd.example.com');
+  await expect(page.getByTestId('server-pending')).toBeHidden();
 });
 
 test.describe('idle on the setup screens (audit 2026-11-14, L10)', () => {

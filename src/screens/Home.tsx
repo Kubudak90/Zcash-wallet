@@ -59,7 +59,7 @@ function PoolAmount({ zats }: { zats: bigint | undefined }) {
 
 export function Home({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
   const { t, lang } = useI18n();
-  const { summary, meta, ironwood, history, settings, spending } = useWallet();
+  const { summary, meta, ironwood, history, settings, engineServer, spending } = useWallet();
   const sync = useSyncView();
   const network = useNetworkView();
   const balances = useHideBalances();
@@ -324,7 +324,8 @@ export function Home({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
           <dl className="kv">
             <div className="kv-stack">
               <dt>{t('home.server')}</dt>
-              <dd className="mono">{hostOf(settings.serverUrl)}</dd>
+              {/* The server this page syncs through; one stored since waits for a reload (Main says so). */}
+              <dd className="mono">{hostOf(engineServer ?? settings.serverUrl)}</dd>
             </div>
             <div>
               <dt>{t('settings.historyEnhancement')}</dt>
