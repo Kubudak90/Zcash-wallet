@@ -18,7 +18,7 @@ import {
   ServerDataRefusedError,
   SpendRefusedError,
 } from './types';
-import { WEBZJS_UPGRADES } from './webzjs-upgrades';
+import { WEBZJS_UPGRADES, floorReachesAt } from './webzjs-upgrades';
 
 /**
  * `MemoryWalletDb::decode_new` (serialization.rs) refuses a blob that does not start
@@ -109,8 +109,23 @@ function refusal(e: unknown, message: string, trustText: boolean): SpendRefusedE
     // Audit 2026-11-14, M2, the conflict rule (patches/webzjs/0008): an earlier payment shown as
     // expired may still be mined, and this one cannot spend anything of it right now (from
     // pczt_create before anything is built; from pczt_send before anything is stored).
-    case 'EarlierSendUnresolved':
-      return new SpendRefusedError({ reason: 'earlierSendUnresolved' }, { cause: e });
+    case 'EarlierSendUnresolved': {
+      // `blocked` 1 (pczt_create): nothing of the earlier payment can be spent until the chain
+      // floor reaches its expiry height, so say when that is (an estimate, from chainFloor's
+      // inverse). 0 or absent (the store's refusal from pczt_send has no `blocked`): it may go
+      // through in a few minutes, or with a smaller amount.
+      const expiryHeight = num('expiry_height', undefined);
+      const blocked = props.blocked === 1;
+      return new SpendRefusedError(
+        {
+          reason: 'earlierSendUnresolved',
+          blocked,
+          expiryHeight,
+          resumesAt: blocked && expiryHeight !== null ? floorReachesAt(expiryHeight) : null,
+        },
+        { cause: e },
+      );
+    }
     default:
       return null;
   }

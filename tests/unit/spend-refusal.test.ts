@@ -4,8 +4,10 @@ import { describe, expect, it } from 'vitest';
 
 import { EngineStoppedError, SpendRefusedError, type SpendRefusal } from '../../src/engine/types';
 import { buildError, sendError } from '../../src/engine/webzjs-errors';
+import { chainFloor, floorReachesAt } from '../../src/engine/webzjs-upgrades';
+import { CHAIN_ANCHOR, NU7_ACTIVATION_HEIGHT } from '../../src/lib/birthday';
 import { translate, type Lang } from '../../src/i18n';
-import { fittingAmount, refusalText } from '../../src/lib/spendRefusal';
+import { fittingAmount, refusalText, resumeTime } from '../../src/lib/spendRefusal';
 
 // What the vendored engine threw in Chromium (final review E2E-2, the production wasm with the
 // form's own balance check switched off, final-e2e/logs/send-probe-2.log): plain Errors.
@@ -66,16 +68,16 @@ const TIP_NOT_SCANNED = refusal(
 );
 // Audit 2026-11-14, M2, the conflict rule (patches/webzjs/0008): from pczt_create with the
 // expiry height; from pczt_send as the wallet database's coded error, without numbers.
-const EARLIER_SEND_UNRESOLVED = refusal(
-  'EarlierSendUnresolved: Not building: an earlier payment of this wallet that shows as expired can still be mined, up to block 3546941, and this payment cannot spend any of its funds now (they are waiting for a payment to confirm, or are too few for this amount). Without that both could be mined. Nothing was built or sent; try again in a few minutes, or with a smaller amount.',
-  { code: 'EarlierSendUnresolved', expiry_height: 3_546_941 },
-);
+const earlierSendUnresolved = (blocked: 0 | 1) =>
+  refusal(
+    `EarlierSendUnresolved: Not building: an earlier payment of this wallet can still be mined, up to block 3546941, and this payment cannot spend any of its funds now (blocked: ${blocked}; 0: they may become spendable soon or are too few for this amount, 1: none can be spent until the chain is past that block). Without that both could be mined. Nothing was built or sent.`,
+    { code: 'EarlierSendUnresolved', expiry_height: 3_546_941, blocked },
+  );
 const EARLIER_SEND_UNRESOLVED_STORE = refusal(
   'EarlierSendUnresolved: an earlier payment of this wallet (9268274095c7e32495e5549277115bf4d436bd745646fe7362d7efb558a4e2da), shown as expired, can still be mined up to height 3546941, and this transaction spends none of its funds, so both could be mined. Nothing was stored or sent.',
-  { code: 'EarlierSendUnresolved' },
+  { code: 'EarlierSendUnresolved', expiry_height: 3_546_941 },
 );
 const M2_REFUSALS: [Error, SpendRefusal['reason']][] = [
-  [EARLIER_SEND_UNRESOLVED, 'earlierSendUnresolved'],
   [WALLET_TIP_AHEAD, 'walletTipAhead'],
   [TIP_NOT_SCANNED, 'stillSyncing'],
   [TIP_ABOVE_CLOCK, 'tipAboveClock'],
@@ -168,22 +170,74 @@ describe('the refusals of audit 2026-11-14, M2 and INFO-1', () => {
   });
 });
 
-// The conflict rule (patches/webzjs/0008): the wallet database's own refusal reaches pczt_send's
-// caller with its code (and no numbers); it was raised before anything was stored.
+// The conflict rule (patches/webzjs/0008): an earlier payment shown as expired may still be
+// mined, and this one cannot spend anything of it now. From pczt_create with `blocked` (1: until
+// the clock floor reaches the expiry height) and the expiry height; from pczt_send as the wallet
+// database's coded error, with the expiry height only.
 describe('EarlierSendUnresolved', () => {
-  it('is a refusal from the store as well, by its code only', () => {
-    expect(refusalOf(sendError(EARLIER_SEND_UNRESOLVED_STORE))).toEqual({ reason: 'earlierSendUnresolved' });
+  it('is a refusal that may pass soon unless the engine says it is blocked', () => {
+    expect(refusalOf(buildError(earlierSendUnresolved(0)))).toEqual({
+      reason: 'earlierSendUnresolved',
+      blocked: false,
+      expiryHeight: 3_546_941,
+      resumesAt: null,
+    });
+    expect(refusalOf(buildError(earlierSendUnresolved(1)))).toEqual({
+      reason: 'earlierSendUnresolved',
+      blocked: true,
+      expiryHeight: 3_546_941,
+      resumesAt: floorReachesAt(3_546_941),
+    });
+    // The store's refusal (pczt_send): by its code only, never blocked (building again tells).
+    expect(refusalOf(sendError(EARLIER_SEND_UNRESOLVED_STORE))).toEqual({
+      reason: 'earlierSendUnresolved',
+      blocked: false,
+      expiryHeight: 3_546_941,
+      resumesAt: null,
+    });
     const textOnly = new Error(EARLIER_SEND_UNRESOLVED_STORE.message);
     expect(sendError(textOnly)).toBe(textOnly);
+    // Stringified while building: still a refusal, without numbers.
+    expect(refusalOf(buildError(new Error(earlierSendUnresolved(1).message)))).toEqual({
+      reason: 'earlierSendUnresolved',
+      blocked: false,
+      expiryHeight: null,
+      resumesAt: null,
+    });
   });
 
-  it('says what to try in both languages', () => {
+  it('estimates when the clock floor reaches a height: the first moment chainFloor does', () => {
+    for (const height of [CHAIN_ANCHOR.height + 1, NU7_ACTIVATION_HEIGHT - 1, NU7_ACTIVATION_HEIGHT, NU7_ACTIVATION_HEIGHT + 1, 3_546_941, 3_700_000]) {
+      const at = floorReachesAt(height);
+      expect(chainFloor(new Date(at)), `${height}`).toBeGreaterThanOrEqual(height);
+      expect(chainFloor(new Date(at - 1000)), `${height}`).toBeLessThan(height);
+    }
+    // At or below the anchor: the anchor's time and the floor's two days of clock slack.
+    expect(floorReachesAt(CHAIN_ANCHOR.height)).toBe(CHAIN_ANCHOR.time + 2 * 86_400_000);
+    // After NU7, 30 s a block in the floor's terms.
+    expect(floorReachesAt(3_600_001) - floorReachesAt(3_600_000)).toBe(30_000);
+  });
+
+  it('says in both languages what is happening, and until about when', () => {
     for (const lang of ['en', 'tr'] as Lang[]) {
       const t = (key: Parameters<typeof translate>[1], vars?: Parameters<typeof translate>[2]) => translate(lang, key, vars);
-      const line = refusalText({ reason: 'earlierSendUnresolved' }, t, lang);
-      expect(line).toMatch(lang === 'tr' ? /daha küçük bir tutarla/ : /smaller amount/);
-      expect(line).toMatch(lang === 'tr' ? /Birkaç dakika sonra/ : /in a few minutes/);
+      const nothingSent = lang === 'tr' ? /^Hiçbir şey gönderilmedi/ : /^Nothing was sent/;
+      const soon = refusalText({ reason: 'earlierSendUnresolved', blocked: false, expiryHeight: 3_546_941, resumesAt: null }, t, lang);
+      expect(soon).toMatch(nothingSent);
+      expect(soon).toMatch(lang === 'tr' ? /daha küçük bir tutarla/ : /smaller amount/);
+      expect(soon).toMatch(lang === 'tr' ? /Birkaç dakika sonra/ : /in a few minutes/);
+
+      const resumesAt = floorReachesAt(3_546_941);
+      const blocked = refusalText({ reason: 'earlierSendUnresolved', blocked: true, expiryHeight: 3_546_941, resumesAt }, t, lang);
+      expect(blocked).toMatch(nothingSent);
+      expect(blocked).toContain(resumeTime(resumesAt, lang));
+      expect(blocked).toMatch(lang === 'tr' ? /tahmini/ : /an estimate/);
+      expect(blocked).not.toMatch(lang === 'tr' ? /Birkaç dakika/ : /few minutes/);
+      expect(blocked).not.toMatch(/\{when\}/);
+      // Blocked without a height to estimate from: the line that may pass soon.
+      expect(refusalText({ reason: 'earlierSendUnresolved', blocked: true, expiryHeight: null, resumesAt: null }, t, lang)).toBe(soon);
     }
+    expect(resumeTime(Date.UTC(2026, 10, 20, 12, 0), 'en')).toMatch(/2026/);
   });
 });
 

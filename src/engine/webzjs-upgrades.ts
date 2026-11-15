@@ -68,6 +68,23 @@ export function chainFloor(now: Date): number {
   return CHAIN_ANCHOR.height + slow + fast;
 }
 
+/**
+ * The first moment at which chainFloor reaches `height` (chainFloor(t) >= height), as a time in
+ * milliseconds: its inverse. An earlier payment whose expiry height the floor has reached can no
+ * longer be mined in any later block, and the engine stops making new payments spend something
+ * of it (patches/webzjs/0008, set_chain_floor). An estimate in the floor's own terms: the floor
+ * counts blocks slower than the chain runs and from a clock set back by two days, so the chain
+ * itself passes `height` well before this; and a device clock that is wrong moves it with it.
+ * At or below CHAIN_ANCHOR's height: the anchor's time plus the slack.
+ */
+export function floorReachesAt(height: number): number {
+  const blocks = Math.max(0, Math.ceil(height) - CHAIN_ANCHOR.height);
+  const slowBlocks = Math.max(0, NU7_ACTIVATION_HEIGHT - CHAIN_ANCHOR.height);
+  const slow = Math.min(blocks, slowBlocks);
+  const seconds = slow * FLOOR_BLOCK_SECONDS + (blocks - slow) * FLOOR_FAST_BLOCK_SECONDS;
+  return CHAIN_ANCHOR.time + CLOCK_SLACK_MS + seconds * 1000;
+}
+
 /** A device clock this far behind still does not lower the tip ceiling under the real chain. */
 const CEILING_CLOCK_SLACK_MS = 86_400_000;
 /**
