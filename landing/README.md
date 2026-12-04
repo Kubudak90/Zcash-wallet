@@ -26,9 +26,11 @@ to the wallet's keys).
   still. `prefers-reduced-motion` stops all of it, and every element rests in
   a readable state.
 - `vercel.json` is the Vercel project's configuration (project root
-  `landing/`, no build, output `public/`): a CSP that allows no scripts, no
-  inline styles and nothing from another origin, HSTS, no framing, and a
-  permanent redirect from www.celariwallet.com to celariwallet.com.
+  `landing/`, no build, output `public/`): a CSP that allows one script,
+  Ahrefs Web Analytics, from https://analytics.ahrefs.com, and beacons back
+  to that origin only; no inline styles and nothing else from another origin,
+  HSTS, no framing, and a permanent redirect from www.celariwallet.com to
+  celariwallet.com. `build.py` puts the snippet in `<head>` of both pages.
 - Deploying: the Vercel project `celari-site` (root `landing/`, output
   `public/`, not linked to Git) deploys a commit of `main` on request, like the
   wallet's `celari-app` deploys `deploy/app` (deploy/README.md).
