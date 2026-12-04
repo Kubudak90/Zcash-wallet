@@ -3,9 +3,11 @@
 Turkish (public/tr/index.html), from the one template and the texts below, so the
 two stay the same page. Run it after changing either: python3 landing/build.py
 
-The page has no scripts and loads nothing from another origin (vercel.json's
-CSP refuses both, and inline style attributes and <style> blocks too): every
-animation is CSS in site.css, and stops for prefers-reduced-motion. The look is
+The page loads one third-party script, Ahrefs Web Analytics, from
+https://analytics.ahrefs.com (vercel.json's CSP allows only that script and its
+beacons; it still refuses inline style attributes, <style> blocks, and
+everything else from another origin): every animation is CSS in site.css, and
+stops for prefers-reduced-motion. The look is
 the wallet's own (src/styles.css, src/styles/account.css): its light and dark
 tokens, its fonts and its engraved "C" (EngravedC in src/screens/AccountLayout.tsx,
 redrawn below from the same numbers). The logo's paths are read from
@@ -196,7 +198,7 @@ TEXT = {
             ('600', ',000', '600,000', 'PBKDF2-SHA256 rounds between your password and your keys'),
             ('24', '', '24', 'words in your recovery phrase, the only backup'),
             ('256', '', '256', 'bit AES-GCM on the phrase and the wallet database'),
-            ('0', '', '0', 'scripts on this page: its security policy refuses them'),
+            ('1', '', '1', 'analytics script on this page, from Ahrefs, allowed by the security policy'),
         ],
         'features_eyebrow': 'Why Celari',
         'features_h': 'Privacy you can check.',
@@ -272,7 +274,7 @@ TEXT = {
             ('600', '.000', '600.000', 'PBKDF2-SHA256 turu: şifrenle anahtarların arasında'),
             ('24', '', '24', 'kelime: kurtarma ifaden, tek yedeğin'),
             ('256', '', '256', 'bit AES-GCM: kelimelerin ve cüzdan veritabanın üzerinde'),
-            ('0', '', '0', 'script bu sayfada: güvenlik politikası hepsini reddeder'),
+            ('1', '', '1', 'analitik script bu sayfada, Ahrefs, güvenlik politikasının izin verdiği'),
         ],
         'features_eyebrow': 'Neden Celari',
         'features_h': 'Doğrulanabilen gizlilik.',
@@ -415,6 +417,7 @@ def page(t: dict) -> str:
     <link rel="preload" href="/fonts/fraunces-latin-opsz-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/fraunces-latin-opsz-italic.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/site.css" />
+    <script src="https://analytics.ahrefs.com/analytics.js" data-key="fdWHmEWo9G6wXIc51zR9MQ" async></script>
   </head>
   <body>
     <a class="skip" href="#main">{e(t['skip'])}</a>
