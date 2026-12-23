@@ -18,7 +18,7 @@ use zcash_client_backend::{
         ReceivedNotes, TargetValue,
         locking::LockFilter,
         scanning::ScanPriority,
-        wallet::{ConfirmationsPolicy, TargetHeight},
+        wallet::{ConfirmationsPolicy, SpendPurpose, TargetHeight},
     },
     wallet::{Note, NoteId, ReceivedNote},
 };
@@ -31,10 +31,12 @@ use zcash_protocol::{
 
 #[cfg(feature = "transparent-inputs")]
 use {
-    ::transparent::{address::TransparentAddress, bundle::OutPoint},
+    ::transparent::bundle::OutPoint,
     zcash_client_backend::{
         data_api::CoinbaseFilter, fees::StandardFeeRule, wallet::WalletTransparentOutput,
     },
+    zcash_keys::address::TransparentReceiver,
+    zcash_primitives::transaction::TxVersion,
 };
 
 use crate::{AccountId, MemoryWalletDb, ReceivedNote as StoredNote, error::Error};
@@ -143,10 +145,13 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         let (max_sh, sh_trusted) = self.shielding_inputs(rn.account_id(), &rn.txid());
         policy.confirmations_until_spendable(
             target_height,
+            SpendPurpose::Payment,
             PoolType::Shielded(rn.pool()),
             rn.recipient_key_scope(),
             mined_height,
             tx_trusted,
+            // Has no effect on shielded outputs.
+            false,
             max_sh,
             sh_trusted,
         ) == 0
@@ -167,7 +172,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         let target = BlockHeight::from(target_height);
         let mut out = vec![];
         let candidates: Vec<&StoredNote> = self
-            .selectable_base(account, pool, target, exclude, lock_filter, zip317::MARGINAL_FEE)
+            .selectable_base(account, pool, target, exclude, lock_filter, zip317::marginal_fee(&self.params, target))
             .filter(|rn| {
                 self.tx_table
                     .get(&rn.txid())
@@ -217,7 +222,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             return vec![];
         }
         let mut eligible = vec![];
-        for rn in self.selectable_base(account, pool, target, exclude, lock_filter, zip317::MARGINAL_FEE) {
+        for rn in self.selectable_base(account, pool, target, exclude, lock_filter, zip317::marginal_fee(&self.params, target)) {
             // Mined (in a scanned block) at or below the anchor.
             let Some(block) = self.tx_table.get(&rn.txid()).and_then(|t| t.block()) else {
                 continue;
@@ -733,9 +738,10 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
     #[cfg(feature = "transparent-inputs")]
     fn get_spendable_transparent_outputs(
         &self,
-        address: &TransparentAddress,
+        address: &TransparentReceiver,
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
+        spend_purpose: SpendPurpose,
         output_filter: CoinbaseFilter,
         lock_filter: LockFilter<'_>,
     ) -> Result<Vec<WalletTransparentOutput<Self::AccountId>>, Self::Error> {
@@ -743,6 +749,7 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
             core::slice::from_ref(address),
             target_height,
             confirmations_policy,
+            spend_purpose,
             output_filter,
             lock_filter,
         )
@@ -751,9 +758,10 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
     #[cfg(feature = "transparent-inputs")]
     fn get_spendable_transparent_outputs_for_addresses(
         &self,
-        addresses: &[TransparentAddress],
+        addresses: &[TransparentReceiver],
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
+        spend_purpose: SpendPurpose,
         output_filter: CoinbaseFilter,
         lock_filter: LockFilter<'_>,
     ) -> Result<Vec<WalletTransparentOutput<Self::AccountId>>, Self::Error> {
@@ -761,6 +769,7 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
             addresses,
             target_height,
             confirmations_policy,
+            spend_purpose,
             output_filter,
             lock_filter,
         )
@@ -771,9 +780,10 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
         &self,
         account: Self::AccountId,
         target_height: TargetHeight,
+        tx_version: TxVersion,
         confirmations_policy: ConfirmationsPolicy,
         output_filter: CoinbaseFilter,
-        address_allow_list: Option<&[TransparentAddress]>,
+        address_allow_list: Option<&[TransparentReceiver]>,
         target_value: TargetValue,
         max_inputs: usize,
         fee_rule: &StandardFeeRule,
@@ -782,6 +792,7 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
         self.select_spendable_transparent(
             account,
             target_height,
+            tx_version,
             confirmations_policy,
             output_filter,
             address_allow_list,

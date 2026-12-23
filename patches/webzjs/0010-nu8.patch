@@ -1,0 +1,850 @@
+The librustzcash releases of 2026-12: NU8 (branch 0x42E13092, mainnet block 3,685,000)
+
+Applies on top of 0009-history-recipients.patch, and builds only with the engine/ of the same
+commit (zcash_client_memory on the same crates) and its engine/webzjs.Cargo.lock.
+
+- Manifests: zcash_client_backend 0.26, zcash_primitives 0.32, zcash_protocol 0.12,
+  zcash_keys 0.18, zcash_transparent 0.13, zcash_address 0.15, zcash_proofs 0.32, pczt 0.11,
+  orchard 0.17, sapling-crypto 0.10.
+- Glue: what those releases changed in their interfaces (an outpoint's hash, the receiver of a
+  transparent address, the size limit a proposal takes: ZIP 273's default). A PCZT that a
+  signer or prover role cannot be opened on is refused (`PcztSign`, `PcztProve`). A spending
+  key may now lack a pool's key: signing with one that does is an error, never a signature left
+  out (Celari's keys come from a seed and have them all), and
+  `to_sapling_proof_generation_key` throws instead of returning.
+- The rules around an upgrade (boundary.rs) are written over every upgrade zcash_protocol
+  schedules, so NU8 needs no code there; the tests cover it at mainnet's height: the pause, a
+  PCZT of the old epoch, and a payment and a shielding built, signed, proven and sent in NU8.
+
+Transactions stay version 6. Version 7 and post-quantum receivers are not supported. The stored
+wallet does not change. See docs/engine-port.md, "NU8".
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 605d9d7..d03a4b2 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -39,34 +39,34 @@ console_error_panic_hook = { version = "0.1.7" }
+ tonic-web-wasm-client = "0.9.2"
+ tokio_with_wasm = { version = "0.7.1", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+ 
+-## Zcash dependencies - upstream crates.io releases of 2026-10-21 (NU6.2/NU6.3/NU7-aware)
+-zcash_keys = { version = "0.17.0", features = ["transparent-inputs", "orchard", "sapling", "unstable"] }
+-zcash_client_backend = { version = "0.25.0", default-features = false, features = ["sync", "lightwalletd-tonic", "orchard"] }
++## Zcash dependencies - upstream crates.io releases of 2026-12 (NU6.2/NU6.3/NU7/NU8-aware)
++zcash_keys = { version = "0.18.1", features = ["transparent-inputs", "orchard", "sapling", "unstable"] }
++zcash_client_backend = { version = "0.26.0", default-features = false, features = ["sync", "lightwalletd-tonic", "orchard"] }
+ # Celari: the ported wallet backend ships as readable source in the Celari repository
+ # (engine/zcash_client_memory), next to the WebZjs checkout (.webzjs/). It is reached through
+ # the symlink celari-engine -> ../engine, inside this workspace's directory: cargo derives a
+ # path package's -C metadata from its path relative to the workspace root, but from the
+ # absolute path for one outside it, which made the wasm depend on where the checkout was.
+ zcash_client_memory = { path = "celari-engine/zcash_client_memory", features = ["orchard", "transparent-inputs"] }
+-zcash_primitives = { version = "0.31.0" }
+-zcash_transparent = { version = "0.11.0", default-features = false }
+-zcash_address = { version = "0.14.0" }
+-zcash_proofs = { version = "0.31.0", default-features = false, features = ["bundled-prover", "multicore"] }
+-zip321 = { version = "0.10.0" }
++zcash_primitives = { version = "0.32.1" }
++zcash_transparent = { version = "0.13.1", default-features = false }
++zcash_address = { version = "0.15.1" }
++zcash_proofs = { version = "0.32.0", default-features = false, features = ["bundled-prover", "multicore"] }
++zip321 = { version = "0.11.0" }
+ zip32 = { version = "0.3" }
+-zcash_protocol = { version = "0.11.0", default-features = false }
+-pczt = { version = "0.10.0", default-features = false, features = ["orchard", "sapling", "transparent"] }
+-sapling = { package = "sapling-crypto", version = "0.9", default-features = false }
++zcash_protocol = { version = "0.12.1", default-features = false }
++pczt = { version = "0.11.0", default-features = false, features = ["orchard", "sapling", "transparent"] }
++sapling = { package = "sapling-crypto", version = "0.10", default-features = false }
+ bip32 = { version = "0.6", default-features = false, features = ["alloc"] }
+-orchard = { version = "0.16", default-features = false }
+-zcash_encoding = { version = "0.5", default-features = false }
+-zcash_script = { version = "0.6", default-features = false }
++orchard = { version = "0.17", default-features = false }
++zcash_encoding = { version = "0.6", default-features = false }
++zcash_script = { version = "0.7.1", default-features = false }
+ incrementalmerkletree = { version = "0.9", default-features = false }
+ shardtree = { version = "0.8" }
+ group = "0.14"
+ jubjub = "0.11"
+ secp256k1 = "0.33"
+-transparent = { package = "zcash_transparent", version = "0.11.0", default-features = false }
++transparent = { package = "zcash_transparent", version = "0.13.1", default-features = false }
+ bs58 = { version = "0.5", default-features = false, features = ["alloc", "check"] }
+ byteorder = "1"
+ static_assertions = "1"
+@@ -82,7 +82,7 @@ tonic = { version = "0.14", default-features = false }
+ 
+ 
+ # Used in Native tests
+-zcash_client_sqlite = { version = "0.23.0", default-features = false, features = ["unstable", "orchard"] }
++zcash_client_sqlite = { version = "0.24.0", default-features = false, features = ["unstable", "orchard"] }
+ 
+ getrandom = { version = "0.2", features = ["js"] }
+ getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+diff --git a/crates/webzjs-keys/src/error.rs b/crates/webzjs-keys/src/error.rs
+index e51d432..915ec5e 100644
+--- a/crates/webzjs-keys/src/error.rs
++++ b/crates/webzjs-keys/src/error.rs
+@@ -18,6 +18,8 @@ pub enum Error {
+     SeedFingerprint,
+     #[error("Failed to derive transparent address from UFVK")]
+     TransparentAddressDerivation,
++    #[error("The spending key has no Sapling key")]
++    NoSaplingKey,
+ }
+ 
+ impl From<Error> for JsValue {
+diff --git a/crates/webzjs-keys/src/keys.rs b/crates/webzjs-keys/src/keys.rs
+index e47e1f1..3e7091d 100644
+--- a/crates/webzjs-keys/src/keys.rs
++++ b/crates/webzjs-keys/src/keys.rs
+@@ -113,10 +113,11 @@ impl UnifiedSpendingKey {
+         }
+     }
+ 
+-    pub fn to_sapling_proof_generation_key(&self) -> ProofGenerationKey {
+-        ProofGenerationKey {
+-            inner: self.inner.sapling().expsk().proof_generation_key(),
+-        }
++    pub fn to_sapling_proof_generation_key(&self) -> Result<ProofGenerationKey, Error> {
++        let sapling = self.inner.sapling().ok_or(Error::NoSaplingKey)?;
++        Ok(ProofGenerationKey {
++            inner: sapling.expsk().proof_generation_key(),
++        })
+     }
+ }
+ 
+@@ -188,6 +189,7 @@ impl UnifiedFullViewingKey {
+             .map_err(|_| Error::TransparentAddressDerivation)?;
+         Ok(ua
+             .transparent()
++            .and_then(|receiver| receiver.legacy())
+             .map(|addr| zcash_keys::encoding::AddressCodec::encode(addr, &network)))
+     }
+ }
+diff --git a/crates/webzjs-keys/src/pczt_sign.rs b/crates/webzjs-keys/src/pczt_sign.rs
+index aca22df..e982daa 100644
+--- a/crates/webzjs-keys/src/pczt_sign.rs
++++ b/crates/webzjs-keys/src/pczt_sign.rs
+@@ -10,7 +10,7 @@ use std::str::FromStr;
+ use wasm_bindgen::prelude::wasm_bindgen;
+ use webzjs_common::{Network, Pczt};
+ use zcash_protocol::consensus::{NetworkConstants, Parameters};
+-use zcash_transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
++use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
+ 
+ /// Signs and applies signatures to a PCZT.
+ /// Should in a secure environment (e.g. Metamask snap).
+@@ -66,6 +66,7 @@ pub async fn pczt_sign_inner(
+     }
+     let mut keys = BTreeMap::<zip32::AccountId, Vec<KeyRef>>::new();
+     let pczt = Verifier::new(pczt)
++        .map_err(|e| Error::PcztSign(format!("Invalid PCZT: {:?}", e)))?
+         .with_orchard::<Infallible, _>(|bundle| {
+             for (index, action) in bundle.actions().iter().enumerate() {
+                 if let Some(account_index) =
+@@ -131,8 +132,8 @@ pub async fn pczt_sign_inner(
+         .with_transparent::<Infallible, _>(|bundle| {
+             for (index, input) in bundle.inputs().iter().enumerate() {
+                 for derivation in input.bip32_derivation().values() {
+-                    if let Some((account_index, scope, address_index)) = derivation
+-                        .extract_bip_44_fields(
++                    if let Some((account_index, scope, address_index)) = zcash_keys::keys::transparent::extract_bip_44_fields(
++                            derivation,
+                             &seed_fp,
+                             bip32::ChildNumber(
+                                 network.network_type().coin_type()
+@@ -154,13 +155,16 @@ pub async fn pczt_sign_inner(
+         })
+         .map_err(|e| Error::PcztSign(format!("Invalid PCZT: {:?}", e)))?
+         .finish();
+-    let mut signer = Signer::new(pczt)
++    let mut signer = Signer::new(pczt, network.network_type())
+         .map_err(|e| Error::PcztSign(format!("Failed to initialize Signer: {:?}", e)))?;
+     // Randomness for the spend authorization signatures: a CSPRNG seeded from the
+     // platform RNG (crypto.getRandomValues in the browser). Seeding is fallible, so a
+     // missing entropy source is an error here rather than a panic inside the signer.
+     let mut rng = StdRng::try_from_rng(&mut SysRng)
+         .map_err(|e| Error::PcztSign(format!("No secure randomness available: {e}")))?;
++    // A spending key may hold keys for only some protocols (zcash_keys 0.18). Celari's, made
++    // from a seed, holds them all; a missing one is an error, never a skipped signature.
++    let no_key = |pool: &str| Error::PcztSign(format!("The spending key has no {pool} key"));
+     for (_, spends) in keys {
+         // let usk = UnifiedSpendingKey::from_seed(&params, seed, account_index)?;
+         for keyref in spends {
+@@ -170,7 +174,9 @@ pub async fn pczt_sign_inner(
+                         .sign_orchard(
+                             &mut rng,
+                             index,
+-                            &orchard::keys::SpendAuthorizingKey::from(usk.orchard()),
++                            &orchard::keys::SpendAuthorizingKey::from(
++                                usk.orchard().ok_or_else(|| no_key("Orchard"))?,
++                            ),
+                         )
+                         .map_err(|e| {
+                             Error::PcztSign(format!(
+@@ -184,7 +190,9 @@ pub async fn pczt_sign_inner(
+                         .sign_ironwood(
+                             &mut rng,
+                             index,
+-                            &orchard::keys::SpendAuthorizingKey::from(usk.orchard()),
++                            &orchard::keys::SpendAuthorizingKey::from(
++                                usk.orchard().ok_or_else(|| no_key("Orchard"))?,
++                            ),
+                         )
+                         .map_err(|e| {
+                             Error::PcztSign(format!(
+@@ -195,7 +203,14 @@ pub async fn pczt_sign_inner(
+                 }
+                 KeyRef::Sapling { index } => {
+                     signer
+-                        .sign_sapling(&mut rng, index, usk.sapling().expsk().ask())
++                        .sign_sapling(
++                            &mut rng,
++                            index,
++                            usk.sapling()
++                                .ok_or_else(|| no_key("Sapling"))?
++                                .expsk()
++                                .ask(),
++                        )
+                         .map_err(|e| {
+                             Error::PcztSign(format!(
+                                 "Failed to sign Sapling spend {index}: {:?}",
+@@ -212,6 +227,7 @@ pub async fn pczt_sign_inner(
+                         .sign_transparent(
+                             index,
+                             &usk.transparent()
++                                .ok_or_else(|| no_key("transparent"))?
+                                 .derive_secret_key(scope, address_index)
+                                 .map_err(|e| {
+                                     Error::PcztSign(format!(
+diff --git a/crates/webzjs-wallet/src/bindgen/transaction_history.rs b/crates/webzjs-wallet/src/bindgen/transaction_history.rs
+index 52060c9..cb13d3a 100644
+--- a/crates/webzjs-wallet/src/bindgen/transaction_history.rs
++++ b/crates/webzjs-wallet/src/bindgen/transaction_history.rs
+@@ -311,7 +311,7 @@ pub fn extract_transaction_history<P: Parameters>(
+         .filter(|o| o.account_id() == account)
+     {
+         let value = output.txout().value().into_u64();
+-        let entry = tx_map.entry(*output.outpoint().txid()).or_default();
++        let entry = tx_map.entry(TxId::from_bytes(*output.outpoint().hash())).or_default();
+         // Saturating, here and above and below: outputs a server made up may add up to more
+         // than any amount (audit 2026-11-14, M3); the entry is then wrong, as it was, not a trap.
+         entry.received_value = entry.received_value.saturating_add(value);
+diff --git a/crates/webzjs-wallet/src/bindgen/wallet.rs b/crates/webzjs-wallet/src/bindgen/wallet.rs
+index da9e9d2..14cf62f 100644
+--- a/crates/webzjs-wallet/src/bindgen/wallet.rs
++++ b/crates/webzjs-wallet/src/bindgen/wallet.rs
+@@ -757,7 +757,7 @@ impl WebWallet {
+     ///
+     pub async fn get_current_address_transparent(&self, account_id: u32) -> Result<String, Error> {
+         if let Some(address) = self.inner.current_address(account_id.into()).await? {
+-            let taddr = address.transparent().ok_or_else(|| {
++            let taddr = address.transparent().and_then(|receiver| receiver.legacy()).ok_or_else(|| {
+                 Error::Generic("this account's address has no transparent receiver".to_string())
+             })?;
+             Ok(taddr.encode(&self.inner.network))
+diff --git a/crates/webzjs-wallet/src/data_requests.rs b/crates/webzjs-wallet/src/data_requests.rs
+index bc197a4..882ed7e 100644
+--- a/crates/webzjs-wallet/src/data_requests.rs
++++ b/crates/webzjs-wallet/src/data_requests.rs
+@@ -470,12 +470,17 @@ where
+                 // Not served (`is_served`).
+                 return Ok(());
+             };
++            // The wallet holds no post-quantum receiver, so it never asks about one.
++            let receiver = r.address();
++            let Some(address) = receiver.legacy() else {
++                return Ok(());
++            };
+             let start = r.block_range_start();
+             // The request's range is `start..end`; lightwalletd's is inclusive.
+             let last = BlockHeight::from_u32(u32::from(end).saturating_sub(1));
+             if end > start {
+                 let txs = source
+-                    .get_taddress_txids(r.address().encode(params), start, last)
++                    .get_taddress_txids(address.encode(params), start, last)
+                     .await
+                     .map_err(ServeError::Server)?;
+                 for raw in &txs {
+diff --git a/crates/webzjs-wallet/src/tests/address_check.rs b/crates/webzjs-wallet/src/tests/address_check.rs
+index b9a6ba1..b1f1f80 100644
+--- a/crates/webzjs-wallet/src/tests/address_check.rs
++++ b/crates/webzjs-wallet/src/tests/address_check.rs
+@@ -50,13 +50,9 @@ const GOLDEN_FUNDED: &[u8] = golden!("wallet-v1-funded-0ac25a7.bin");
+ /// The network of the funded golden wallet (the engine's `funded_network`).
+ fn funded_network() -> LocalNetwork {
+     let activation = BlockHeight::from_u32(100_000);
+-    LocalNetwork {
+-        nu6: Some(activation),
+-        nu6_1: Some(activation),
+-        nu6_2: Some(activation),
+-        nu6_3: Some(activation),
+-        ..zcash_client_backend::data_api::testing::TestBuilder::<(), ()>::DEFAULT_NETWORK
+-    }
++    zcash_client_backend::data_api::testing::TestBuilder::<(), ()>::DEFAULT_NETWORK
++        .activating_through(zcash_protocol::consensus::NetworkUpgrade::Nu6_3, activation)
++        .unwrap()
+ }
+ 
+ fn open<P: Parameters + Clone + Send + 'static>(bytes: &[u8], params: P) -> Wallet<MemoryWalletDb<P>, MockLwd> {
+@@ -264,7 +260,7 @@ async fn a_planted_address_row_is_refused() {
+     let planted = UnifiedAddress::from_receivers(
+         honest.orchard().copied(),
+         honest.sapling().copied(),
+-        other_wallets_address().transparent().copied(),
++        other_wallets_address().transparent().and_then(|t| t.legacy()).copied(),
+         None,
+         None,
+     )
+@@ -299,12 +295,12 @@ fn derives_address_is_exact() {
+         .address(j, UnifiedAddressRequest::unsafe_custom(ReceiverRequirement::Require, ReceiverRequirement::Omit, ReceiverRequirement::Omit))
+         .unwrap();
+     assert!(derives_address(&uivk, j, &orchard_only), "the receivers the address has, not the key's");
+-    let transparent_only = UnifiedAddress::from_receivers(None, None, ua.transparent().copied(), None, None).unwrap();
++    let transparent_only = UnifiedAddress::from_receivers(None, None, ua.transparent().and_then(|t| t.legacy()).copied(), None, None).unwrap();
+     assert!(!derives_address(&ufvk(9).to_unified_incoming_viewing_key(), j, &transparent_only));
+     let mixed = UnifiedAddress::from_receivers(
+         ua.orchard().copied(),
+         ua.sapling().copied(),
+-        ufvk(9).default_address(UnifiedAddressRequest::AllAvailableKeys).unwrap().0.transparent().copied(),
++        ufvk(9).default_address(UnifiedAddressRequest::AllAvailableKeys).unwrap().0.transparent().and_then(|t| t.legacy()).copied(),
+         None,
+         None,
+     )
+diff --git a/crates/webzjs-wallet/src/tests/boundary.rs b/crates/webzjs-wallet/src/tests/boundary.rs
+index deac62f..fedea5b 100644
+--- a/crates/webzjs-wallet/src/tests/boundary.rs
++++ b/crates/webzjs-wallet/src/tests/boundary.rs
+@@ -29,6 +29,8 @@ use webzjs_common::Network;
+ const NU7: u32 = 3_543_405;
+ const NU6_3_BRANCH: u32 = 0x37a5_165b;
+ const NU7_BRANCH: u32 = 0x7719_0ad9;
++const NU8: u32 = 3_685_000;
++const NU8_BRANCH: u32 = 0x42e1_3092;
+ fn h(height: u32) -> BlockHeight {
+     BlockHeight::from_u32(height)
+ }
+@@ -73,7 +75,7 @@ fn no_build_in_the_last_blocks_before_nu7() {
+             other => panic!("target {target}: {other:?}"),
+         }
+     }
+-    // After the activation block, the new epoch: no further upgrade is scheduled on mainnet.
++    // After the activation block, the new epoch, until the next upgrade's pause.
+     assert!(check_build_target(m, h(NU7 + 1)).is_ok());
+     assert!(check_build_target(m, h(NU7 + 2)).is_ok());
+ }
+@@ -171,7 +173,7 @@ fn check_minable_allows_the_zip318_crossing_expiry() {
+     use zcash_protocol::zip318::{expiry_height, BlockSpacing, EXPIRY_MODULUS};
+     let m = &Network::MainNetwork;
+     let spacing = BlockSpacing::for_network(m);
+-    for (branch, tip) in [(NU7_BRANCH, NU7 + 5_000), (NU7_BRANCH, NU7 + 400_000), (NU6_3_BRANCH, NU7 - 5_000)] {
++    for (branch, tip) in [(NU7_BRANCH, NU7 + 5_000), (NU8_BRANCH, NU7 + 400_000), (NU6_3_BRANCH, NU7 - 5_000)] {
+         let next = tip + 1;
+         let rolling = u32::from(expiry_height(&spacing, h(next)));
+         assert_eq!(rolling % EXPIRY_MODULUS, 0);
+@@ -197,15 +199,16 @@ fn check_minable_allows_a_crossing_when_next_is_below_a_period_boundary() {
+     let period = 3 * EXPIRY_MODULUS;
+     let boundary = (NU7 / period + 2) * period;
+     let next = boundary - 5;
++    let branch = u32::from(BranchId::for_height(m, h(next)));
+     // Built for a target 8 blocks above the next block: in the new period.
+     let built = u32::from(expiry_height(&spacing, h(next + 8)));
+     let at_next = u32::from(expiry_height(&spacing, h(next)));
+     assert_eq!(built, at_next + period, "the build is one period on");
+-    assert!(check_minable(m, NU7_BRANCH, built, h(next - 1)).is_ok());
++    assert!(check_minable(m, branch, built, h(next - 1)).is_ok());
+     // The old period's expiry, for a crossing built before the boundary, is fine too.
+-    assert!(check_minable(m, NU7_BRANCH, at_next, h(next - 1)).is_ok());
++    assert!(check_minable(m, branch, at_next, h(next - 1)).is_ok());
+     // Two periods on is not.
+-    assert!(matches!(check_minable(m, NU7_BRANCH, built + period, h(next - 1)), Err(Error::PcztExpiryTooFar { .. })));
++    assert!(matches!(check_minable(m, branch, built + period, h(next - 1)), Err(Error::PcztExpiryTooFar { .. })));
+ }
+ 
+ /// A mainnet wallet (real tree state at 3,533,399 as its birthday) whose view of the chain tip
+@@ -405,7 +408,7 @@ pub(crate) fn sign_and_prove(pczt: pczt::Pczt, usk: &zcash_keys::keys::UnifiedSp
+     let mut rng = secure_rng().unwrap();
+     let branch = *pczt.global().consensus_branch_id();
+     let pk = orchard::circuit::ProvingKey::build(orchard_circuit_version(branch).unwrap());
+-    let mut prover = pczt::roles::prover::Prover::new(pczt);
++    let mut prover = pczt::roles::prover::Prover::new(pczt).unwrap();
+     if prover.requires_orchard_proof() {
+         prover = prover.create_orchard_proof(&mut rng, &pk).unwrap();
+     }
+@@ -419,7 +422,7 @@ pub(crate) fn sign_and_prove(pczt: pczt::Pczt, usk: &zcash_keys::keys::UnifiedSp
+ /// The signing half of [`sign_and_prove`]: the account's Orchard and Ironwood spends signed
+ /// with `usk`, nothing proven (for `Wallet::pczt_prove`, which proves Sapling outputs too).
+ pub(crate) fn sign(pczt: pczt::Pczt, usk: &zcash_keys::keys::UnifiedSpendingKey) -> pczt::Pczt {
+-    let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
++    let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard().expect("an Orchard key"));
+     // The account's own spends carry a ZIP 32 derivation (dummy spends do not, and the IO
+     // finalizer signed them), found as webzjs-keys' `pczt_sign` finds them.
+     let own = |bundle: &orchard::pczt::Bundle| -> Vec<usize> {
+@@ -433,6 +436,7 @@ pub(crate) fn sign(pczt: pczt::Pczt, usk: &zcash_keys::keys::UnifiedSpendingKey)
+     };
+     let (mut own_orchard, mut own_ironwood) = (vec![], vec![]);
+     let pczt = pczt::roles::verifier::Verifier::new(pczt)
++        .unwrap()
+         .with_orchard::<Infallible, _>(|bundle| {
+             own_orchard = own(bundle);
+             Ok(())
+@@ -446,7 +450,11 @@ pub(crate) fn sign(pczt: pczt::Pczt, usk: &zcash_keys::keys::UnifiedSpendingKey)
+         .finish();
+     assert!(!own_orchard.is_empty() || !own_ironwood.is_empty(), "the PCZT spends the account's notes");
+     let mut rng = secure_rng().unwrap();
+-    let mut signer = pczt::roles::signer::Signer::new(pczt).unwrap();
++    let network = match *pczt.global().coin_type() {
++        133 => zcash_protocol::consensus::NetworkType::Main,
++        _ => zcash_protocol::consensus::NetworkType::Regtest,
++    };
++    let mut signer = pczt::roles::signer::Signer::new(pczt, network).unwrap();
+     for i in own_orchard {
+         signer.sign_orchard(&mut rng, i, &ask).unwrap();
+     }
+@@ -543,3 +551,26 @@ fn encode(db: &MemoryWalletDb<zcash_protocol::local_consensus::LocalNetwork>) ->
+     db.encode(&mut bytes).unwrap();
+     bytes
+ }
++
++/// The rules above are the same at NU8, mainnet's next upgrade.
++#[test]
++fn the_same_rules_hold_at_nu8() {
++    let m = &Network::MainNetwork;
++    assert_eq!(MAIN_NETWORK.activation_height(NetworkUpgrade::Nu8), Some(h(NU8)));
++    assert_eq!(u32::from(BranchId::for_height(&MAIN_NETWORK, h(NU8 - 1))), NU7_BRANCH);
++    assert_eq!(u32::from(BranchId::for_height(&MAIN_NETWORK, h(NU8))), NU8_BRANCH);
++    assert!(must_sync_before_building(m, h(NU8 - 5), h(NU8 + 2)));
++    assert!(check_build_target(m, h(NU8 - UPGRADE_SEND_PAUSE - 1)).is_ok());
++    for target in NU8 - UPGRADE_SEND_PAUSE..=NU8 {
++        assert!(
++            matches!(check_build_target(m, h(target)), Err(Error::UpgradePending { activation_height: NU8, .. })),
++            "target {target}"
++        );
++    }
++    assert!(check_build_target(m, h(NU8 + 1)).is_ok());
++    assert!(matches!(
++        check_minable(m, NU7_BRANCH, NU8 + 60, h(NU8 + 2)),
++        Err(Error::PcztWrongBranch { pczt_branch: NU7_BRANCH, network_branch: NU8_BRANCH, .. })
++    ));
++    assert!(check_minable(m, NU8_BRANCH, NU8 + 120, h(NU8 + 2)).is_ok());
++}
+diff --git a/crates/webzjs-wallet/src/tests/data_requests.rs b/crates/webzjs-wallet/src/tests/data_requests.rs
+index cf4955d..37de0d0 100644
+--- a/crates/webzjs-wallet/src/tests/data_requests.rs
++++ b/crates/webzjs-wallet/src/tests/data_requests.rs
+@@ -300,7 +300,7 @@ async fn transparent_spend_search() {
+     )
+     .unwrap();
+     st.wallet_mut().put_received_transparent_utxo(&output).unwrap();
+-    st.wallet_mut().queue_transparent_spend_detection(taddr, *outpoint.txid(), 0).unwrap();
++    st.wallet_mut().queue_transparent_spend_detection(taddr.into(), TxId::from_bytes(*outpoint.hash()), 0).unwrap();
+     // The output counts as observed unspent at the tip it was put at; the search covers the
+     // blocks after that.
+     for _ in 0..2 {
+@@ -313,7 +313,7 @@ async fn transparent_spend_search() {
+     eprintln!("requests: {before:?}");
+     let search = served_requests(&st);
+     assert!(
+-        search.iter().any(|r| matches!(r, TransactionDataRequest::TransactionsInvolvingAddress(a) if a.address() == taddr && a.block_range_end().is_some())),
++        search.iter().any(|r| matches!(r, TransactionDataRequest::TransactionsInvolvingAddress(a) if a.address() == taddr.into() && a.block_range_end().is_some())),
+         "{search:?}"
+     );
+ 
+@@ -328,7 +328,7 @@ async fn transparent_spend_search() {
+         source.1
+     );
+     assert!(
+-        !served_requests(&st).iter().any(|r| matches!(r, TransactionDataRequest::TransactionsInvolvingAddress(a) if a.address() == taddr)),
++        !served_requests(&st).iter().any(|r| matches!(r, TransactionDataRequest::TransactionsInvolvingAddress(a) if a.address() == taddr.into())),
+         "the search ended: {:?}",
+         served_requests(&st)
+     );
+@@ -388,7 +388,7 @@ async fn history_enhancement_off_asks_nothing_about_the_wallets_transactions() {
+     )
+     .unwrap();
+     st.wallet_mut().put_received_transparent_utxo(&output).unwrap();
+-    st.wallet_mut().queue_transparent_spend_detection(taddr, *outpoint.txid(), 0).unwrap();
++    st.wallet_mut().queue_transparent_spend_detection(taddr.into(), TxId::from_bytes(*outpoint.hash()), 0).unwrap();
+     for _ in 0..2 {
+         let (hh, _) = st.generate_empty_block();
+         st.scan_cached_blocks(hh, 1);
+diff --git a/crates/webzjs-wallet/src/tests/error_codes.rs b/crates/webzjs-wallet/src/tests/error_codes.rs
+index 40b5ac1..1ca5afa 100644
+--- a/crates/webzjs-wallet/src/tests/error_codes.rs
++++ b/crates/webzjs-wallet/src/tests/error_codes.rs
+@@ -88,15 +88,18 @@ pub(crate) async fn plant_impossible_notes(wallet: &MainnetWallet, account: Acco
+             BranchId::for_height(&Network::MainNetwork, tip),
+             0,
+             BlockHeight::from_u32(0),
+-            Some(transparent::bundle::Bundle {
+-                vin: vec![transparent::bundle::TxIn::from_parts(OutPoint::new([n; 32], 0), taddr.script().into(), u32::MAX)],
+-                vout: vec![],
+-                authorization: transparent::bundle::Authorized,
+-            }),
++            Some(transparent::bundle::Bundle::from_parts(
++                vec![transparent::bundle::TxIn::from_parts(OutPoint::new([n; 32], 0), taddr.script().into(), u32::MAX)],
++                vec![],
++                vec![],
++                vec![],
++                transparent::bundle::Authorized,
++            )),
+             None,
+             None,
+             None,
+         )
++        .unwrap()
+         .freeze()
+         .unwrap();
+         let txid = db.put_tx_data(&tx, None, None, None, tip).unwrap();
+@@ -195,6 +198,7 @@ async fn a_refused_server_answer_has_its_own_code_and_is_not_a_wallet_to_repair(
+         script: script.0 .0.clone(),
+         value_zat: MAX_MONEY as i64,
+         height: u64::from(mainnet::LAST),
++        ..Default::default()
+     };
+     mock.0.lock().unwrap().utxos = vec![utxo(0xd1).encode_to_vec(), utxo(0xd2).encode_to_vec()];
+ 
+diff --git a/crates/webzjs-wallet/src/tests/expiry.rs b/crates/webzjs-wallet/src/tests/expiry.rs
+index 958de38..c32ace0 100644
+--- a/crates/webzjs-wallet/src/tests/expiry.rs
++++ b/crates/webzjs-wallet/src/tests/expiry.rs
+@@ -440,9 +440,10 @@ async fn a_tip_the_server_names_without_serving_its_blocks_is_not_built_on() {
+     assert!(matches!(&pass, Err(Error::Sync(text)) if text.contains("blocks missing")), "{pass:?}");
+     assert_eq!(tip(&wallet).await, LIE, "the tip is the server's word");
+     assert_eq!(wallet.db.read().await.block_max_scanned().unwrap().map(|m| u32::from(m.block_height())), Some(REAL_TIP));
+-    // The precondition: the two notes in the completed subtree are still spendable, though
+-    // nothing above the real tip is scanned (the newer one, in the tip's subtree, is not).
+-    assert_eq!(ironwood_spendable(&wallet, c.account).await, 2 * NOTE, "spendable under the unscanned tip");
++    // Until zcash_client_backend 0.26 the two notes in the completed subtree stayed spendable
++    // under it, against the last real checkpoint. Now there is no anchor while a block below
++    // the policy depth is unscanned, so nothing is spendable: a second reason not to build.
++    assert_eq!(ironwood_spendable(&wallet, c.account).await, 0, "no anchor under the unscanned tip");
+     // Well inside what a tip ceiling allows (a day of blocks at twice the chain's pace and more).
+     wallet.set_tip_ceiling(Some(REAL_TIP + 7_000));
+ 
+@@ -474,7 +475,6 @@ async fn a_tip_the_server_names_without_serving_its_blocks_is_not_built_on() {
+     assert!(e.to_string().starts_with("TipNotScanned: "), "{e}");
+     assert_eq!(tx_count(&wallet).await, txs, "nothing built or stored");
+     assert_eq!(mock.count("SendTransaction"), 0);
+-    assert_eq!(ironwood_spendable(&wallet, c.account).await, 2 * NOTE, "no input locked");
+ 
+     // Another server, at the real tip: its pass drops the tip that was only named (SYNC-1),
+     // and the payment is built for the real chain.
+@@ -486,6 +486,7 @@ async fn a_tip_the_server_names_without_serving_its_blocks_is_not_built_on() {
+     wallet.set_sync_pass_ms(0);
+     let pczt = wallet.pczt_create(c.account, recipient(), 100_000, None).await.expect("built at the real tip");
+     assert_eq!(tip(&wallet).await, REAL_TIP);
++    assert_eq!(ironwood_spendable(&wallet, c.account).await, 2 * NOTE + NEWER_NOTE, "no input locked");
+     assert_eq!(*pczt.global().expiry_height(), REAL_TIP + 121);
+ }
+ 
+diff --git a/crates/webzjs-wallet/src/tests/fixtures.rs b/crates/webzjs-wallet/src/tests/fixtures.rs
+index 42dd9e0..020c951 100644
+--- a/crates/webzjs-wallet/src/tests/fixtures.rs
++++ b/crates/webzjs-wallet/src/tests/fixtures.rs
+@@ -17,7 +17,7 @@ use zcash_client_memory::{testing::TestMemDbFactory, AccountId, MemBlockCache, M
+ use zcash_keys::keys::UnifiedSpendingKey;
+ use zcash_primitives::block::BlockHash;
+ use zcash_primitives::transaction::TxId;
+-use zcash_protocol::consensus::BlockHeight;
++use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters as _};
+ use zcash_protocol::local_consensus::LocalNetwork;
+ use zcash_protocol::memo::MemoBytes;
+ use zcash_protocol::value::Zatoshis;
+@@ -29,14 +29,11 @@ pub(crate) type St = TestState<MemBlockCache, MemoryWalletDb<LocalNetwork>, Loca
+ /// `nu7_offset` blocks later if given.
+ pub(crate) fn ironwood_network(nu7_offset: Option<u32>) -> LocalNetwork {
+     let base = TestBuilder::<(), ()>::DEFAULT_NETWORK;
+-    let start = base.sapling.unwrap();
+-    LocalNetwork {
+-        nu6: Some(start),
+-        nu6_1: Some(start),
+-        nu6_2: Some(start),
+-        nu6_3: Some(start),
+-        nu7: nu7_offset.map(|o| start + o),
+-        ..base
++    let start = base.activation_height(NetworkUpgrade::Sapling).unwrap();
++    let network = base.activating_through(NetworkUpgrade::Nu6_3, start).unwrap();
++    match nu7_offset {
++        Some(offset) => network.activating_through(NetworkUpgrade::Nu7, start + offset).unwrap(),
++        None => network,
+     }
+ }
+ 
+diff --git a/crates/webzjs-wallet/src/tests/nu7_pipeline.rs b/crates/webzjs-wallet/src/tests/nu7_pipeline.rs
+index 82dbba9..c555e90 100644
+--- a/crates/webzjs-wallet/src/tests/nu7_pipeline.rs
++++ b/crates/webzjs-wallet/src/tests/nu7_pipeline.rs
+@@ -30,7 +30,7 @@ use zcash_client_memory::{testing::TestMemDbFactory, AccountId, MemBlockCache, M
+ use zcash_keys::keys::UnifiedSpendingKey;
+ use zcash_primitives::block::BlockHash;
+ use zcash_primitives::merkle_tree::write_commitment_tree;
+-use zcash_protocol::consensus::{BlockHeight, BranchId};
++use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkUpgrade};
+ use zcash_protocol::local_consensus::LocalNetwork;
+ use zcash_protocol::value::Zatoshis;
+ use zcash_protocol::PoolType;
+@@ -45,6 +45,8 @@ pub(super) const START: u32 = 3_543_300;
+ pub(super) const NU7: u32 = 3_543_405;
+ const NU6_3_BRANCH: u32 = 0x37a5_165b;
+ const NU7_BRANCH: u32 = 0x7719_0ad9;
++const NU8: u32 = 3_685_000;
++const NU8_BRANCH: u32 = 0x42e1_3092;
+ 
+ fn h(x: u32) -> BlockHeight {
+     BlockHeight::from_u32(x)
+@@ -71,22 +73,17 @@ fn chain_params() -> LocalNetwork {
+     chain_params_from(START)
+ }
+ 
++/// The upgrades before the one a chain is about sit at its first block; `start` past NU7 makes
++/// a chain about NU8, at mainnet's 3,685,000.
+ fn chain_params_from(start: u32) -> LocalNetwork {
+-    let s = Some(h(start));
+-    LocalNetwork {
+-        overwinter: Some(h(1)),
+-        sapling: s,
+-        blossom: s,
+-        heartwood: s,
+-        canopy: s,
+-        nu5: s,
+-        nu6: s,
+-        nu6_1: s,
+-        nu6_2: s,
+-        nu6_3: s,
+-        nu7: Some(h(NU7)),
+-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
++    use NetworkUpgrade::*;
++    let mut upgrades = vec![(Overwinter, h(1))];
++    upgrades.extend([Sapling, Blossom, Heartwood, Canopy, Nu5, Nu6, Nu6_1, Nu6_2, Nu6_3].map(|u| (u, h(start))));
++    upgrades.push((Nu7, h(NU7.max(start))));
++    if start > NU7 {
++        upgrades.push((Nu8, h(NU8)));
+     }
++    LocalNetwork::new(&upgrades).expect("upgrades in order")
+ }
+ 
+ pub(super) type W = Wallet<MemoryWalletDb<LocalNetwork>, MockLwd>;
+@@ -830,7 +827,7 @@ async fn v2_shield_pipeline_wallet_before_network_after() {
+         tx.version(),
+         tx.consensus_branch_id(),
+         u32::from(tx.expiry_height()),
+-        tx.transparent_bundle().map_or(0, |b| b.vin.len())
++        tx.transparent_bundle().map_or(0, |b| b.vin().len())
+     );
+     sent.expect("shielding accepted in NU7");
+     assert_eq!(tx.consensus_branch_id(), BranchId::Nu7);
+@@ -1010,3 +1007,104 @@ async fn status_checks_of_a_waiting_send_are_spaced_out_across_passes() {
+     assert_eq!(checks(), 3, "interval 0: every pass");
+     assert_eq!(unmined(&wallet).await, vec![txid]);
+ }
++
++// ---------------------------------------------------------------------------------------------
++// NU8 (3,685,000): the same paths a wallet of before the upgrade takes across it.
++
++/// A chain about NU8 with the wallet's funds in Ironwood and in one transparent output, the
++/// wallet scanned to `wallet_tip` and the chain at `network_tip`; and a node that takes only
++/// what its next block may hold.
++async fn nu8_chain(wallet_tip: u32, network_tip: u32) -> (Chain, MockLwd, W) {
++    let mut c = Chain::with_start(NU8 - 60);
++    c.receive_ironwood(2_000_000);
++    c.empty_to(wallet_tip, true);
++    let (taddr, _) = c.st.wallet().get_account(c.account).unwrap().unwrap().uivk().default_transparent_address().unwrap();
++    let utxo = WalletTransparentOutput::from_parts(
++        OutPoint::new([9; 32], 0),
++        TxOut::new(Zatoshis::const_from_u64(1_000_000), Script::from(taddr.script())),
++        Some(h(NU8 - 40)),
++        Some(c.account),
++        None,
++        None,
++    )
++    .unwrap();
++    c.st.wallet_mut().put_received_transparent_utxo(&utxo).unwrap();
++    c.empty_to(network_tip, false);
++    let mock = MockLwd::new(network_tip.into());
++    mock.0.lock().unwrap().node_branch_check = true;
++    c.serve(&mock, network_tip);
++    let wallet = c.wallet(&mock);
++    (c, mock, wallet)
++}
++
++/// The wallet's tip is before NU8 and the network's after it: a payment and a shielding are
++/// built for NU8, still version 6, at ZIP 2009's fee, and the node takes both.
++#[tokio::test]
++async fn send_and_shield_with_wallet_before_and_network_after_nu8() {
++    let (c, mock, wallet) = nu8_chain(NU8 - 5, NU8 + 2).await;
++    assert_eq!(tip(&wallet).await, NU8 - 5);
++    // To a t1 address: built, signed and proven only. (The fixture's database is a regtest one,
++    // which does not store a payment to a mainnet address.)
++    let to_t = zcash_address::ZcashAddress::try_from_encoded("t1PKtYdJJHhc3Pxowmznkg7vdTwnhEsCvR4").unwrap();
++    let pczt = wallet.pczt_create(c.account, to_t, 100_000, None).await.expect("a payment to a t1 address");
++    assert_eq!(tip(&wallet).await, NU8 + 2, "synced first");
++    assert_eq!(*pczt.global().consensus_branch_id(), NU8_BRANCH);
++    assert!(app_sign_prove(&wallet, pczt, &c.usk).await.has_data_in_pool(PoolType::TRANSPARENT));
++
++    for (i, what, fee) in [(0, "a shielded payment", 2_000), (1, "a shielding", 3_000)] {
++        let pczt = match i {
++            0 => wallet.pczt_create(c.account, recipient(), 100_000, None).await,
++            _ => wallet.pczt_shield(c.account).await,
++        };
++        let pczt = pczt.unwrap_or_else(|e| panic!("{what}: {e:?}; calls {:?}", mock.calls()));
++        assert_eq!(*pczt.global().consensus_branch_id(), NU8_BRANCH);
++        let proved = app_sign_prove(&wallet, pczt, &c.usk).await;
++        wallet.pczt_send(proved).await.unwrap_or_else(|e| panic!("{what}: {e:?}"));
++        check_nu8_tx(&mock, i, what, fee);
++    }
++}
++
++/// The transaction `SendTransaction` received as number `i` is a version 6 one of NU8 that pays `fee`.
++fn check_nu8_tx(mock: &MockLwd, i: usize, what: &str, fee: u64) {
++    let tx = sent_tx(mock, i);
++    assert_eq!(tx.version(), zcash_primitives::transaction::TxVersion::V6, "{what}");
++    assert_eq!(tx.consensus_branch_id(), BranchId::Nu8, "{what}");
++    assert!(u32::from(tx.expiry_height()) > NU8, "{what}");
++    let paid = tx
++        .fee_paid(|_| Ok::<_, zcash_protocol::value::BalanceError>(Some(Zatoshis::const_from_u64(1_000_000))))
++        .unwrap()
++        .unwrap();
++    assert_eq!(u64::from(paid), fee, "{what}");
++}
++
++/// A PCZT built for NU7 and sent once NU8 is active is refused with nothing stored; in the
++/// blocks before the activation nothing is built.
++#[tokio::test]
++async fn stale_and_paused_around_nu8() {
++    let (c, mock, wallet) = nu8_chain(NU8 - 12, NU8 - 12).await;
++    let stale = wallet.pczt_create(c.account, recipient(), 100_000, None).await.expect("12 blocks before");
++    assert_eq!(*stale.global().consensus_branch_id(), NU7_BRANCH);
++    let stale = app_sign_prove(&wallet, stale, &c.usk).await;
++    let txs = tx_count(&wallet).await;
++
++    let (_, late, _) = nu8_chain(NU8 - 12, NU8 + 2).await;
++    let (_, pause, paused) = nu8_chain(NU8 - 12, NU8 - 5).await;
++    let refused = paused.pczt_create(c.account, recipient(), 100_000, None).await;
++    assert!(matches!(refused, Err(Error::UpgradePending { activation_height: NU8, .. })), "{refused:?}");
++    assert_eq!(pause.count("SendTransaction"), 0);
++
++    // The network the wallet talks to passes NU8.
++    let state = std::mem::take(&mut late.0.lock().unwrap().tree_states);
++    {
++        let mut s = mock.0.lock().unwrap();
++        s.latest = (NU8 + 2).into();
++        s.tree_states = state;
++    }
++    let refused = wallet.pczt_send(stale).await;
++    assert!(
++        matches!(refused, Err(Error::PcztWrongBranch { pczt_branch: NU7_BRANCH, network_branch: NU8_BRANCH, .. })),
++        "{refused:?}"
++    );
++    assert_eq!(mock.count("SendTransaction"), 0);
++    assert_eq!(tx_count(&wallet).await, txs, "nothing stored");
++}
+diff --git a/crates/webzjs-wallet/src/tests/recipients.rs b/crates/webzjs-wallet/src/tests/recipients.rs
+index 89613bb..5140330 100644
+--- a/crates/webzjs-wallet/src/tests/recipients.rs
++++ b/crates/webzjs-wallet/src/tests/recipients.rs
+@@ -156,15 +156,17 @@ fn a_payment_to_a_transparent_address_reports_it_as_given() {
+ }
+ 
+ /// An address typed in capitals (a QR code's alphanumeric mode), which the app's address check
+-/// accepts and hands `pczt_create` as typed: the binding's parser (`ZcashAddress::try_from_encoded`)
+-/// refuses a unified or Sapling address in capitals, so no such payment is built and none is
+-/// recorded. (Were it parsed, the wallet would record the lower-case encoding, the app's form.)
++/// accepts and hands `pczt_create` as typed: since zcash_address 0.15 the binding's parser
++/// takes it as its lower-case form, which is what the wallet records, and the app's own form
++/// of the address (`recipientKey`). Mixed case is refused.
+ #[test]
+-fn an_address_in_capitals_is_not_parsed_so_never_recorded() {
++fn an_address_in_capitals_is_its_lower_case_form() {
+     for (name, typed) in &addresses(&Network::MainNetwork)[..4] {
+-        assert!(ZcashAddress::try_from_encoded(typed).is_ok(), "{name}");
+-        let parsed = ZcashAddress::try_from_encoded(&typed.to_uppercase());
+-        assert!(parsed.is_err(), "{name}: {parsed:?}");
++        let parsed = ZcashAddress::try_from_encoded(&typed.to_uppercase()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
++        assert_eq!(parsed, ZcashAddress::try_from_encoded(typed).unwrap(), "{name}");
++        assert_eq!(parsed.encode(), app_key(typed), "{name}");
++        let mixed = format!("{}{}", &typed[..typed.len() - 8], typed[typed.len() - 8..].to_uppercase());
++        assert!(ZcashAddress::try_from_encoded(&mixed).is_err(), "{name}");
+     }
+ }
+ 
+@@ -301,7 +303,8 @@ fn a_payment_to_many_addresses_reports_each_once_and_at_most_the_cap() {
+ #[test]
+ fn a_shielding_reports_no_recipient() {
+     use transparent::bundle::{OutPoint, TxOut};
+-    use transparent::keys::TransparentKeyScope;
++    use zcash_client_backend::data_api::wallet::SpendingKeys;
++    use zcash_keys::keys::transparent::TransparentKeyScope;
+     use zcash_client_backend::wallet::WalletTransparentOutput;
+     use zcash_keys::keys::UnifiedAddressRequest;
+ 
+@@ -313,6 +316,7 @@ fn a_shielding_reports_no_recipient() {
+         .unwrap()
+         .unwrap()
+         .transparent()
++        .and_then(|t| t.legacy())
+         .unwrap();
+     let utxo = WalletTransparentOutput::from_parts(
+         OutPoint::new([0x11; 32], 0),
+@@ -329,8 +333,8 @@ fn a_shielding_reports_no_recipient() {
+             &GreedyInputSelector::new(),
+             &webzjs_change_strategy(),
+             Zatoshis::const_from_u64(10_000),
+-            &usk,
+-            &[taddr],
++            &SpendingKeys::from_unified_spending_key(usk.clone()),
++            &[taddr.into()],
+             account,
+             ConfirmationsPolicy::MIN,
+         )
+diff --git a/crates/webzjs-wallet/src/wallet.rs b/crates/webzjs-wallet/src/wallet.rs
+index 55f930b..816fd32 100644
+--- a/crates/webzjs-wallet/src/wallet.rs
++++ b/crates/webzjs-wallet/src/wallet.rs
+@@ -44,7 +44,7 @@ use zcash_client_backend::data_api::{
+ use zcash_client_backend::data_api::{WalletCommitmentTrees, Zip32Derivation};
+ use zcash_client_backend::fees::standard::MultiOutputChangeStrategy;
+ use zcash_client_backend::fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule};
+-use zcash_client_backend::proposal::Proposal;
++use zcash_client_backend::proposal::{MaxTransactionSize, Proposal};
+ use zcash_client_backend::proto::service::{
+     self, compact_tx_streamer_client::CompactTxStreamerClient,
+ };
+@@ -792,6 +792,8 @@ where
+                 request.clone(),
+                 self.min_confirmations,
+                 policy,
++                // The size nodes relay (ZIP 273): a larger payment could not be broadcast.
++                MaxTransactionSize::ZIP_273_DEFAULT,
+                 // No advisory input locks: one proposal is built and signed at a time.
+                 None,
+                 // The transaction version implied by the target height.
+@@ -1132,6 +1134,8 @@ where
+             // Coinbase outputs must be shielded with `propose_shielding_coinbase`, which
+             // produces no change; this flow shields ordinary transparent funds.
+             CoinbaseFilter::NonCoinbaseOnly,
++            // The size nodes relay (ZIP 273): a larger transaction could not be broadcast.
++            MaxTransactionSize::ZIP_273_DEFAULT,
+             // No advisory input locks: one proposal is built and signed at a time.
+             None,
+         )
+@@ -1245,6 +1249,7 @@ where
+         // TODO: Check to see if there is any sapling in here in the first place
+         let pczt = if let Some(sapling_proof_gen_key) = sapling_proof_gen_key {
+             Updater::new(pczt)
++                .map_err(|e| Error::PcztProve(format!("Invalid PCZT: {e:?}")))?
+                 .update_sapling_with(|mut updater| {
+                     let non_dummy_spends = updater
+                         .bundle()
+@@ -1286,7 +1291,8 @@ where
+ 
+         let mut rng = secure_rng()?;
+         let consensus_branch_id = *pczt.global().consensus_branch_id();
+-        let mut prover = Prover::new(pczt);
++        let mut prover =
++            Prover::new(pczt).map_err(|e| Error::PcztProve(format!("Invalid PCZT: {e:?}")))?;
+         // Orchard and Ironwood actions are proved with the same Orchard-protocol circuit,
+         // whose version follows the transaction's consensus branch (NU6.3 and NU7: the
+         // post-NU6.3 circuit).

@@ -212,8 +212,8 @@ fn a_released_send_is_unresolved_until_mined_or_the_floor_reaches_its_expiry() {
 fn a_shielding_is_not_held_to_the_rule_nor_followed() {
     use ::transparent::{
         bundle::{OutPoint, TxOut},
-        keys::TransparentKeyScope,
     };
+    use zcash_keys::keys::transparent::TransparentKeyScope;
     use zcash_client_backend::{data_api::{WalletRead, WalletWrite}, wallet::WalletTransparentOutput};
     use zcash_keys::keys::UnifiedAddressRequest;
 
@@ -230,6 +230,8 @@ fn a_shielding_is_not_held_to_the_rule_nor_followed() {
         .unwrap()
         .unwrap()
         .transparent()
+        .unwrap()
+        .legacy()
         .unwrap();
     let utxo = WalletTransparentOutput::from_parts(
         OutPoint::new([0x11; 32], 0),
@@ -247,8 +249,8 @@ fn a_shielding_is_not_held_to_the_rule_nor_followed() {
             &GreedyInputSelector::new(),
             &change,
             Zatoshis::const_from_u64(10_000),
-            &usk,
-            &[taddr],
+            &zcash_client_backend::data_api::wallet::SpendingKeys::from_unified_spending_key(usk.clone()),
+            &[taddr.into()],
             account,
             ConfirmationsPolicy::MIN,
         )

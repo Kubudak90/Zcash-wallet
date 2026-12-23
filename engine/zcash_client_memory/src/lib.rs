@@ -1,4 +1,4 @@
-//! An in-memory wallet backend for zcash_client_backend 0.25.
+//! An in-memory wallet backend for zcash_client_backend 0.26.
 //!
 //! Celari's port of ChainSafe's `zcash_client_memory` (see `UPSTREAM.md`). Writes go
 //! through zcash_client_backend's low-level traits (`data_api::ll`), so block, note,
@@ -11,6 +11,8 @@ mod earlier_sends;
 mod error;
 mod input_source;
 mod ll;
+#[cfg(feature = "transparent-inputs")]
+mod outpoint;
 mod output_lock_store;
 mod queries;
 mod serialization;

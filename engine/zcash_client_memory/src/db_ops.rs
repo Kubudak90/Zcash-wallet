@@ -16,6 +16,7 @@ use zcash_protocol::{
 };
 use zip32::Scope;
 
+use crate::outpoint::OutPointExt as _;
 use crate::{
     AccountId, MemoryWalletDb,
     error::Error,
@@ -118,7 +119,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             }
         }
         for o in self.transparent.iter() {
-            record(o.address_id, o.outpoint.txid());
+            record(o.address_id, &o.outpoint.txid());
         }
         first_use
     }
@@ -143,7 +144,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             }
         }
         for o in self.transparent.iter() {
-            if txids.contains(o.outpoint.txid()) {
+            if txids.contains(&o.outpoint.txid()) {
                 add(o.address_id);
             }
         }
@@ -174,7 +175,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         }
         for o in self.transparent.iter() {
             if self.transparent.spends_of(&o.outpoint).any(|t| t == txid) {
-                let mined = self.tx_table.get(o.outpoint.txid()).and_then(|t| t.mined_height());
+                let mined = self.tx_table.get(&o.outpoint.txid()).and_then(|t| t.mined_height());
                 add(o.account_id, o.txout.value(), mined)?;
             }
         }

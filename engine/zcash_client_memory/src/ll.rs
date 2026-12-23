@@ -1,4 +1,4 @@
-//! zcash_client_backend 0.25's low-level wallet traits (`data_api::ll`), and
+//! zcash_client_backend 0.26's low-level wallet traits (`data_api::ll`), and
 //! `AddressStore` for transparent gap-limit address generation.
 //!
 //! `WalletWrite::put_blocks` and `store_decrypted_tx` delegate to
@@ -16,7 +16,7 @@ use zcash_client_backend::{
         ORCHARD_SHARD_HEIGHT, SAPLING_SHARD_HEIGHT, TransactionStatus,
         ll::{
             LowLevelWalletRead, LowLevelWalletWrite, ReceivedSaplingOutput,
-            ReceivedShieldedOutput,
+            PutBlockMetaError, ReceivedShieldedOutput,
         },
         scanning::{ScanPriority, ScanRange},
         wallet::TargetHeight,
@@ -44,7 +44,6 @@ use {
     ::transparent::{
         address::TransparentAddress,
         bundle::OutPoint,
-        keys::{NonHardenedChildIndex, TransparentKeyScope},
     },
     zcash_client_backend::{
         data_api::{DecryptedTransaction, ll::wallet::generate_transparent_gap_addresses},
@@ -55,11 +54,22 @@ use {
         keys::{
             ReceiverRequirement::{Allow, Require},
             UnifiedAddressRequest,
-            transparent::gap_limits::{AddressStore, GapLimits},
+            transparent::{
+                gap_limits::{AddressStore, GapLimits, ReconcileOutcome},
+                window::{SETTLEMENT_DEPTH, Window},
+            },
         },
+        address::TransparentReceiver,
     },
+    zcash_address::unified::PqP2shReceiver,
+    zcash_primitives::transaction::coinbase::is_coinbase,
+    std::num::NonZeroU32,
 };
 
+#[cfg(feature = "transparent-inputs")]
+use crate::outpoint::OutPointExt as _;
+#[cfg(feature = "transparent-inputs")]
+use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
 use crate::{
     Account, AccountId, MemoryWalletBlock, MemoryWalletDb, Nullifier, PRUNING_DEPTH,
     error::Error,
@@ -341,7 +351,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         // Addresses that received an output of `txid`, or whose output `txid` spends.
         let mut ids = BTreeSet::new();
         for o in self.transparent.iter() {
-            if *o.outpoint.txid() == txid || self.transparent.spends_of(&o.outpoint).any(|t| *t == txid)
+            if o.outpoint.txid() == txid || self.transparent.spends_of(&o.outpoint).any(|t| *t == txid)
             {
                 ids.insert(o.address_id);
             }
@@ -374,7 +384,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         }
         // The output is known to be spent, so its spend need not be searched for.
         self.transparent_spend_search_queue
-            .remove(outpoint.txid(), outpoint.n());
+            .remove(&outpoint.txid(), outpoint.n());
         if !known {
             // Remember the spend, so it can be linked when the output is discovered.
             self.transparent
@@ -420,6 +430,15 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
         }
     }
 
+    /// This backend stores no post-quantum receiver.
+    #[cfg(feature = "transparent-inputs")]
+    fn find_account_for_pq_p2sh_receiver(
+        &self,
+        _receiver: &PqP2shReceiver,
+    ) -> Result<Option<Self::AccountId>, Self::Error> {
+        Ok(None)
+    }
+
     #[cfg(feature = "transparent-inputs")]
     fn find_account_for_transparent_address(
         &self,
@@ -431,7 +450,7 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
             return Ok(Some((a.account_id, a.key_scope.as_transparent())));
         }
         for account in self.accounts.iter() {
-            use ::transparent::keys::IncomingViewingKey as _;
+            use ::zcash_keys::keys::transparent::IncomingViewingKey as _;
             use zcash_client_backend::data_api::Account as _;
             if let Some(ivk) = account.uivk().p2pkh() {
                 let (legacy, _) = ivk.default_address();
@@ -499,7 +518,7 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
         let Some(o) = self.transparent.get(outpoint) else {
             return Ok(None);
         };
-        let creating_tx = self.tx_table.get(outpoint.txid());
+        let creating_tx = self.tx_table.get(&outpoint.txid());
         if let Some(target_height) = target_height {
             let target_height = BlockHeight::from(target_height);
             // `get_wallet_transparent_output` with `:allow_unspendable` false: the creating
@@ -515,7 +534,7 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
             }
         }
         let funding_account = self
-            .funding_accounts_of(outpoint.txid())?
+            .funding_accounts_of(&outpoint.txid())?
             .into_iter()
             .next()
             .map(|(a, _)| a);
@@ -547,7 +566,7 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
         // unknown and whose data the wallet has.
         let mut spenders = BTreeSet::new();
         for o in self.transparent.iter() {
-            if *o.outpoint.txid() == tx_ref {
+            if o.outpoint.txid() == tx_ref {
                 spenders.extend(self.transparent.spends_of(&o.outpoint).copied());
             }
         }
@@ -617,8 +636,14 @@ impl<P: consensus::Parameters> LowLevelWalletWrite for MemoryWalletDb<P> {
         #[cfg(feature = "orchard")] orchard_action_count: u32,
         #[cfg(feature = "orchard")] ironwood_commitment_tree_size: u32,
         #[cfg(feature = "orchard")] ironwood_action_count: u32,
-    ) -> Result<(), Self::Error> {
-        // `put_block`: an upsert keyed by height.
+    ) -> Result<(), PutBlockMetaError<Self::Error>> {
+        // `put_block`: an upsert keyed by height, refused (with nothing stored) for a height the
+        // wallet holds with another hash.
+        if let Some(stored) = self.blocks.get(&block_height).map(|b| b.hash) {
+            if stored != block_hash {
+                return Err(PutBlockMetaError::HashMismatch { stored });
+            }
+        }
         self.blocks.insert(
             block_height,
             MemoryWalletBlock {
@@ -912,6 +937,13 @@ impl<P: consensus::Parameters> LowLevelWalletWrite for MemoryWalletDb<P> {
                     PoolType::TRANSPARENT,
                 )
             }
+            // Only a wallet that holds post-quantum receivers pays change to one.
+            #[cfg(feature = "transparent-inputs")]
+            Recipient::InternalPq { .. } => {
+                return Err(Error::Other(
+                    "post-quantum transparent change is not supported by this backend".into(),
+                ));
+            }
             Recipient::InternalShielded {
                 receiving_account,
                 external_address,
@@ -962,7 +994,7 @@ impl<P: consensus::Parameters> LowLevelWalletWrite for MemoryWalletDb<P> {
             .map(|(id, a)| (id, a.account_id, a.key_scope))
             .ok_or(Error::AddressNotRecognized(*output.recipient_address()))?;
 
-        let txid = *output.outpoint().txid();
+        let txid = output.outpoint().txid();
         let output_height = output.mined_height();
         let min_observed = output_height.map_or(observation_height, |h| h.min(observation_height));
         self.tx_table.upsert_for_transparent_output(
@@ -1089,13 +1121,29 @@ impl<P: consensus::Parameters> LowLevelWalletWrite for MemoryWalletDb<P> {
         Ok(())
     }
 
+    /// Not recorded: format 1 has no place for them. An address added to the wallet later is not
+    /// checked against transactions stored before it, as in every release so far; a rescan
+    /// finds them.
+    #[cfg(feature = "transparent-inputs")]
+    fn put_transparent_address_observations(
+        &mut self,
+        _tx_ref: Self::TxRef,
+        _observations: &[zcash_client_backend::wallet::TransparentAddressObservation],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     #[cfg(feature = "transparent-inputs")]
     fn queue_transparent_spend_detection(
         &mut self,
-        receiving_address: TransparentAddress,
+        receiver: TransparentReceiver,
         tx_ref: Self::TxRef,
         output_index: u32,
     ) -> Result<(), Self::Error> {
+        // Only legacy receivers are stored (no post-quantum ones, see `wallet_read.rs`).
+        let Some(receiving_address) = receiver.legacy().copied() else {
+            return Ok(());
+        };
         // ON CONFLICT DO NOTHING
         if !self
             .transparent_spend_search_queue
@@ -1115,8 +1163,8 @@ impl<P: consensus::Parameters> LowLevelWalletWrite for MemoryWalletDb<P> {
         d_tx: &DecryptedTransaction<Transaction, Self::AccountId>,
     ) -> Result<(), Self::Error> {
         if let Some(b) = d_tx.tx().transparent_bundle() {
-            if !b.is_coinbase() {
-                let prevouts: Vec<TxId> = b.vin.iter().map(|txin| *txin.prevout().txid()).collect();
+            if !is_coinbase(d_tx.tx()) {
+                let prevouts: Vec<TxId> = b.vin().iter().map(|txin| txin.prevout().txid()).collect();
                 self.queue_tx_retrieval(prevouts.into_iter(), Some(tx_ref))?;
             }
         }
@@ -1171,7 +1219,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         if !is_ephemeral {
             return Ok(true);
         }
-        let creating = *o.outpoint.txid();
+        let creating = o.outpoint.txid();
         let account_funded = self
             .received_notes
             .iter()
@@ -1193,31 +1241,55 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         })
     }
 
-    /// `find_gap_start`: the index after the first used index that is followed by at
-    /// least `gap_limit` unused indices (or by no used index at all); index 0 if no
-    /// address of the scope has been used. `None` once that index leaves the
-    /// non-hardened range.
-    pub(crate) fn gap_start(
+    /// The child indices of the scope whose addresses a mined transaction pays
+    /// (`used_child_indices`), mined at or below `max_height` if given.
+    fn used_child_indices(
         &self,
         account: AccountId,
         key_scope: KeyScope,
-        gap_limit: u32,
-    ) -> Option<NonHardenedChildIndex> {
+        max_height: Option<BlockHeight>,
+    ) -> BTreeSet<NonHardenedChildIndex> {
         let first_use = self.address_first_use_heights();
-        let used: BTreeSet<u32> = self
-            .addresses
+        self.addresses
             .for_account(account)
-            .filter(|(id, a)| a.key_scope == key_scope && first_use.contains_key(id))
-            .filter_map(|(_, a)| a.transparent_child_index.map(|i| i.index()))
-            .collect();
-        let mut iter = used.iter().peekable();
-        while let Some(i) = iter.next() {
-            match iter.peek() {
-                Some(next) if **next - *i - 1 < gap_limit => continue,
-                _ => return NonHardenedChildIndex::from_index(i + 1),
-            }
-        }
-        Some(NonHardenedChildIndex::ZERO)
+            .filter(|(id, a)| {
+                a.key_scope == key_scope
+                    && first_use
+                        .get(id)
+                        .is_some_and(|h| max_height.is_none_or(|max| *h <= max))
+            })
+            .filter_map(|(_, a)| a.transparent_child_index)
+            .collect()
+    }
+
+    /// `watch_window`: the indices watched for payments, after every index that received one.
+    pub(crate) fn watch_window_of(
+        &self,
+        account: AccountId,
+        key_scope: KeyScope,
+        size: NonZeroU32,
+    ) -> Option<Window<NonHardenedChildIndex>> {
+        Window::compute(&self.used_child_indices(account, key_scope, None), size)
+    }
+
+    /// `issue_window`: the indices addresses are handed out from. It moves only past payments
+    /// that are settled (ZIP 333, 100 confirmations), so a wallet restored from the seed watches
+    /// every index handed out here.
+    pub(crate) fn issue_window(
+        &self,
+        account: AccountId,
+        key_scope: KeyScope,
+        size: NonZeroU32,
+    ) -> Option<Window<NonHardenedChildIndex>> {
+        let settled_height = self
+            .chain_tip_height()
+            .and_then(|tip| (u32::from(tip) + 1).checked_sub(SETTLEMENT_DEPTH))
+            .map(BlockHeight::from_u32);
+        let settled = match settled_height {
+            Some(h) => self.used_child_indices(account, key_scope, Some(h)),
+            None => BTreeSet::new(),
+        };
+        Window::compute(&settled, size)
     }
 }
 
@@ -1226,13 +1298,24 @@ impl<P: consensus::Parameters> AddressStore for MemoryWalletDb<P> {
     type Error = Error;
     type AccountRef = AccountId;
 
-    fn find_gap_start(
+    fn watch_window(
         &self,
         account_ref: Self::AccountRef,
         key_scope: TransparentKeyScope,
-        gap_limit: u32,
-    ) -> Result<Option<NonHardenedChildIndex>, Self::Error> {
-        Ok(self.gap_start(account_ref, KeyScope::from_transparent(key_scope)?, gap_limit))
+        size: NonZeroU32,
+    ) -> Result<Option<Window<NonHardenedChildIndex>>, Self::Error> {
+        Ok(self.watch_window_of(account_ref, KeyScope::from_transparent(key_scope)?, size))
+    }
+
+    /// Nothing to reconcile: observations are not recorded (`put_transparent_address_
+    /// observations`).
+    fn reconcile_stored_addresses(
+        &mut self,
+        _account_id: Self::AccountRef,
+        _key_scope: TransparentKeyScope,
+        _added: &[(zcash_keys::address::Address, TransparentAddress, NonHardenedChildIndex)],
+    ) -> Result<ReconcileOutcome, Self::Error> {
+        Ok(ReconcileOutcome::Unchanged)
     }
 
     fn store_address_range(

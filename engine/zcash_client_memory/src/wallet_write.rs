@@ -18,7 +18,7 @@ use shardtree::{ShardTree, store::{ShardStore, memory::MemoryShardStore}};
 use zcash_client_backend::{
     data_api::{
         Account as _, AccountBirthday, AccountPurpose, AccountSource, DecryptedTransaction,
-        ScannedBlock, SentTransaction, TransactionStatus, WalletRead,
+        PutBlocksError, ScannedBlock, SentTransaction, TransactionStatus, WalletRead,
         WalletWrite, Zip32Derivation,
         anchor_retention::AnchorRetention,
         chain::ChainState,
@@ -26,6 +26,7 @@ use zcash_client_backend::{
         ll::{LowLevelWalletWrite, wallet as ll_wallet},
         scanning::{ScanPriority, ScanRange},
     },
+    scanning::ScanError,
     wallet::{Note, Recipient},
     DecryptedOutput, TransferType,
 };
@@ -49,23 +50,30 @@ use zip32::{DiversifierIndex, fingerprint::SeedFingerprint};
 use {
     ::transparent::{
         address::TransparentAddress,
-        bundle::{OutPoint, TxOut},
-        keys::{NonHardenedChildIndex, TransparentKeyScope},
+        bundle::{
+            OutPoint, TxOut,
+            pq::{PqKeyIndex, bonsai},
+        },
     },
     zcash_client_backend::{
-        data_api::TransactionsInvolvingAddress,
+        data_api::{TransactionExpiry, TransactionsInvolvingAddress},
         wallet::{TransparentAddressMetadata, WalletTransparentOutput},
     },
     zcash_keys::{
-        address::Address,
+        address::{Address, TransparentReceiver},
         keys::{
             ReceiverRequirement::{Allow, Require},
             transparent::gap_limits::{generate_address_list, generate_gap_addresses},
         },
     },
+    zcash_address::unified::PqP2shReceiver,
     zcash_protocol::PoolType,
 };
 
+#[cfg(feature = "transparent-inputs")]
+use crate::outpoint::OutPointExt as _;
+#[cfg(feature = "transparent-inputs")]
+use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
 use crate::{
     Account, AccountId, MemoryWalletDb, PRUNING_DEPTH, VERIFY_LOOKAHEAD,
     error::Error,
@@ -414,7 +422,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     Some(&account.ufvk),
                     TransparentKeyScope::EXTERNAL,
                     UnifiedAddressRequest::ALLOW_ALL,
-                    NonHardenedChildIndex::ZERO..default_idx,
+                    NonHardenedChildIndex::ZERO..=default_idx,
                     false,
                 )?;
                 self.addresses
@@ -734,7 +742,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .map(|o| {
                 let mined_below = self
                     .tx_table
-                    .get(o.outpoint.txid())
+                    .get(&o.outpoint.txid())
                     .and_then(|t| t.mined_height())
                     .is_some_and(|h| h <= truncation_height);
                 (o.outpoint.clone(), mined_below.then_some(truncation_height))
@@ -811,16 +819,16 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .transparent
             .iter()
             .filter(|o| self.transparent.spends_of(&o.outpoint).next().is_none())
-            .filter(|o| foreign(self, o.outpoint.txid()))
+            .filter(|o| foreign(self, &o.outpoint.txid()))
             .map(|o| o.outpoint.clone())
             .collect();
         for op in &dropped_outputs {
             self.transparent.outputs.remove(op);
             self.output_locks
                 .0
-                .remove(&(*op.txid(), zcash_protocol::PoolType::Transparent, op.n()));
+                .remove(&(op.txid(), zcash_protocol::PoolType::Transparent, op.n()));
             #[cfg(feature = "transparent-inputs")]
-            self.transparent_spend_search_queue.remove(op.txid(), op.n());
+            self.transparent_spend_search_queue.remove(&op.txid(), op.n());
         }
 
         // Transactions the wallet did not create that nothing refers to any more (typically
@@ -835,7 +843,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         let mut referenced: BTreeSet<TxId> = BTreeSet::new();
         referenced.extend(self.received_notes.iter().map(|rn| rn.txid()));
         referenced.extend(self.received_notes.all_spends().flat_map(|(_, txs)| txs.iter().copied()));
-        referenced.extend(self.transparent.iter().map(|o| *o.outpoint.txid()));
+        referenced.extend(self.transparent.iter().map(|o| o.outpoint.txid()));
         referenced.extend(self.transparent.spends.values().flatten().copied());
         referenced.extend(self.sent_notes.iter().map(|(id, _)| *id.txid()));
         referenced.extend(self.tx_retrieval_queue.iter().map(|(txid, _, _)| *txid));
@@ -871,7 +879,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         let unsettled: BTreeSet<TxId> = self
             .transparent
             .iter()
-            .map(|o| *o.outpoint.txid())
+            .map(|o| o.outpoint.txid())
             .chain(self.transparent.spends.values().flatten().copied())
             .filter(|txid| self.tx_table.get(txid).is_some_and(|t| t.created().is_none()))
             .collect();
@@ -1065,7 +1073,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     && (rn.txid() == *txid || db.received_notes.spends_of(&rn.note_id()).any(|t| t == txid))
             }) || db.transparent.iter().any(|o| {
                 pred(o.account_id)
-                    && (o.outpoint.txid() == txid || db.transparent.spends_of(&o.outpoint).any(|t| t == txid))
+                    && (o.outpoint.txid() == *txid || db.transparent.spends_of(&o.outpoint).any(|t| t == txid))
             })
         };
         let to_delete: Vec<TxId> = self
@@ -1140,18 +1148,17 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 // `select_addrs_to_reserve` with n = gap limit: the unexposed addresses of
                 // the current gap, lowest index first.
                 let gap_limit = self.gap_limits.external();
-                let gap_start = self
-                    .gap_start(account_id, KeyScope::External, gap_limit)
+                let window = self
+                    .issue_window(account_id, KeyScope::External, gap_limit)
                     .ok_or(Error::AddressGeneration(
                         AddressGenerationError::DiversifierSpaceExhausted,
                     ))?;
-                let gap_end = gap_start.index().saturating_add(gap_limit);
                 let mut candidates: Vec<NonHardenedChildIndex> = self
                     .addresses
                     .for_account(account_id)
                     .filter(|(_, a)| a.key_scope == KeyScope::External && a.exposed_at_height.is_none())
                     .filter_map(|(_, a)| a.transparent_child_index)
-                    .filter(|i| i.index() >= gap_start.index() && i.index() < gap_end)
+                    .filter(|i| window.contains(*i))
                     .collect();
                 candidates.sort_by_key(|i| i.index());
                 candidates
@@ -1160,7 +1167,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                         let j = DiversifierIndex::from(i);
                         uivk.address(j, request).ok().map(|ua| (ua, j))
                     })
-                    .ok_or(Error::ReachedGapLimit(account_id, gap_end))?
+                    .ok_or(Error::ReachedGapLimit(account_id, window.last().index().saturating_add(1)))?
             }
         } else {
             // Start from a time-derived index, skipping indices already handed out.
@@ -1245,7 +1252,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     .spends
                     .iter()
                     .filter(|(_, txs)| txs.contains(&tx_ref))
-                    .map(|(op, _)| (*op.txid(), zcash_protocol::PoolType::TRANSPARENT, op.n())),
+                    .map(|(op, _)| (op.txid(), zcash_protocol::PoolType::TRANSPARENT, op.n())),
             )
             .collect();
         for key in spent_keys {
@@ -1291,6 +1298,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                         }
                     }
                 }
+                // Refused by `put_sent_output` above.
+                #[cfg(feature = "transparent-inputs")]
+                Recipient::InternalPq { .. } => {}
                 Recipient::InternalShielded {
                     receiving_account,
                     note,
@@ -1410,7 +1420,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .transparent
             .iter()
             .filter(|o| o.address_id == id)
-            .map(|o| *o.outpoint.txid())
+            .map(|o| o.outpoint.txid())
             .collect();
         if used_in.is_empty() {
             Ok(())
@@ -1422,6 +1432,12 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             )))
         }
     }
+}
+
+/// Post-quantum transparent receivers (ZIP 333, NU8) are not supported by this backend.
+#[cfg(feature = "transparent-inputs")]
+fn pq_unsupported() -> Error {
+    Error::Other("post-quantum transparent receivers are not supported by this backend".into())
 }
 
 impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
@@ -1626,27 +1642,49 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         &mut self,
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<AccountId>>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), PutBlocksError<Error>> {
         // A compact transaction whose transparent outputs to the wallet sum above MAX_MONEY
         // exists on no valid chain (audit 2026-11-14, M3, reviewer R8).
         for tx in blocks.iter().flat_map(|b| b.transactions()) {
             outputs_within_max_money(tx.transparent_outputs().iter().map(|o| o.txout().value()), || {
                 format!("the transparent outputs of compact transaction {} to the wallet", tx.txid())
-            })?;
+            })
+            .map_err(PutBlocksError::Wallet)?;
         }
         let anchor_retention = self.anchor_retention();
         #[cfg(feature = "transparent-inputs")]
         let gap_limits = self.gap_limits;
+        let params = self.params.clone();
+        let chain_tip = self.chain_tip_height();
         self.transactionally(|db| {
-            ll_wallet::put_blocks::<_, Error, std::convert::Infallible>(
+            ll_wallet::put_blocks::<_, _, Error, std::convert::Infallible>(
                 db,
+                &params,
                 #[cfg(feature = "transparent-inputs")]
                 gap_limits,
                 from_state,
                 blocks,
+                chain_tip,
                 anchor_retention.as_ref(),
             )
             .map_err(|e| match e {
+                // The scanned blocks' note commitments conflict with what the tree holds, e.g. a
+                // wrong subtree root a malicious server had the wallet store. Upstream takes this
+                // for a reorg, which a rewind cures; here every later pass would fail the same way
+                // until a repair rescan clears the tree, so it keeps code TreeConflict, which the
+                // app turns into a repair offer (audit 2026-11-14, M9).
+                ll_wallet::PutBlocksError::Continuity(ScanError::CommitmentTreeConflict {
+                    pool,
+                    at_height,
+                    address,
+                }) => PutBlocksError::Wallet(Error::TreeConflict {
+                    pool: Some(pool),
+                    what: format!("the note commitments of the blocks from {at_height} on (at {address:?})"),
+                }),
+                // The wallet holds another block at one of these heights: a reorg, which the sync
+                // pass cures by rewinding.
+                ll_wallet::PutBlocksError::Continuity(e) => PutBlocksError::Continuity(e),
+                e => PutBlocksError::Wallet(match e {
                 ll_wallet::PutBlocksError::NonSequentialBlocks {
                     prev_height,
                     block_height,
@@ -1657,19 +1695,6 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 // Error::code() classifies an insert conflict here as TreeConflict; its text
                 // is kept.
                 ll_wallet::PutBlocksError::ShardTree(e) => Error::ShardTree(e),
-                // The scanned blocks' note commitments conflict with what the tree holds,
-                // e.g. a wrong subtree root a malicious server had the wallet store. Every
-                // later pass fails the same way until a repair rescan clears the tree, so it
-                // gets code TreeConflict, which the app turns into a repair offer (audit
-                // 2026-11-14, M9).
-                ll_wallet::PutBlocksError::ShardTreeForBlockRange {
-                    pool,
-                    block_range,
-                    error,
-                } if crate::is_tree_conflict(&error) => Error::TreeConflict {
-                    pool: Some(pool),
-                    what: format!("the note commitments of blocks {block_range:?} ({error})"),
-                },
                 ll_wallet::PutBlocksError::ShardTreeForBlockRange {
                     pool,
                     block_range,
@@ -1681,6 +1706,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 ll_wallet::PutBlocksError::GapAddresses(e) => Error::from(e),
                 // `PutBlocksError` is non-exhaustive.
                 other => Error::Other(format!("put_blocks failed: {other:?}")),
+                }),
             })
         })
     }
@@ -1753,7 +1779,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         // chain, and could otherwise pay the wallet's addresses impossible amounts (audit
         // 2026-11-14, M3, reviewer R8). All outputs are summed, as consensus does.
         if let Some(bundle) = d_tx.tx().transparent_bundle() {
-            outputs_within_max_money(bundle.vout.iter().map(|o| o.value()), || {
+            outputs_within_max_money(bundle.vout().iter().map(|o| o.value()), || {
                 format!("the transparent outputs of transaction {}", d_tx.tx().txid())
             })?;
         }
@@ -1853,6 +1879,9 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         &mut self,
         account_id: AccountId,
         n: usize,
+        // Reservations are never released by this backend (format 1 has no place for their
+        // expiry): an address reserved once is not reserved again.
+        _expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, Error> {
         let gap_limit = self.gap_limits.ephemeral();
         self.transactionally(|db| db.reserve_next_n_addresses(account_id, KeyScope::Ephemeral, gap_limit, n))
@@ -1863,6 +1892,9 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         &mut self,
         account_id: AccountId,
         n: usize,
+        // Reservations are never released by this backend (format 1 has no place for their
+        // expiry): an address reserved once is not reserved again.
+        _expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, Error> {
         let gap_limit = self.gap_limits.internal();
         self.transactionally(|db| db.reserve_next_n_addresses(account_id, KeyScope::Internal, gap_limit, n))
@@ -1879,7 +1911,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
     #[cfg(feature = "transparent-inputs")]
     fn schedule_next_check(
         &mut self,
-        _address: &TransparentAddress,
+        _address: &TransparentReceiver,
         _offset_seconds: u32,
     ) -> Result<Option<std::time::SystemTime>, Error> {
         // Scheduling needs a randomness source and a clock this backend does not hold;
@@ -1890,12 +1922,34 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
     }
 
     #[cfg(feature = "transparent-inputs")]
+    fn store_pq_p2sh_receivers(
+        &mut self,
+        _account_id: AccountId,
+        _start: PqKeyIndex,
+        _receivers: &[PqP2shReceiver],
+    ) -> Result<(), Error> {
+        Err(pq_unsupported())
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn register_pq_spending_key(
+        &mut self,
+        _account: AccountId,
+        _index: PqKeyIndex,
+        _public_key: bonsai::PublicKey,
+        _mode: bonsai::KeyMode,
+    ) -> Result<(), Error> {
+        Err(pq_unsupported())
+    }
+
+    #[cfg(feature = "transparent-inputs")]
     fn mark_transparent_addresses_exposed(
         &mut self,
-        exposures: &[(TransparentAddress, BlockHeight)],
+        exposures: &[(TransparentReceiver, BlockHeight)],
     ) -> Result<(), Error> {
         self.transactionally(|db| {
-            for (address, height) in exposures {
+            for (receiver, height) in exposures {
+                let address = receiver.legacy().ok_or_else(pq_unsupported)?;
                 let (id, _) = db
                     .addresses
                     .find_by_transparent_receiver(address)
@@ -1919,6 +1973,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 )));
             }
         }
-        self.update_observed_unspent_heights(request.address(), as_of_height)
+        let address = *request.address().legacy().ok_or_else(pq_unsupported)?;
+        self.update_observed_unspent_heights(address, as_of_height)
     }
 }

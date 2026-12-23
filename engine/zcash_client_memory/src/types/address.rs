@@ -15,7 +15,7 @@ use zcash_protocol::consensus::BlockHeight;
 use zip32::DiversifierIndex;
 
 #[cfg(feature = "transparent-inputs")]
-use ::transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
+use ::zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
 
 use crate::{AccountId, error::Error};
 
@@ -207,7 +207,7 @@ impl AddressTable {
         let (transparent_child_index, transparent_receiver) = {
             let idx = NonHardenedChildIndex::try_from(di).ok();
             match (idx, ua.transparent()) {
-                (Some(idx), Some(t)) => (Some(idx), Some(*t)),
+                (Some(idx), Some(t)) => (Some(idx), t.legacy().copied()),
                 (_, None) => (None, None),
                 (None, Some(_)) => {
                     return Err(Error::CorruptedData(

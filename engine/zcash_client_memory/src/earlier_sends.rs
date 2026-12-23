@@ -88,6 +88,7 @@ use zcash_protocol::{
     consensus::{self, BlockHeight},
 };
 
+use crate::outpoint::OutPointExt as _;
 use crate::{AccountId, MemoryWalletDb, TransactionEntry, error::Error, types::nullifier::Nullifier};
 
 /// What a transaction spends, as the chain's double-spend rule sees it: the nullifiers it
@@ -116,7 +117,7 @@ impl Spends {
             }
         }
         if let Some(bundle) = tx.transparent_bundle() {
-            spends.outpoints.extend(bundle.vin.iter().map(|input| input.prevout().clone()));
+            spends.outpoints.extend(bundle.vin().iter().map(|input| input.prevout().clone()));
         }
         spends
     }
@@ -324,11 +325,11 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                         set.nullifiers.insert(*nf);
                     }
                 }
-                let outputs = raw.transparent_bundle().map_or(0, |b| b.vout.len());
+                let outputs = raw.transparent_bundle().map_or(0, |b| b.vout().len());
                 for o in self
                     .transparent
                     .iter()
-                    .filter(|o| *o.outpoint.txid() == spender && usize::try_from(o.outpoint.n()).is_ok_and(|n| n < outputs))
+                    .filter(|o| o.outpoint.txid() == spender && usize::try_from(o.outpoint.n()).is_ok_and(|n| n < outputs))
                 {
                     set.outpoints.insert(o.outpoint.clone());
                 }
@@ -359,7 +360,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 continue;
             }
             let spends = Spends::of(sent_tx.tx());
-            if spends.outpoints.iter().any(|o| passed.contains(o.txid())) {
+            if spends.outpoints.iter().any(|o| passed.contains(&o.txid())) {
                 passed.insert(sent_tx.tx().txid());
                 continue;
             }
@@ -439,7 +440,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     && e.notes.iter().any(|n| {
                         self.received_notes.get(n).is_some_and(|rn| {
                             rn.account_id() == account
-                                && rn.value().is_some_and(|v| v > zcash_primitives::transaction::fees::zip317::MARGINAL_FEE)
+                                && rn.value().is_some_and(|v| v > zcash_primitives::transaction::fees::zip317::marginal_fee(&self.params, target))
                                 && !self.received_notes.spends_of(n).any(|spender| {
                                     *spender != e.txid
                                         && self.tx_table.get(spender).is_some_and(|tx| self.tx_mined_or_unexpired(tx, target))

@@ -1,7 +1,8 @@
 //! zcash_client_backend's transparent tests (`data_api::testing::transparent`), as
-//! zcash_client_sqlite 0.23 runs them (`wallet/transparent.rs`). The standalone-key import
+//! zcash_client_sqlite 0.24 runs them (`wallet/transparent.rs`). The standalone-key import
 //! tests are left out: this backend refuses those imports with an explicit error (see
-//! docs/engine-port.md, "Deferred").
+//! docs/engine-port.md, "Deferred"), and so are the two tests of the release of expired address
+//! reservations: this backend never releases one (`reserve_next_n_ephemeral_addresses`).
 
 use zcash_keys::keys::transparent::gap_limits::GapLimits;
 
@@ -49,6 +50,11 @@ upstream!(transparent_balance_spendability(dsf(), cache()));
 upstream!(transparent_coinbase_balance_split(dsf(), cache()));
 upstream!(transparent_coinbase_balance_dust(dsf(), cache()));
 upstream!(gap_limits(dsf(), cache(), GapLimits::default()));
+upstream!(payment_requires_untrusted_transparent_confirmations(dsf(), cache()));
+upstream!(received_outputs_report_confirmations_for_spend_purpose(dsf(), cache()));
+upstream!(transparent_balances_follow_payment_rule(dsf(), cache()));
+upstream!(transparent_confirmations_apply_per_output(dsf(), cache()));
+upstream!(transparent_dust_threshold_follows_marginal_fee_at_target_height(dsf(), cache()));
 upstream!(mark_transparent_addresses_exposed(dsf()));
 upstream!(mark_transparent_addresses_exposed_bulk(dsf()));
 upstream!(mark_transparent_addresses_exposed_unknown_address(dsf()));
@@ -64,6 +70,18 @@ fn reserve_next_n_internal_addresses_gap_limit() {
                 crate::Error::ReachedGapLimit(acct, bad_index)
                 if acct == &account_id && bad_index == &expected_bad_index
             )
+        },
+        2,
+    );
+}
+
+#[test]
+fn issue_window_follows_settled_payments() {
+    zcash_client_backend::data_api::testing::transparent::issue_window_follows_settled_payments(
+        dsf(),
+        cache(),
+        |e, expected_bad_index| {
+            matches!(e, crate::Error::ReachedGapLimit(_, bad_index) if bad_index == &expected_bad_index)
         },
     );
 }

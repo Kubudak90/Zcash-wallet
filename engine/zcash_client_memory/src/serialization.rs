@@ -51,7 +51,10 @@ use zcash_keys::{address::Address, keys::UnifiedFullViewingKey};
 use zcash_primitives::{
     block::BlockHash,
     merkle_tree::{HashSer, read_frontier_v1, write_frontier_v1},
-    transaction::TxId,
+    transaction::{
+        TxId,
+        components::transparent::{read_outpoint, read_txout, write_outpoint, write_txout},
+    },
 };
 use zcash_protocol::{
     PoolType, ShieldedPool,
@@ -62,14 +65,11 @@ use zcash_protocol::{
 };
 use zip32::{DiversifierIndex, Scope, fingerprint::SeedFingerprint};
 
-use ::transparent::{
-    address::TransparentAddress,
-    bundle::{OutPoint, TxOut},
-    keys::TransparentKeyScope,
-};
+use ::transparent::{address::TransparentAddress, bundle::OutPoint};
+use zcash_keys::keys::transparent::TransparentKeyScope;
 
 #[cfg(feature = "transparent-inputs")]
-use ::transparent::keys::NonHardenedChildIndex;
+use ::zcash_keys::keys::transparent::NonHardenedChildIndex;
 
 use crate::{
     Account, AccountId, MemoryWalletBlock, MemoryWalletDb, Nullifier, ReceivedNote,
@@ -291,6 +291,10 @@ fn priority_code(p: ScanPriority) -> u8 {
         ScanPriority::FoundNote => 4,
         ScanPriority::ChainTip => 5,
         ScanPriority::Verify => 6,
+        // New in zcash_client_backend 0.26, just below Verify. This backend never queues it; it
+        // is stored as Verify (scanned as early) so that format 1, and with it every build that
+        // reads format 1, needs no new code.
+        ScanPriority::Anchor => 6,
     }
 }
 fn priority_from(c: u8) -> Result<ScanPriority, Error> {
@@ -391,10 +395,10 @@ fn taddr_r(d: &mut Dec<'_>) -> Result<TransparentAddress, Error> {
     }
 }
 fn outpoint_w<W: Write>(e: &mut Enc<'_, W>, op: &OutPoint) -> io::Result<()> {
-    op.write(&mut *e.0)
+    write_outpoint(&mut *e.0, op)
 }
 fn outpoint_r(d: &mut Dec<'_>) -> Result<OutPoint, Error> {
-    d.with_reader(|r| OutPoint::read(r))
+    d.with_reader(|r| read_outpoint(r))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -960,7 +964,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             taddr_w(e, &o.address)?;
             e.u64(o.address_id)?;
             e.opt(o.key_scope, |e, s| e.u32(transparent_scope_code(s)?))?;
-            o.txout.write(&mut *e.0)?;
+            write_txout(&mut *e.0, &o.txout)?;
             e.opt(o.max_observed_unspent_height, |e, h| e.height(h))
         })?;
         vec_w(e, self.transparent.spends.iter(), |e, (op, txs)| {
@@ -1276,7 +1280,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             let address = taddr_r(d)?;
             let address_id = d.u64()?;
             let key_scope = d.opt(|d| transparent_scope_from(d.u32()?))?;
-            let txout = d.with_reader(|r| TxOut::read(r))?;
+            let txout = d.with_reader(|r| read_txout(r))?;
             let max_observed_unspent_height = d.opt(|d| d.height())?;
             Ok(ReceivedTransparentOutput {
                 outpoint,

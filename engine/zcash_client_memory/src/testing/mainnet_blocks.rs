@@ -629,8 +629,8 @@ fn roots_from(roots: &[CommitmentTreeRoot<MerkleHashOrchard>], delta: u32) -> Ve
 fn write_golden_mainnet_v1() {
     use ::transparent::{
         bundle::{OutPoint, TxOut},
-        keys::TransparentKeyScope,
     };
+    use zcash_keys::keys::transparent::TransparentKeyScope;
     use zcash_client_backend::wallet::WalletTransparentOutput;
     use zcash_keys::keys::UnifiedAddressRequest;
     use zcash_protocol::value::Zatoshis;
@@ -664,6 +664,8 @@ fn write_golden_mainnet_v1() {
         .unwrap()
         .unwrap()
         .transparent()
+        .unwrap()
+        .legacy()
         .unwrap();
     let utxo = WalletTransparentOutput::from_parts(
         OutPoint::new([0x44; 32], 0),

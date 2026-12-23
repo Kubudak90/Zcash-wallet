@@ -377,9 +377,8 @@ impl TransactionTable {
         tx.write(&mut raw)?;
         let raw = (raw, tx.consensus_branch_id());
         // A coinbase transaction is always at index 0 of its block.
-        let coinbase_index = tx
-            .transparent_bundle()
-            .and_then(|b| b.is_coinbase().then_some(0u16));
+        let coinbase_index =
+            zcash_primitives::transaction::coinbase::is_coinbase(tx).then_some(0u16);
 
         match self.0.entry(txid) {
             Entry::Vacant(e) => {

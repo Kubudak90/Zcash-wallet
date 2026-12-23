@@ -17,7 +17,7 @@ use zcash_client_backend::{
         TransactionDataRequest, WalletRead, WalletSummary, Zip32Derivation, defaults,
         error::FindAccountForAddressError,
         scanning::{ScanPriority, ScanRange},
-        wallet::{ConfirmationsPolicy, TargetHeight},
+        wallet::{ConfirmationsPolicy, SpendPurpose, TargetHeight},
     },
     wallet::NoteId,
 };
@@ -44,12 +44,23 @@ use zip32::fingerprint::SeedFingerprint;
 use {
     ::transparent::{
         address::TransparentAddress,
-        bundle::OutPoint,
-        keys::{IncomingViewingKey as _, TransparentKeyScope},
+        bundle::{
+            OutPoint,
+            pq::{PqKeyIndex, bonsai},
+        },
     },
-    zcash_client_backend::{data_api::TransparentBalances, wallet::TransparentAddressMetadata},
+    zcash_address::unified::PqP2shReceiver,
+    zcash_client_backend::{
+        data_api::{PqReceiverRequest, TransparentBalances},
+        wallet::TransparentAddressMetadata,
+    },
+    zcash_keys::{address::TransparentReceiver, keys::transparent::pq::PqKeyOrigin},
 };
 
+#[cfg(feature = "transparent-inputs")]
+use crate::outpoint::OutPointExt as _;
+#[cfg(feature = "transparent-inputs")]
+use zcash_keys::keys::transparent::{IncomingViewingKey as _, TransparentKeyScope};
 use crate::{
     Account, AccountId, MemoryWalletDb,
     error::Error,
@@ -217,10 +228,13 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 && max_priority <= ScanPriority::Scanned
                 && policy.confirmations_until_spendable(
                     target_height,
+                    SpendPurpose::Payment,
                     PoolType::Shielded(pool),
                     rn.recipient_key_scope(),
                     received_height,
                     tx.is_trusted(),
+                    // Has no effect on shielded outputs.
+                    false,
                     max_shielding_input_height,
                     shielding_inputs_trusted,
                 ) == 0;
@@ -231,7 +245,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 continue;
             };
             let apply = |bal: &mut Balance| -> Result<(), Error> {
-                if value <= zip317::MARGINAL_FEE {
+                if value <= zip317::marginal_fee(&self.params, target) {
                     bal.add_uneconomic_value(value)?;
                 } else if is_spendable && is_locked {
                     // Only notes that would otherwise be spendable count as locked.
@@ -992,9 +1006,13 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
     #[cfg(feature = "transparent-inputs")]
     fn get_transparent_receiver_accounts(
         &self,
-    ) -> Result<HashMap<TransparentAddress, (Self::AccountId, Option<TransparentKeyScope>)>, Self::Error>
+    ) -> Result<HashMap<TransparentReceiver, (Self::AccountId, Option<TransparentKeyScope>)>, Self::Error>
     {
-        self.receiver_accounts()
+        Ok(self
+            .receiver_accounts()?
+            .into_iter()
+            .map(|(taddr, owner)| (TransparentReceiver::from(taddr), owner))
+            .collect())
     }
 
     #[cfg(feature = "transparent-inputs")]
@@ -1003,13 +1021,17 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
         account: Self::AccountId,
         include_change: bool,
         _include_standalone: bool,
-    ) -> Result<HashMap<TransparentAddress, TransparentAddressMetadata>, Self::Error> {
+    ) -> Result<HashMap<TransparentReceiver, TransparentAddressMetadata>, Self::Error> {
         // Standalone (imported) addresses are not supported by this backend.
         let mut scopes = vec![KeyScope::External];
         if include_change {
             scopes.push(KeyScope::Internal);
         }
-        self.transparent_receivers(account, &scopes, None, false)
+        Ok(self
+            .transparent_receivers(account, &scopes, None, false)?
+            .into_iter()
+            .map(|(taddr, meta)| (TransparentReceiver::from(taddr), meta))
+            .collect())
     }
 
     #[cfg(feature = "transparent-inputs")]
@@ -1041,9 +1063,40 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
     fn get_transparent_address_metadata(
         &self,
         account: Self::AccountId,
-        address: &TransparentAddress,
+        address: &TransparentReceiver,
     ) -> Result<Option<TransparentAddressMetadata>, Self::Error> {
-        self.transparent_address_metadata(account, address)
+        // This backend stores no post-quantum receiver.
+        match address.legacy() {
+            Some(taddr) => self.transparent_address_metadata(account, taddr),
+            None => Ok(None),
+        }
+    }
+
+    // Post-quantum transparent receivers (ZIP 333, NU8) are not supported: none is ever
+    // requested, stored or issued, so none exists.
+    #[cfg(feature = "transparent-inputs")]
+    fn get_pq_receiver_for_index(
+        &self,
+        _account: Self::AccountId,
+        _index: PqKeyIndex,
+    ) -> Result<Option<PqP2shReceiver>, Self::Error> {
+        Ok(None)
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn get_pq_spending_key_origins(
+        &self,
+        _account: Self::AccountId,
+    ) -> Result<Vec<(bonsai::PublicKey, PqKeyOrigin)>, Self::Error> {
+        Ok(vec![])
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn pq_p2sh_receiver_request(
+        &self,
+        _account_id: Self::AccountId,
+    ) -> Result<Option<PqReceiverRequest<Self::AccountId>>, Self::Error> {
+        Ok(None)
     }
 
     #[cfg(feature = "transparent-inputs")]
@@ -1078,6 +1131,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
         txid: TxId,
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
+        spend_purpose: SpendPurpose,
     ) -> Result<Vec<ReceivedTransactionOutput>, Self::Error> {
         // `get_received_outputs`, over the wallet's received outputs of `txid`.
         //
@@ -1112,10 +1166,12 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 value,
                 confirmations_policy.confirmations_until_spendable(
                     target_height,
+                    spend_purpose,
                     pool,
                     address_scope(rn.address_id()),
                     mined_height,
                     tx_trusted,
+                    false,
                     max_sh,
                     sh_trusted,
                 ),
@@ -1124,7 +1180,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
         for o in self
             .transparent
             .iter()
-            .filter(|o| *o.outpoint.txid() == txid)
+            .filter(|o| o.outpoint.txid() == txid)
         {
             let (max_sh, sh_trusted) = self.shielding_inputs(o.account_id, &txid);
             let scope = address_scope(Some(o.address_id));
@@ -1134,10 +1190,12 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 o.txout.value(),
                 confirmations_policy.confirmations_until_spendable(
                     target_height,
+                    spend_purpose,
                     PoolType::Transparent,
                     scope,
                     mined_height,
                     tx_trusted,
+                    self.sent_by_wallet_to_self(o),
                     max_sh,
                     sh_trusted,
                 ),

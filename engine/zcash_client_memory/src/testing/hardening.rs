@@ -36,13 +36,9 @@ pub(crate) const GOLDEN_FUNDED: &str = "wallet-v1-funded-0ac25a7.bin";
 /// from Sapling activation, so that the wallet can hold Ironwood notes.
 pub(crate) fn funded_network() -> LocalNetwork {
     let activation = BlockHeight::from_u32(100_000);
-    LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        ..zcash_client_backend::data_api::testing::TestBuilder::<(), ()>::DEFAULT_NETWORK
-    }
+    zcash_client_backend::data_api::testing::TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(zcash_protocol::consensus::NetworkUpgrade::Nu6_3, activation)
+        .unwrap()
 }
 
 /// What a decoded wallet holds, as counted by [`row_counts`].
@@ -123,12 +119,14 @@ fn golden_v1_blobs_decode_and_reencode_identically() {
 /// fills it (scanning, sending, shielding, enhancement).
 #[allow(deprecated)] // zcash_client_backend::zip321: the engine has no direct zip321 dependency.
 pub(super) mod funded {
+    #[allow(unused_imports)]
+    use crate::outpoint::OutPointExt as _;
     use std::convert::Infallible;
 
     use ::transparent::{
         bundle::{OutPoint, TxOut},
-        keys::TransparentKeyScope,
     };
+    use zcash_keys::keys::transparent::TransparentKeyScope;
     use zcash_client_backend::{
         data_api::{
             Account as _, WalletRead, WalletWrite,
@@ -246,6 +244,8 @@ pub(super) mod funded {
             .unwrap()
             .unwrap()
             .transparent()
+            .unwrap()
+            .legacy()
             .unwrap();
         let utxo = |st: &FundedState, txid: [u8; 32], value: u64| {
             WalletTransparentOutput::from_parts(
@@ -266,8 +266,8 @@ pub(super) mod funded {
                 &input_selector,
                 &change,
                 Zatoshis::const_from_u64(10_000),
-                &usk,
-                &[taddr],
+                &zcash_client_backend::data_api::wallet::SpendingKeys::from_unified_spending_key(usk.clone()),
+                &[taddr.into()],
                 account_id,
                 ConfirmationsPolicy::MIN,
             )
@@ -801,7 +801,7 @@ pub(super) mod over_range_notes {
         }
         for (txid, _) in db.tx_table.iter() {
             let outputs: Vec<_> = db
-                .get_received_outputs(*txid, target, ConfirmationsPolicy::MIN)
+                .get_received_outputs(*txid, target, ConfirmationsPolicy::MIN, zcash_client_backend::data_api::wallet::SpendPurpose::Payment)
                 .unwrap()
                 .iter()
                 .map(|o| (o.pool_type(), o.output_index(), o.value()))
@@ -1062,11 +1062,13 @@ pub(super) mod over_range_notes {
 /// ValueOutOfRange, which the app turns into a repair offer.
 #[cfg(feature = "transparent-inputs")]
 pub(super) mod impossible_amounts {
+    #[allow(unused_imports)]
+    use crate::outpoint::OutPointExt as _;
     use ::transparent::{
         address::TransparentAddress,
         bundle::{OutPoint, TxOut},
-        keys::TransparentKeyScope,
     };
+    use zcash_keys::keys::transparent::TransparentKeyScope;
     use zcash_client_backend::{
         data_api::{
             Account as _, WalletRead, WalletWrite,
@@ -1106,6 +1108,8 @@ pub(super) mod impossible_amounts {
             .unwrap()
             .unwrap()
             .transparent()
+            .unwrap()
+            .legacy()
             .unwrap();
         (st, account_id, taddr)
     }
@@ -1280,24 +1284,27 @@ pub(super) mod impossible_amounts {
                 BranchId::for_height(&network, h),
                 0,
                 h + 40,
-                Some(::transparent::bundle::Bundle {
+                Some(::transparent::bundle::Bundle::from_parts(
                     // An input the wallet does not know: the fee (which sums the outputs)
                     // cannot be computed, so nothing upstream adds the outputs up.
-                    vin: vec![::transparent::bundle::TxIn::from_parts(
+                    vec![::transparent::bundle::TxIn::from_parts(
                         OutPoint::new([0xee; 32], 0),
                         taddr.script().into(),
                         u32::MAX,
                     )],
-                    vout: values
+                    values
                         .iter()
                         .map(|v| TxOut::new(Zatoshis::from_u64(*v).unwrap(), taddr.script().into()))
                         .collect(),
-                    authorization: ::transparent::bundle::Authorized,
-                }),
+                    vec![],
+                    vec![],
+                    ::transparent::bundle::Authorized,
+                )),
                 None,
                 None,
                 None,
             )
+            .unwrap()
             .freeze()
             .unwrap()
         };
@@ -1313,7 +1320,7 @@ pub(super) mod impossible_amounts {
         let possible = tx(&[MAX_MONEY - 5, 5]);
         decrypt_and_store_transaction(&network, st.wallet_mut(), &possible, Some(h)).unwrap();
         assert_eq!(
-            st.wallet().transparent.iter().filter(|o| *o.outpoint().txid() == possible.txid()).count(),
+            st.wallet().transparent.iter().filter(|o| o.outpoint().txid() == possible.txid()).count(),
             2
         );
     }
@@ -1408,6 +1415,8 @@ fn audit_m9_put_blocks_conflict_has_code() {
 /// built, sent outputs, memos, addresses). Nothing else calls it.
 #[allow(deprecated)] // zcash_client_backend::zip321: the engine has no direct zip321 dependency.
 pub(super) mod repair {
+    #[allow(unused_imports)]
+    use crate::outpoint::OutPointExt as _;
     use std::collections::{BTreeMap, BTreeSet};
     use std::convert::Infallible;
     use std::num::NonZeroU8;
@@ -1415,8 +1424,8 @@ pub(super) mod repair {
     use ::transparent::{
         address::TransparentAddress,
         bundle::{OutPoint, TxOut},
-        keys::TransparentKeyScope,
     };
+    use zcash_keys::keys::transparent::TransparentKeyScope;
     use incrementalmerkletree::{Hashable, Level, frontier::Frontier};
     use shardtree::{ShardTree, store::{ShardStore, memory::MemoryShardStore}};
     use zcash_client_backend::{
@@ -1558,7 +1567,7 @@ pub(super) mod repair {
         /// The raw data and fee of every transaction.
         raw_and_fee: Vec<(TxId, Option<Vec<u8>>, Option<Zatoshis>)>,
         /// Transparent outputs with a recorded spend, and those spends.
-        spent_transparent: Vec<(OutPoint, TxOut, BTreeSet<TxId>)>,
+        spent_transparent: Vec<(OutPoint, TxOut<Zatoshis>, BTreeSet<TxId>)>,
         locks: String,
         /// The retrieval requests, one text per entry. A repair keeps every one and adds
         /// status requests ([`status_requests_added`]).
@@ -1616,7 +1625,7 @@ pub(super) mod repair {
     fn status_requests_added<P: Parameters>(db: &MemoryWalletDb<P>) -> BTreeSet<TxId> {
         db.transparent
             .iter()
-            .map(|o| *o.outpoint().txid())
+            .map(|o| o.outpoint().txid())
             .chain(db.transparent.spends.values().flatten().copied())
             .filter(|txid| db.tx_table.get(txid).is_some_and(|tx| tx.created().is_none()))
             .collect()
@@ -1654,7 +1663,7 @@ pub(super) mod repair {
         db.transparent
             .iter()
             .filter(|o| db.transparent.spends_of(o.outpoint()).next().is_none())
-            .filter(|o| !created_by_wallet(db, o.outpoint().txid()))
+            .filter(|o| !created_by_wallet(db, &o.outpoint().txid()))
             .map(|o| o.outpoint().clone())
             .collect()
     }
@@ -1666,7 +1675,7 @@ pub(super) mod repair {
         WalletTransparentOutput::from_parts(
             outpoint.clone(),
             o.txout().clone(),
-            db.tx_table.get(outpoint.txid()).and_then(|tx| tx.mined_height()),
+            db.tx_table.get(&outpoint.txid()).and_then(|tx| tx.mined_height()),
             Some(o.account_id()),
             o.key_scope(),
             None,
@@ -1705,7 +1714,7 @@ pub(super) mod repair {
         let before_txs: BTreeMap<TxId, TransactionEntry> =
             st.wallet().tx_table.iter().map(|(txid, tx)| (*txid, tx.clone())).collect();
         let before_requests = st.wallet().transaction_data_requests().unwrap();
-        let before_transparent: Vec<(OutPoint, TxOut)> =
+        let before_transparent: Vec<(OutPoint, TxOut<Zatoshis>)> =
             st.wallet().transparent.iter().map(|o| (o.outpoint().clone(), o.txout().clone())).collect();
         // The unspent output a UTXO query reported: the repair drops it, the server reports
         // it again.
@@ -1737,7 +1746,7 @@ pub(super) mod repair {
             // What only the wallet knows is kept.
             assert_kept(&kept(db), &before_kept);
             assert!(db.transparent.get(&dropped[0]).is_none());
-            assert!(db.tx_table.get(dropped[0].txid()).is_none());
+            assert!(db.tx_table.get(&dropped[0].txid()).is_none());
             assert_eq!(db.transparent.iter().count(), 1);
             assert_eq!(db.tx_table.iter().count(), before_txs.len() - 1);
             // As for a wallet that has not synced yet, there is no summary until the next
@@ -1784,7 +1793,7 @@ pub(super) mod repair {
         // Everything kept is as it was; the repair added one request, for the status of the
         // transaction whose output the wallet shielded (item 4, tested on its own below).
         let mut expected_kept = kept(db);
-        assert!(expected_kept.retrieval.remove(&status_entry(shielded_input.txid())));
+        assert!(expected_kept.retrieval.remove(&status_entry(&shielded_input.txid())));
         assert_eq!(expected_kept, before_kept);
         assert_eq!(
             db.transparent.iter().map(|o| (o.outpoint().clone(), o.txout().clone())).collect::<Vec<_>>(),
@@ -1801,7 +1810,7 @@ pub(super) mod repair {
         assert_eq!(after_txs.keys().collect::<Vec<_>>(), before_txs.keys().collect::<Vec<_>>());
         for (txid, before) in &before_txs {
             let after = &after_txs[txid];
-            if txid == shielded_input.txid() {
+            if *txid == shielded_input.txid() {
                 assert!(before.mined_height().is_some());
                 assert_eq!((after.mined_height(), after.block()), (None, None), "{txid}");
             } else {
@@ -1817,7 +1826,7 @@ pub(super) mod repair {
         }
         let after_history = history(db);
         for (txid, before) in &before_history {
-            if txid != shielded_input.txid() {
+            if *txid != shielded_input.txid() {
                 assert_eq!(&after_history[txid], before, "the history row of {txid}");
             }
         }
@@ -1842,7 +1851,7 @@ pub(super) mod repair {
         let tip = st.wallet().chain_tip_height().unwrap();
         let before_kept = kept(st.wallet());
         // The transaction that funded the transparent output the wallet shielded.
-        let funding = *before_kept.spent_transparent[0].0.txid();
+        let funding = before_kept.spent_transparent[0].0.txid();
         let before = st.wallet().tx_table.get(&funding).cloned().unwrap();
         assert!(before.created().is_none(), "the wallet did not create it");
         let mined = before.mined_height().expect("mined before the repair");
@@ -1946,7 +1955,7 @@ pub(super) mod repair {
         assert!(!before_kept.note_spends.is_empty());
         // The dropped rows: the unspent output a UTXO query reported, and its transaction.
         assert!(db.transparent.get(&droppable[0]).is_none());
-        assert!(db.tx_table.get(droppable[0].txid()).is_none());
+        assert!(db.tx_table.get(&droppable[0].txid()).is_none());
         assert_writes_v1(&db);
     }
 
@@ -2076,22 +2085,25 @@ pub(super) mod repair {
             BranchId::for_height(network, height),
             0,
             expiry,
-            Some(::transparent::bundle::Bundle {
-                vin: vec![::transparent::bundle::TxIn::from_parts(
+            Some(::transparent::bundle::Bundle::from_parts(
+                vec![::transparent::bundle::TxIn::from_parts(
                     OutPoint::new([input; 32], 0),
                     outputs[0].1.script().into(),
                     u32::MAX,
                 )],
-                vout: outputs
+                outputs
                     .iter()
                     .map(|(v, to)| TxOut::new(Zatoshis::from_u64(*v).unwrap(), to.script().into()))
                     .collect(),
-                authorization: ::transparent::bundle::Authorized,
-            }),
+                vec![],
+                vec![],
+                ::transparent::bundle::Authorized,
+            )),
             None,
             None,
             None,
         )
+        .unwrap()
         .freeze()
         .unwrap()
     }
@@ -2179,6 +2191,8 @@ pub(super) mod repair {
             .unwrap()
             .unwrap()
             .transparent()
+            .unwrap()
+            .legacy()
             .unwrap();
         let utxo = |txid: u8, value: u64, height: BlockHeight| {
             WalletTransparentOutput::from_parts(
@@ -2317,7 +2331,7 @@ pub(super) mod repair {
             );
             assert!(db.received_notes.get(&over_range).is_none(), "the note above MAX_MONEY is gone");
             assert_eq!(db.transparent.iter().count(), 0, "no transparent output is left");
-            for txid in [*phantom.outpoint().txid(), crafted.txid(), *honest_utxo.outpoint().txid()] {
+            for txid in [phantom.outpoint().txid(), crafted.txid(), honest_utxo.outpoint().txid()] {
                 assert!(db.tx_table.get(&txid).is_none(), "{txid}");
             }
             // The request for the crafted transaction's input went with it.
@@ -2433,16 +2447,24 @@ mod tip_lie {
 
     use crate::UnbuildableTip;
 
+    type St = zcash_client_backend::data_api::testing::TestState<
+        crate::MemBlockCache,
+        crate::MemoryWalletDb<zcash_protocol::local_consensus::LocalNetwork>,
+        zcash_protocol::local_consensus::LocalNetwork,
+    >;
+
     /// The precondition the attack needs, and that older funds meet: the wallet's note is in
     /// a completed subtree (its last block reported by the server and scanned), so that the
     /// unscanned blocks up to the server's tip do not make it unspendable. The server then
     /// names a tip 3,000 blocks above the real one and serves no block.
     ///
-    /// The engine alone builds: target and expiry 3,000 blocks above the real chain, anchored
-    /// at the last real checkpoint, so the transaction is valid on the real chain for as long.
-    /// `unbuildable_tip` is what tells the caller not to.
+    /// Until zcash_client_backend 0.26 the engine alone built then: target and expiry 3,000
+    /// blocks above the real chain, anchored at the last real checkpoint, so that the
+    /// transaction was valid on the real chain for as long. Now there is no anchor while a
+    /// block below the policy depth is unscanned (`anchor_height`), so nothing is proposed;
+    /// `unbuildable_tip` still tells the caller why.
     #[test]
-    fn a_tip_the_server_only_named_is_not_built_on_though_a_note_in_a_completed_shard_is_spendable() {
+    fn a_tip_the_server_only_named_is_not_built_on_though_a_note_is_in_a_completed_shard() {
         let shard = 1u64 << 16;
         let zat = Zatoshis::const_from_u64;
         let mut st = TestBuilder::new()
@@ -2505,9 +2527,11 @@ mod tip_lie {
         assert_eq!(db.chain_height().unwrap(), Some(lie));
         assert_eq!(db.max_scanned_height(), Some(real_tip));
         assert_eq!(db.implausible_tip_time(now), None, "the scanned blocks are the real ones");
-        let (target, anchor) = db.get_target_and_anchor_heights(ConfirmationsPolicy::MIN.trusted()).unwrap().unwrap();
-        assert_eq!(target, TargetHeight::from(lie + 1), "the target is the server's");
-        assert!(anchor >= h_complete && anchor <= real_tip, "the anchor is a real checkpoint: {anchor:?}");
+        assert_eq!(
+            db.get_target_and_anchor_heights(ConfirmationsPolicy::MIN.trusted()).unwrap(),
+            None,
+            "no older state stands in for the unscanned one"
+        );
 
         // What the caller is told.
         assert_eq!(
@@ -2515,30 +2539,33 @@ mod tip_lie {
             Some(UnbuildableTip::NotScanned { chain_tip: lie, scanned_to: Some(real_tip) })
         );
 
-        // And what happens to a caller that does not ask: the note is spendable, and the
-        // transaction is built for the server's height.
+        // And what happens to a caller that does not ask: nothing is proposed.
         let to = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[0xf6; 32]));
         let request =
             TransactionRequest::new(vec![Payment::without_memo(to.to_zcash_address(&network), zat(200_000))]).unwrap();
         let change = single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Sapling);
-        let proposal = st
-            .propose_transfer(account.id(), &GreedyInputSelector::new(), &change, request, ConfirmationsPolicy::MIN)
-            .expect("the note in the completed subtree is spendable under the unscanned tip");
-        let txids = st
-            .create_proposed_transactions::<Infallible, _, Infallible, _>(account.usk(), OvkPolicy::Sender, &proposal)
-            .expect("the engine builds on the tip it was given");
-        let built = st.wallet().tx_table.get(&txids[0]).cloned().unwrap();
-        let delta = zcash_primitives::transaction::builder::default_tx_expiry_delta(
-            zcash_protocol::consensus::BranchId::for_height(&network, lie + 1),
-        );
-        assert_eq!(built.target_height().map(BlockHeight::from), Some(lie + 1));
-        assert_eq!(built.expiry_height(), Some(lie + 1 + delta), "3,000 blocks above anything the real chain can refuse it at");
-        // (Having built does not change the answer.)
-        assert!(matches!(st.wallet().unbuildable_tip(now), Some(UnbuildableTip::NotScanned { .. })));
+        st.propose_transfer(account.id(), &GreedyInputSelector::new(), &change, request.clone(), ConfirmationsPolicy::MIN)
+            .expect_err("nothing is proposed under a tip that is not scanned");
+        // The money is still shown, as not spendable yet.
+        let balance = |st: &St| {
+            let summary = st.wallet().get_wallet_summary(ConfirmationsPolicy::MIN).unwrap().unwrap();
+            let b = summary.account_balances()[&account.id()];
+            (b.total(), b.spendable_value())
+        };
+        assert_eq!(balance(&st), (zat(600_000), Zatoshis::ZERO));
 
         // An honest server's tip drops the one that was only named (SYNC-1): built on again.
         st.wallet_mut().update_chain_tip(real_tip).unwrap();
         assert_eq!(st.wallet().unbuildable_tip(now), None);
+        assert_eq!(balance(&st), (zat(600_000), zat(600_000)));
+        let proposal = st
+            .propose_transfer(account.id(), &GreedyInputSelector::new(), &change, request, ConfirmationsPolicy::MIN)
+            .expect("the note is spendable at the real tip");
+        let txids = st
+            .create_proposed_transactions::<Infallible, _, Infallible, _>(account.usk(), OvkPolicy::Sender, &proposal)
+            .unwrap();
+        let built = st.wallet().tx_table.get(&txids[0]).cloned().unwrap();
+        assert_eq!(built.target_height().map(BlockHeight::from), Some(real_tip + 1));
     }
 }
 

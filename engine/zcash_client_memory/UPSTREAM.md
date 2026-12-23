@@ -21,6 +21,11 @@ WebZjs uses.
   releases of 2026-10-21: zcash_client_backend 0.25.0, zcash_primitives 0.31.0,
   zcash_keys 0.17.0, zcash_protocol 0.11.0, orchard 0.16, sapling-crypto 0.9,
   shardtree 0.8. These know NU6.2, NU6.3 (Ironwood) and NU7.
+- Then moved to the releases of 2026-12: zcash_client_backend 0.26.0,
+  zcash_primitives 0.32.1, zcash_keys 0.18.1, zcash_protocol 0.12.1, orchard
+  0.17, sapling-crypto 0.10, which know NU8. The reference for what a backend
+  does is zcash_client_sqlite 0.24.0 since; the saved format did not change
+  (`docs/engine-port.md`, "NU8", lists what differs from upstream and why).
 - The wallet implements zcash_client_backend's low-level traits
   (`data_api::ll::LowLevelWalletRead` / `LowLevelWalletWrite`) and delegates
   block and transaction storage to `data_api::ll::wallet`, so note accounting,
