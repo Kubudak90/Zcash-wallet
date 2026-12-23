@@ -77,7 +77,7 @@ test('create, receive, send, shield, lock and unlock', async ({ page }) => {
   await expect(page.getByText('Wrong password.')).toBeVisible();
   await page.getByLabel('Password').fill(PASSWORD);
   await page.getByRole('button', { name: 'Unlock' }).click();
-  await expect(page.getByTestId('balance-shielded')).toContainText('0.7499');
+  await expect(page.getByTestId('balance-shielded')).toContainText('0.74998');
 });
 
 test('nothing secret is stored in plaintext', async ({ page }) => {

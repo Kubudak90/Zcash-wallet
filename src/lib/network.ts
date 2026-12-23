@@ -69,6 +69,7 @@ const BRANCH_NAMES: Record<string, string> = {
   '5437f330': 'NU6.2',
   '37a5165b': 'NU6.3 (Ironwood)',
   '77190ad9': 'NU7',
+  '42e13092': 'NU8',
 };
 
 /** The upgrade a consensus branch id belongs to, e.g. 'NU6.3 (Ironwood)', or '0x…' if unknown. */

@@ -100,6 +100,22 @@ describe('WebZjs and the network it runs on', () => {
     expect(webzjsNetworkStatus(live, new Date(ANCHOR + 365 * DAY))).toMatchObject({ supported: false, behind: 'server' });
   });
 
+  // NU8 (branch 42e13092) activated at 3,685,000; the engine knew it from this release on.
+  it('supports NU8: announced before its height, and in force from it on', () => {
+    const live = decodeLightdInfo(grpcWebUnary(CAPTURED));
+    // A device clock at the anchor keeps the clock rules out of it.
+    const status = (patch: object) => webzjsNetworkStatus({ ...live, ...patch }, new Date(ANCHOR + 50 * DAY));
+    const announced = { consensusBranchId: '77190ad9', upgradeName: 'NU8', upgradeHeight: 3_685_000 };
+    expect(status({ ...announced, blockHeight: 3_684_000 })).toMatchObject({
+      supported: true,
+      upcoming: { name: 'NU8', height: 3_685_000, supported: true },
+    });
+    const active = { consensusBranchId: '42e13092', upgradeName: '', upgradeHeight: 0 };
+    expect(status({ ...active, blockHeight: 3_685_100 })).toMatchObject({ supported: true });
+    // A server still on NU7's rules above the height is behind, not the engine.
+    expect(status({ ...active, consensusBranchId: '77190ad9', blockHeight: 3_685_100 })).toMatchObject({ supported: false });
+  });
+
   it('says the clock may be ahead when only the clock puts the server behind (review round 8, A-2)', () => {
     const live = decodeLightdInfo(grpcWebUnary(CAPTURED));
     const honest = { ...live, blockHeight: 3_533_575 + Math.floor((3 * DAY) / 75_400) };
@@ -220,12 +236,13 @@ describe('WebZjs and the network it runs on', () => {
     });
   });
 
-  it('knows NU6.2, NU6.3 and NU7, and lacks nothing', () => {
+  it('knows NU6.2, NU6.3, NU7 and NU8, and lacks nothing', () => {
     expect(WEBZJS_MISSING_UPGRADES).toEqual([]);
-    expect(WEBZJS_UPGRADES.slice(-3)).toEqual([
+    expect(WEBZJS_UPGRADES.slice(-4)).toEqual([
       { name: 'NU6.2', branchId: '5437f330', activation: 3_364_600 },
       { name: 'NU6.3', branchId: '37a5165b', activation: 3_428_143 },
       { name: 'NU7', branchId: '77190ad9', activation: 3_543_405 },
+      { name: 'NU8', branchId: '42e13092', activation: 3_685_000 },
     ]);
   });
 

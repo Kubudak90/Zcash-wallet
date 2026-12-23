@@ -258,10 +258,11 @@ describe('network support rule', () => {
   // An engine that stops at NU6.1 once NU6.2, NU6.3 and NU7 were scheduled.
   const NU61_RULES = { known: NU61_UPGRADES, missing: AFTER_NU61 };
   const today = (patch: Partial<LightdInfo>, floor = 0) => networkStatusFor(info(patch), NU61_RULES, 'main', floor);
-  // An engine that implements NU6.2, NU6.3 and NU7: the one vendor/ now holds.
-  const PORTED = { known: [...NU61_UPGRADES, ...AFTER_NU61], missing: [] };
+  // An engine that implements NU6.2, NU6.3, NU7 and NU8: the one vendor/ now holds.
+  const NU8 = { name: 'NU8', branchId: '42e13092', activation: 3_685_000 };
+  const PORTED = { known: [...NU61_UPGRADES, ...AFTER_NU61, NU8], missing: [] };
 
-  it('ships the ported engine: it knows NU6.2, NU6.3 and NU7 and lacks nothing', () => {
+  it('ships the ported engine: it knows NU6.2, NU6.3, NU7 and NU8 and lacks nothing', () => {
     expect(WEBZJS_RULES).toEqual(PORTED);
   });
 

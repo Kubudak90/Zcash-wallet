@@ -5,8 +5,8 @@
 // These lists MUST change with vendor/ (WEBZJS_COMMIT in scripts/build-webzjs.sh,
 // patches/webzjs/ and engine/webzjs.Cargo.lock). They mirror zcash_protocol's
 // BranchId and MainNetwork::activation_height in the librustzcash crates the
-// patched WebZjs builds with: today zcash_protocol 0.11.0 (crates.io, 2026-10),
-// which implements NU6.2, NU6.3 (Ironwood) and NU7. Add an upgrade here only
+// patched WebZjs builds with: today zcash_protocol 0.12.1 (crates.io, 2026-12),
+// which implements NU6.2, NU6.3 (Ironwood), NU7 and NU8. Add an upgrade here only
 // once the vendored engine really implements it.
 
 import { BLOCK_TIME_SECONDS, CHAIN_ANCHOR, NU7_ACTIVATION_HEIGHT, NU7_BLOCK_TIME_SECONDS } from '../lib/birthday';
@@ -26,6 +26,7 @@ export const WEBZJS_UPGRADES: readonly KnownUpgrade[] = [
   { name: 'NU6.2', branchId: '5437f330', activation: 3_364_600 },
   { name: 'NU6.3', branchId: '37a5165b', activation: 3_428_143 },
   { name: 'NU7', branchId: '77190ad9', activation: 3_543_405 },
+  { name: 'NU8', branchId: '42e13092', activation: 3_685_000 },
 ];
 
 /**

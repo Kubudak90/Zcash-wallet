@@ -56,7 +56,7 @@ test('Orchard funds: an accurate note while there are any, the shield goes to Ir
   // The result keeps what was confirmed, though the funds are in Ironwood now.
   await expect(page.locator('.summary-privacy dd')).toHaveText('Partly shielded');
   await nav(page, 'Balance');
-  await expect(page.getByTestId('balance-shielded')).toContainText('1.1499');
+  await expect(page.getByTestId('balance-shielded')).toContainText('1.14998');
   await expect(note).toHaveCount(0);
 
   // From Ironwood alone, the next payment is shielded.

@@ -103,7 +103,7 @@ test('a failed spend says whether it is safe to try again', async ({ page }) => 
   // The fee note counts as ZIP 317 does: per shielded pool the larger of the notes spent and
   // created, at least two, not every further note (4 November 2026).
   await expect(page.getByLabel('Amount (ZEC)')).toHaveAccessibleDescription(
-    /Network fee at least 0\.0001 ZEC\. ZIP 317 charges 0\.00005 ZEC per step: each shielded pool the payment uses counts the larger of the notes it spends and creates there, and at least two; each transparent output counts one\./,
+    /Network fee at least 0\.00002 ZEC\. ZIP 317 charges 0\.00001 ZEC per step: each shielded pool the payment uses counts the larger of the notes it spends and creates there, and at least two; each transparent output counts one\./,
   );
 
   // Broadcasting fails: the payment may be out, so no retry is offered and no fix is suggested.
@@ -143,20 +143,20 @@ test('a failed spend says whether it is safe to try again', async ({ page }) => 
 
 test('a balance that does not cover the real fee is explained in ZEC, without the engine text (en, tr)', async ({ page }) => {
   // The engine asks more than the typical fee the form assumes, as for a TEX payment (ZIP 317:
-  // 20,000 zatoshis), so "Max" passes the form and the engine refuses it (final review E2E-2).
+  // 4,000 zatoshis), so "Max" passes the form and the engine refuses it (final review E2E-2).
   await page.addInitScript(() => {
-    (globalThis as { __fakeEngine?: Knobs }).__fakeEngine = { engineFee: 20_000 };
+    (globalThis as { __fakeEngine?: Knobs }).__fakeEngine = { engineFee: 4_000 };
   });
   await createWallet(page);
   await nav(page, 'Send');
   await page.getByLabel('Recipient address').fill(UA);
   await page.getByRole('button', { name: 'Max' }).click();
-  await expect(page.getByLabel('Amount (ZEC)')).toHaveValue('1.2499');
+  await expect(page.getByLabel('Amount (ZEC)')).toHaveValue('1.24998');
   await page.getByRole('button', { name: 'Review' }).click();
   await page.getByLabel('Enter your password to confirm').fill(PASSWORD);
   await sendButton(page).click();
   await expect(page.getByTestId('spend-failure')).toHaveText(
-    'Nothing was sent: the spendable balance does not cover this payment. It needs 1.2501 ZEC including the network fee; 1.25 ZEC is spendable.',
+    'Nothing was sent: the spendable balance does not cover this payment. It needs 1.25002 ZEC including the network fee; 1.25 ZEC is spendable.',
     { timeout: 10_000 },
   );
   await expect(page.getByText('Sending failed.')).toBeVisible();
@@ -166,12 +166,12 @@ test('a balance that does not cover the real fee is explained in ZEC, without th
   await expect(sendButton(page)).toBeVisible();
 
   // The amount that fits, offered, never sent without a new review (review round 7, SPEND-3):
-  // the spendable 1.25 less the 0.0002 fee the engine asked for.
-  await page.getByRole('button', { name: 'Send 1.2498 ZEC instead' }).click();
-  await expect(page.getByLabel('Amount (ZEC)')).toHaveValue('1.2498');
+  // the spendable 1.25 less the 0.00004 fee the engine asked for.
+  await page.getByRole('button', { name: 'Send 1.24996 ZEC instead' }).click();
+  await expect(page.getByLabel('Amount (ZEC)')).toHaveValue('1.24996');
   await expect(page.getByLabel('Recipient address')).toHaveValue(UA);
   await page.getByRole('button', { name: 'Review' }).click();
-  await expect(page.getByTestId('confirm-amount')).toHaveText('1.2498 ZEC');
+  await expect(page.getByTestId('confirm-amount')).toHaveText('1.24996 ZEC');
   await page.getByRole('button', { name: /Back/ }).click();
   await nav(page, 'Settings');
   await page.getByRole('button', { name: 'Türkçe' }).click();
@@ -402,7 +402,7 @@ test('a payment link fills in its memo, and only for its own recipient', async (
 
   // Max replaces the link's amount, so the note no longer credits the link.
   await page.getByRole('button', { name: 'Max' }).click();
-  await expect(amount).toHaveValue('1.2499');
+  await expect(amount).toHaveValue('1.24998');
   await expect(amountNote).toHaveCount(0);
   await expect(memoNote).toBeVisible();
 
@@ -439,12 +439,12 @@ test('the form only previews a payment; the confirm step replaces it and shows t
   await expect(page.getByLabel('Recipient address')).toHaveAccessibleDescription(/Transparent · public/);
   await expect(preview).toContainText('Public payment: the amount and the recipient will be visible on chain.');
   // ZIP 317 asks more for a transparent output, and the fee is a lower bound: more notes cost more.
-  await expect(preview.locator('.preview-total dd')).toHaveText('at least 0.10015 ZEC');
+  await expect(preview.locator('.preview-total dd')).toHaveText('at least 0.10003 ZEC');
   await page.getByLabel('Recipient address').fill(UA);
   await page.getByLabel('Amount (ZEC)').fill('0.25');
   await expect(preview).toContainText('Unified · shielded');
   await expect(preview).toContainText('Shielded payment');
-  await expect(preview.locator('.preview-total dd')).toHaveText('at least 0.2501 ZEC');
+  await expect(preview.locator('.preview-total dd')).toHaveText('at least 0.25002 ZEC');
   await expect(page.getByLabel('Enter your password to confirm')).toHaveCount(0);
 
   // Armed, nothing about the payment can be edited any more: the form is gone.
@@ -453,7 +453,7 @@ test('the form only previews a payment; the confirm step replaces it and shows t
   await expect(page.getByLabel('Recipient address')).toHaveCount(0);
   await expect(page.getByLabel('Amount (ZEC)')).toHaveCount(0);
   await expect(page.getByText('Nothing is sent until you confirm with your password.')).toBeVisible();
-  await expect(page.locator('.summary-total dd')).toHaveText('at least 0.2501 ZEC');
+  await expect(page.locator('.summary-total dd')).toHaveText('at least 0.25002 ZEC');
 
   // The whole address on request, in groups of four to read; its text is the address itself.
   const full = page.locator('.summary .address-groups');
@@ -783,7 +783,7 @@ test('an earlier payment to the same address is shown, and one that changes whil
   await review(page, UA, '0.1');
   const earlier = page.getByTestId('earlier-payments');
   await expect(earlier.locator('li')).toHaveCount(1);
-  await expect(earlier).toContainText('0.1001 ZEC · Not in a block · Pending');
+  await expect(earlier).toContainText('0.10002 ZEC · Not in a block · Pending');
   await expect(page.getByTestId('earlier-changed')).toHaveCount(0);
 
   // The server now reports it as expired: the check before the build sees it and nothing is

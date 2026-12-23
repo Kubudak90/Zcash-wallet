@@ -244,9 +244,9 @@ export const en = {
   'home.orchardNote':
     '{amount} ZEC of your shielded balance is in the Orchard pool and can be spent as usual. A payment from it crosses into Ironwood, the new shielded pool, and the amount that crosses is visible on chain (the ZIP 318 turnstile). The change stays in Orchard, so each later payment from it crosses again. Celari does not offer a private, gradual migration to Ironwood yet.',
   'home.saplingNote':
-    '{amount} ZEC of your shielded balance is in the older Sapling pool. A payment Celari pays from it moves the whole value of each Sapling note it spends into Ironwood, and that value is visible on chain. Payments that Ironwood alone covers do not touch it.',
+    '{amount} ZEC of your shielded balance is in the older Sapling pool. A payment Celari pays from it moves the whole value of each Sapling note it spends into Ironwood, and that value is visible on chain. Payments that Ironwood alone covers do not touch it. Zcash is retiring this pool: since the NU8 upgrade money can only leave it, and pausing it entirely has been proposed. We recommend moving these funds soon: send your whole balance (Max) to your own address from Receive.',
   'home.saplingNoteViewOnly':
-    '{amount} ZEC of this balance is in the older Sapling pool. When it moves into Ironwood, its value is visible on chain.',
+    '{amount} ZEC of this balance is in the older Sapling pool. When it moves into Ironwood, its value is visible on chain. Zcash is retiring this pool: since the NU8 upgrade money can only leave it, and pausing it entirely has been proposed. We recommend moving these funds soon, from the wallet that has its recovery phrase.',
   'home.orchardNoteViewOnly':
     '{amount} ZEC of this balance is in the Orchard pool. New shielded funds now go to the Ironwood pool; when Orchard funds move into it, the amount that crosses is visible on chain (the ZIP 318 turnstile).',
   'home.orchardMigrateNoticeViewOnly':
@@ -292,12 +292,12 @@ export const en = {
 
   'send.title': 'Send ZEC',
   'send.to': 'Recipient address',
-  'send.toPlaceholder': 'u1…, zs1…, t1… or a zcash: link',
+  'send.toPlaceholder': 'u1…, t1… or a zcash: link',
   'send.amount': 'Amount (ZEC)',
   'send.max': 'Max',
   'send.available': 'Spendable shielded balance: {amount} ZEC',
   'send.fee':
-    'Network fee at least {amount} ZEC. ZIP 317 charges 0.00005 ZEC per step: each shielded pool the payment uses counts the larger of the notes it spends and creates there, and at least two; each transparent output counts one. History shows the fee paid.',
+    'Network fee at least {amount} ZEC. ZIP 317 charges 0.00001 ZEC per step: each shielded pool the payment uses counts the larger of the notes it spends and creates there, and at least two; each transparent output counts one. History shows the fee paid.',
   'send.atLeast': 'at least {amount} ZEC',
   'send.review': 'Review',
   'send.confirmTitle': 'Confirm sending',
@@ -323,6 +323,10 @@ export const en = {
   'send.err.address.testnet': 'This is a testnet address. Celari runs on mainnet.',
   'send.err.address.texUnsupported':
     'Celari cannot pay TEX addresses yet: such a payment needs two linked transactions, which its engine cannot build. Nothing is sent; ask the exchange for a t1 or unified address.',
+  'send.err.address.saplingClosed':
+    'This address only receives into the old Sapling pool. Since the NU8 network upgrade (December 2026) no new money can enter it. Ask the recipient for a newer unified address (u1…).',
+  'send.err.address.pqUnsupported':
+    'This address only has a post-quantum receiver, which Celari cannot pay yet. Ask the recipient for a unified address with an Orchard receiver.',
   'send.err.amount.empty': 'Enter an amount.',
   'send.err.amount.invalid': 'Invalid amount.',
   'send.err.amount.tooManyDecimals': 'At most 8 decimal places.',
@@ -412,14 +416,15 @@ export const en = {
   'send.kind.unifiedPublic': 'Unified · public',
   'send.kind.unifiedPartial': 'Unified · partly shielded',
   'send.kind.unified': 'Unified address',
-  'send.kind.sapling': 'Sapling · partly shielded',
+  'send.kind.sapling': 'Sapling · closed to new payments',
   'send.kind.transparent': 'Transparent · public',
   'send.kind.tex': 'TEX · public',
   'send.previewTitle': 'Payment summary',
   'send.total': 'Total',
   'send.outcome.shielded': 'Shielded payment: the recipient and the memo stay private on chain.',
   'send.outcome.partial':
-    'Partly shielded payment: the recipient and the memo stay private, but the amount entering the older Sapling pool can be seen on chain.',
+    'Partly shielded payment: the recipient and the memo stay private, but the amount that crosses between pools can be seen on chain.',
+  'send.outcome.unpayable': 'Celari cannot pay this address.',
   'send.outcome.fromOrchard':
     'Partly shielded payment: the recipient and the memo stay private, but it is paid from your Orchard funds, and the amount that crosses from Orchard into Ironwood is visible on chain (the ZIP 318 turnstile).',
   'send.outcome.fromSapling':

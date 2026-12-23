@@ -41,7 +41,7 @@ function ShieldRows({ ironwood, fee }: { ironwood: boolean; fee: string }) {
       </div>
       <div>
         <dt>{t('shield.fee')}</dt>
-        {/* A lower bound, as on Send: one input; ZIP 317 adds 5,000 zats for each further one (review round 7, ES-4). */}
+        {/* A lower bound, as on Send: one input; ZIP 317 adds 1,000 zats for each further one (review round 7, ES-4). */}
         <dd>{t('send.atLeast', { amount: fee })}</dd>
       </div>
     </>

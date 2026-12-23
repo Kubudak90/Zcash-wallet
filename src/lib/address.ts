@@ -46,12 +46,36 @@ const sameVersion = (a: number[], b: number[]) => a[0] === b[0] && a[1] === b[1]
 /**
  * Why Celari cannot pay this address, or null if it can. A TEX address is valid, but paying it
  * takes a ZIP 320 pair of transactions, and the engine turns only single-step proposals into
- * PCZTs (zcash_client_backend 0.25 create_pczt_from_proposal): every such send would fail at
+ * PCZTs (zcash_client_backend 0.26 create_pczt_from_proposal): every such send would fail at
  * building (review round 7, SPEND-2 and ES-3).
+ *
+ * A Sapling address, or a unified address whose best receiver is Sapling: since NU8 no new
+ * value may enter the Sapling pool (ZIP 219), and Celari's funds are in Ironwood, so the engine
+ * refuses the payment at building (SaplingPoolDeposit). A unified address with an Orchard
+ * receiver is paid there, whatever else it holds. One whose best receiver is post-quantum
+ * takes a version 7 transaction, which Celari does not build yet.
  */
-export function unpayableReason(check: AddressCheck): 'empty' | 'testnet' | 'invalid' | 'texUnsupported' | null {
+export type Unpayable = 'empty' | 'testnet' | 'invalid' | 'texUnsupported' | 'saplingClosed' | 'pqUnsupported';
+
+export function unpayableReason(raw: string): Unpayable | null {
+  const address = raw.trim();
+  const check = checkAddress(address);
   if (!check.ok) return check.reason;
-  return check.kind === 'tex' ? 'texUnsupported' : null;
+  switch (check.kind) {
+    case 'tex':
+      return 'texUnsupported';
+    case 'sapling':
+      return 'saplingClosed';
+    case 'transparent':
+      return null;
+    case 'unified': {
+      // An address that does not decode is left to the engine, which refuses it whole.
+      const receivers = unifiedReceivers(address);
+      if (receivers === null || receivers.includes(ORCHARD_RECEIVER)) return null;
+      if (receivers.includes(SAPLING_RECEIVER)) return 'saplingClosed';
+      return receivers.includes(PQ_P2SH_RECEIVER) ? 'pqUnsupported' : null;
+    }
+  }
 }
 
 export function checkAddress(raw: string): AddressCheck {
@@ -85,6 +109,8 @@ const P2SH_RECEIVER = 0x01;
 // The receivers that can take a memo.
 const SAPLING_RECEIVER = 0x02;
 const ORCHARD_RECEIVER = 0x03;
+// Post-quantum P2SH, new with NU8.
+const PQ_P2SH_RECEIVER = 0x04;
 
 const personal = (tag: string, i: number, j = 0) => {
   const p = new Uint8Array(16);

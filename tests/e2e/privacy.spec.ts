@@ -73,11 +73,11 @@ test('the eye hides every balance, stays on across a lock, and never hides a spe
   await page.locator('form').getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByRole('heading', { name: '0.10 ZEC sent' })).toBeVisible({ timeout: 10_000 });
 
-  // Off again: 1.75 - 0.1 - 0.0001 fee.
+  // Off again: 1.75 - 0.1 - 0.00002 fee.
   await nav(page, 'Balance');
   await toggle.click();
   await expect(toggle).toHaveAttribute('aria-pressed', 'false');
-  await expect(page.getByTestId('balance-total')).toContainText('1.6499');
+  await expect(page.getByTestId('balance-total')).toContainText('1.64998');
   await expect(page.getByText('0.50 ZEC sits on a public transparent address.')).toBeVisible();
 });
 

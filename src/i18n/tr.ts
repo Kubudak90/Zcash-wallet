@@ -245,9 +245,9 @@ export const tr: Record<MessageKey, string> = {
   'home.orchardNote':
     'Gizli bakiyenin {amount} ZEC’lik kısmı Orchard havuzunda ve her zamanki gibi harcanabilir. Ondan yapılan bir ödeme yeni gizli havuz Ironwood’a geçer ve geçen tutar zincirde görünür (ZIP 318 turnike kuralı). Para üstü Orchard’da kalır, bu yüzden ondan yapılan her yeni ödeme yeniden geçer. Celari henüz Ironwood’a gizli ve kademeli bir taşıma sunmuyor.',
   'home.saplingNote':
-    'Gizli bakiyenin {amount} ZEC’lik kısmı eski Sapling havuzunda. Celari ondan bir ödeme yaptığında harcadığı her Sapling notunun değerinin tamamı Ironwood’a geçer ve zincirde görünür. Ironwood’un tek başına karşıladığı ödemeler ona dokunmaz.',
+    'Gizli bakiyenin {amount} ZEC’lik kısmı eski Sapling havuzunda. Celari ondan bir ödeme yaptığında harcadığı her Sapling notunun değerinin tamamı Ironwood’a geçer ve zincirde görünür. Ironwood’un tek başına karşıladığı ödemeler ona dokunmaz. Zcash bu havuzu emekliye ayırıyor: NU8 güncellemesinden beri para buradan yalnızca çıkabiliyor ve havuzun tamamen durdurulması önerildi. Bu parayı bir an önce taşımanı öneririz: bakiyenin tümünü (Tümü) Al ekranındaki kendi adresine gönder.',
   'home.saplingNoteViewOnly':
-    'Bu bakiyenin {amount} ZEC’lik kısmı eski Sapling havuzunda. Ironwood’a geçtiğinde değeri zincirde görünür.',
+    'Bu bakiyenin {amount} ZEC’lik kısmı eski Sapling havuzunda. Ironwood’a geçtiğinde değeri zincirde görünür. Zcash bu havuzu emekliye ayırıyor: NU8 güncellemesinden beri para buradan yalnızca çıkabiliyor ve havuzun tamamen durdurulması önerildi. Bu parayı, kurtarma cümlesinin olduğu cüzdandan bir an önce taşımanı öneririz.',
   'home.orchardNoteViewOnly':
     'Bu bakiyenin {amount} ZEC’lik kısmı Orchard havuzunda. Yeni gizli para artık Ironwood havuzuna gidiyor; Orchard’daki para Ironwood’a geçtiğinde geçen tutar zincirde görünür (ZIP 318 turnike kuralı).',
   'home.orchardMigrateNoticeViewOnly':
@@ -293,12 +293,12 @@ export const tr: Record<MessageKey, string> = {
 
   'send.title': 'ZEC gönder',
   'send.to': 'Alıcı adresi',
-  'send.toPlaceholder': 'u1…, zs1…, t1… veya zcash: bağlantısı',
+  'send.toPlaceholder': 'u1…, t1… veya zcash: bağlantısı',
   'send.amount': 'Tutar (ZEC)',
   'send.max': 'Tümü',
   'send.available': 'Gönderilebilir gizli bakiye: {amount} ZEC',
   'send.fee':
-    'Ağ ücreti en az {amount} ZEC. ZIP 317 adım başına 0,00005 ZEC alır: ödemenin kullandığı her gizli havuz, orada harcanan ve oluşturulan notlardan hangisi çoksa o kadar adım sayılır, en az iki; her şeffaf çıktı da bir adımdır. Ödenen ücret Geçmiş’te görünür.',
+    'Ağ ücreti en az {amount} ZEC. ZIP 317 adım başına 0,00001 ZEC alır: ödemenin kullandığı her gizli havuz, orada harcanan ve oluşturulan notlardan hangisi çoksa o kadar adım sayılır, en az iki; her şeffaf çıktı da bir adımdır. Ödenen ücret Geçmiş’te görünür.',
   'send.atLeast': 'en az {amount} ZEC',
   'send.review': 'Gözden geçir',
   'send.confirmTitle': 'Gönderimi onayla',
@@ -324,6 +324,10 @@ export const tr: Record<MessageKey, string> = {
   'send.err.address.testnet': 'Bu bir test ağı adresi. Celari ana ağda çalışır.',
   'send.err.address.texUnsupported':
     'Celari henüz TEX adreslerine ödeme yapamıyor: böyle bir ödeme birbirine bağlı iki işlem gerektirir ve Celari’nin motoru bunları kuramıyor. Hiçbir şey gönderilmez; borsadan bir t1 ya da birleşik adres iste.',
+  'send.err.address.saplingClosed':
+    'Bu adres yalnızca eski Sapling havuzuna para alır. NU8 ağ güncellemesinden (Aralık 2026) beri bu havuza yeni para giremiyor. Alıcıdan daha yeni bir birleşik adres (u1…) iste.',
+  'send.err.address.pqUnsupported':
+    'Bu adreste yalnızca kuantum sonrası (post-quantum) bir alıcı var; Celari henüz buna ödeme yapamıyor. Alıcıdan Orchard alıcısı olan bir birleşik adres iste.',
   'send.err.amount.empty': 'Tutarı gir.',
   'send.err.amount.invalid': 'Geçersiz tutar.',
   'send.err.amount.tooManyDecimals': 'En fazla 8 ondalık basamak girebilirsin.',
@@ -413,14 +417,15 @@ export const tr: Record<MessageKey, string> = {
   'send.kind.unifiedPublic': 'Birleşik · herkese açık',
   'send.kind.unifiedPartial': 'Birleşik · kısmen gizli',
   'send.kind.unified': 'Birleşik adres',
-  'send.kind.sapling': 'Sapling · kısmen gizli',
+  'send.kind.sapling': 'Sapling · yeni ödemeye kapalı',
   'send.kind.transparent': 'Şeffaf · herkese açık',
   'send.kind.tex': 'TEX · herkese açık',
   'send.previewTitle': 'Ödeme özeti',
   'send.total': 'Toplam',
   'send.outcome.shielded': 'Gizli ödeme: alıcı ve not zincirde gizli kalır.',
   'send.outcome.partial':
-    'Kısmen gizli ödeme: alıcı ve not gizli kalır, ama eski Sapling havuzuna geçen tutar zincirde görülebilir.',
+    'Kısmen gizli ödeme: alıcı ve not gizli kalır, ama havuzlar arasında geçen tutar zincirde görülebilir.',
+  'send.outcome.unpayable': 'Celari bu adrese ödeme yapamaz.',
   'send.outcome.fromOrchard':
     'Kısmen gizli ödeme: alıcı ve not gizli kalır, ama ödeme Orchard’daki paranla yapılır ve Orchard’dan Ironwood’a geçen tutar zincirde görünür (ZIP 318 turnike kuralı).',
   'send.outcome.fromSapling':

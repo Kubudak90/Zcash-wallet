@@ -479,8 +479,10 @@ export const grandTotal = (b: Balances) => shieldedTotal(b) + b.transparent + b.
 
 /** WebZjs refuses to shield less than this (see SHIELDING_THRESHOLD upstream). */
 export const SHIELDING_THRESHOLD_ZATS = 100_000n;
+/** What ZIP 317 charges per logical action: 1,000 zats since mainnet height 3,590,000 (ZIP 2009), 5,000 before. */
+export const MARGINAL_FEE_ZATS = 1_000n;
 /** ZIP-317 fee for the common two-action transaction; the real fee can be higher. */
-export const TYPICAL_FEE_ZATS = 10_000n;
+export const TYPICAL_FEE_ZATS = 2n * MARGINAL_FEE_ZATS;
 /**
  * The least transparent balance Celari offers to shield: WebZjs's threshold, which it compares
  * with the inputs and pays the fee from. Before, Celari asked for the fee on top (0.0011 ZEC), and
@@ -489,7 +491,6 @@ export const TYPICAL_FEE_ZATS = 10_000n;
 export const SHIELD_MIN_ZATS = SHIELDING_THRESHOLD_ZATS;
 /**
  * The least fee a shielding costs (ZIP 317): one transparent input and the Ironwood bundle's two
- * actions, 3 logical actions; 5,000 zats more for each further input. On mainnet (1 November
- * 2026) two inputs cost 20,000 zats.
+ * actions, 3 logical actions; one more for each further input.
  */
-export const SHIELD_FEE_MIN_ZATS = 15_000n;
+export const SHIELD_FEE_MIN_ZATS = 3n * MARGINAL_FEE_ZATS;

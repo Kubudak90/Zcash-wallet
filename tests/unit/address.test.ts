@@ -22,6 +22,7 @@ const P2PKH = 0x00;
 const P2SH = 0x01;
 const SAPLING_RX = 0x02;
 const ORCHARD = 0x03;
+const PQ_P2SH = 0x04;
 
 /** F4Jumble (ZIP 316), written out independently of src/lib/address.ts. */
 function f4jumble(m: Uint8Array): Uint8Array {
@@ -112,10 +113,29 @@ describe('checkAddress', () => {
 
 describe('unpayableReason (review round 7, SPEND-2)', () => {
   it('refuses TEX, which takes a ZIP 320 pair the engine cannot build, and passes the others through', () => {
-    expect(unpayableReason(checkAddress(TEX))).toBe('texUnsupported');
-    expect(unpayableReason(checkAddress(T1))).toBeNull();
-    expect(unpayableReason(checkAddress(''))).toBe('empty');
-    expect(unpayableReason(checkAddress('hello'))).toBe('invalid');
+    expect(unpayableReason(TEX)).toBe('texUnsupported');
+    expect(unpayableReason(T1)).toBeNull();
+    expect(unpayableReason(` ${UA} `)).toBeNull();
+    expect(unpayableReason('')).toBe('empty');
+    expect(unpayableReason('hello')).toBe('invalid');
+  });
+
+  // ZIP 219: from NU8 no new value may enter Sapling; the engine refuses such a payment at building.
+  it('refuses what would be paid into Sapling: a Sapling address, or a unified one without Orchard', () => {
+    expect(unpayableReason(SAPLING)).toBe('saplingClosed');
+    expect(unpayableReason(` ${SAPLING}\n`)).toBe('saplingClosed');
+    expect(unpayableReason(unified([[SAPLING_RX, 43]]))).toBe('saplingClosed');
+    // The engine takes Sapling before a transparent receiver.
+    expect(unpayableReason(unified([[P2PKH, 20], [SAPLING_RX, 43]]))).toBe('saplingClosed');
+    // Paid at the Orchard receiver, whatever else there is.
+    expect(unpayableReason(unified([[P2PKH, 20], [SAPLING_RX, 43], [ORCHARD, 43]]))).toBeNull();
+    expect(unpayableReason(TRANSPARENT_ONLY_UA)).toBeNull();
+  });
+
+  it('refuses a unified address whose best receiver is post-quantum, which takes a version 7 transaction', () => {
+    expect(unpayableReason(unified([[PQ_P2SH, 33], ...EXPIRY]))).toBe('pqUnsupported');
+    expect(unpayableReason(unified([[P2PKH, 20], [PQ_P2SH, 33]]))).toBe('pqUnsupported');
+    expect(unpayableReason(unified([[ORCHARD, 43], [PQ_P2SH, 33]]))).toBeNull();
   });
 });
 

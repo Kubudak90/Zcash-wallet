@@ -42,6 +42,7 @@ describe('network view', () => {
   it('names branch ids, falling back to the raw hex', () => {
     expect(branchName('37a5165b')).toBe('NU6.3 (Ironwood)');
     expect(branchName('77190ad9')).toBe('NU7');
+    expect(branchName('42e13092')).toBe('NU8');
     expect(branchName('5437f330')).toBe('NU6.2');
     expect(branchName('4dec4df0')).toBe('NU6.1');
     expect(branchName('0badc0de')).toBe('0x0badc0de');

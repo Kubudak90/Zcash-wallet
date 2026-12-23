@@ -5,6 +5,7 @@ import { GroupedAddress } from '../components/GroupedAddress';
 import { Icon } from '../components/icons';
 import { Notice, Screen, useHideBalances } from '../components/ui';
 import {
+  MARGINAL_FEE_ZATS,
   MEMO_MAX_BYTES,
   SHIELD_FEE_MIN_ZATS,
   SHIELD_MIN_ZATS,
@@ -82,12 +83,11 @@ function tryParseZec(input: string): bigint | null {
 
 /**
  * What kind of address a payment goes to, and whether that address keeps it
- * shielded, from the client-side parse (lib/address.ts). 'partial': the
- * payment lands in Sapling, while this wallet's funds and its change are in
- * Ironwood (Orchard before NU6.3), so the amount that crosses into Sapling
- * shows in its value balance; History labels the same payment "Partly
- * shielded". null privacy: a unified address whose receivers do not decode,
- * which the engine refuses whole; no guess is shown for it.
+ * shielded, from the client-side parse (lib/address.ts). 'partial': it is paid
+ * from an older pool, so the amount that crosses into Ironwood shows; History
+ * labels the same payment "Partly shielded". null privacy: a unified address
+ * whose receivers do not decode, which the engine refuses whole, or an address
+ * that cannot be paid (unpayableReason); no guess is shown for it.
  */
 interface Recipient {
   label: MessageKey;
@@ -106,14 +106,14 @@ interface Funds {
 
 /**
  * The least fee a payment can cost, by recipient: ZIP 317 asks more for a transparent output
- * (3 logical actions). It is a lower bound, and shown as one: the engine pays 5,000 zats more
+ * (3 logical actions). It is a lower bound, and shown as one: the engine pays 1,000 zats more
  * for every further note spent or created, and Celari's change strategy splits large change
- * into up to 4 notes (review round 7, SPEND-3 and ES-4: 20,000 to 35,000 zats measured for
- * ordinary sends). The balance check and Max keep the typical fee; a payment the real fee does
+ * into up to 4 notes (review round 7, SPEND-3 and ES-4: 4 to 7 logical actions measured
+ * for ordinary sends). The balance check and Max keep the typical fee; a payment the real fee does
  * not fit is refused by the engine, and Send offers the amount that fits (fittingAmount).
  */
 function feeFloor(kind: AddressKind | undefined): bigint {
-  return kind === 'transparent' ? 15_000n : TYPICAL_FEE_ZATS;
+  return kind === 'transparent' ? 3n * MARGINAL_FEE_ZATS : TYPICAL_FEE_ZATS;
 }
 
 /** The outcome line under the preview, for what is known of the recipient. */
@@ -145,8 +145,7 @@ function recipientOf(address: string, kind: AddressKind, funds: Funds | null): R
     case 'tex':
       return { label: 'send.kind.tex', privacy: 'public' };
     case 'sapling':
-      // Value entering Sapling from Ironwood or Orchard shows in Sapling's value balance.
-      return { label: 'send.kind.sapling', privacy: 'partial' };
+      return { label: 'send.kind.sapling', privacy: null, outcome: 'send.outcome.unpayable' };
     case 'unified': {
       const receivers = unifiedReceivers(address);
       if (receivers === null) return { label: 'send.kind.unified', privacy: null };
@@ -162,8 +161,8 @@ function recipientOf(address: string, kind: AddressKind, funds: Funds | null): R
           outcome: older === 'sapling' ? 'send.outcome.fromSapling' : 'send.outcome.fromOrchard',
         };
       }
-      // Sapling only: as a Sapling address. Without either only a transparent receiver is left.
-      if (receivers.includes(0x02)) return { label: 'send.kind.unifiedPartial', privacy: 'partial' };
+      // Sapling or post-quantum only: not payable. Otherwise only a transparent receiver is left.
+      if (unpayableReason(address)) return { label: 'send.kind.unified', privacy: null, outcome: 'send.outcome.unpayable' };
       return { label: 'send.kind.unifiedPublic', privacy: 'public' };
     }
   }
@@ -295,7 +294,7 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
   function review(e: FormEvent) {
     e.preventDefault();
     const check = checkAddress(to);
-    const unpayable = unpayableReason(check);
+    const unpayable = unpayableReason(to);
     const nextToError: MessageKey | null =
       linkProblem(parsePaymentInput(to)) ?? (unpayable === null ? null : `send.err.address.${unpayable}`);
 
@@ -492,9 +491,10 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
     );
   }
 
+  const unpayable = addressCheck?.ok ? unpayableReason(to) : null;
   const toDescribedBy = toError
     ? toErrorId
-    : [recipient && toKindId, addressCheck?.ok && (addressCheck.kind === 'transparent' || addressCheck.kind === 'tex') && toWarnId]
+    : [recipient && toKindId, addressCheck?.ok && (addressCheck.kind === 'transparent' || unpayable) && toWarnId]
         .filter(Boolean)
         .join(' ');
   const amountDescribedBy = [amountError && amountErrorId, typedZats !== null && amountEchoId, feeId]
@@ -542,9 +542,9 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
                 {t('send.transparentWarn')}
               </p>
             )}
-            {!toError && addressCheck?.ok && addressCheck.kind === 'tex' && (
+            {!toError && unpayable && (
               <p id={toWarnId} className="field-warn">
-                {t('send.err.address.texUnsupported')}
+                {t(`send.err.address.${unpayable}`)}
               </p>
             )}
           </div>
