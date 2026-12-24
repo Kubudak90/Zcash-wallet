@@ -133,7 +133,7 @@ test('a failed spend says whether it is safe to try again', async ({ page }) => 
   await expect(page.getByRole('heading', { name: 'Transaction history' })).toBeVisible();
   const sent = page.getByTestId('history').locator('.tx-sent');
   await expect(sent).toHaveCount(1);
-  await expect(sent).toContainText(/[-\u2212]0\.0667/);
+  await expect(sent).toContainText(/[-\u2212]0\.06662/);
   await page.getByRole('button', { name: 'Lock' }).click();
   await page.getByLabel('Password').fill(PASSWORD);
   await page.getByRole('button', { name: 'Unlock' }).click();
@@ -182,7 +182,7 @@ test('a balance that does not cover the real fee is explained in ZEC, without th
   await page.getByLabel('Onaylamak için şifreni gir').fill(PASSWORD);
   await page.locator('form').getByRole('button', { name: 'Gönder', exact: true }).click();
   await expect(page.getByTestId('spend-failure')).toHaveText(
-    'Hiçbir şey gönderilmedi: harcanabilir bakiye bu ödemeyi karşılamıyor. Gereken (ağ ücreti dahil) 1,2501 ZEC, harcanabilir 1,25 ZEC.',
+    'Hiçbir şey gönderilmedi: harcanabilir bakiye bu ödemeyi karşılamıyor. Gereken (ağ ücreti dahil) 1,25002 ZEC, harcanabilir 1,25 ZEC.',
     { timeout: 10_000 },
   );
   await expect(page.getByText(/InsufficientFunds|Zatoshis/)).toHaveCount(0);
@@ -559,7 +559,7 @@ test('Turkish amount entry uses a decimal comma', async ({ page }) => {
   const amount = page.getByLabel('Tutar (ZEC)');
   await expect(amount).toHaveAttribute('placeholder', '0,00');
   await page.getByRole('button', { name: 'Tümü' }).click();
-  await expect(amount).toHaveValue('1,2499');
+  await expect(amount).toHaveValue('1,24998');
 
   // A lone dot is a decimal point; the echo makes that visible.
   await amount.fill('1.000');

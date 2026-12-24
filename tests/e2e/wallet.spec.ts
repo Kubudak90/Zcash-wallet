@@ -56,7 +56,7 @@ test('create, receive, send, shield, lock and unlock', async ({ page }) => {
   await nav(page, 'History');
   const history = page.getByTestId('history');
   await expect(history.locator('.tx').first()).toContainText('Sent');
-  await expect(history.locator('.tx').first()).toContainText(/[-\u2212]0\.5001/);
+  await expect(history.locator('.tx').first()).toContainText(/[-\u2212]0\.50002/);
   await expect(history).toContainText('Received');
 
   // Shield the transparent balance.
@@ -205,7 +205,7 @@ test('Settings links the licence notices of the engine, and the app serves them'
   const res = await page.request.get('/THIRD_PARTY_LICENSES.txt');
   expect(res.status()).toBe(200);
   const text = await res.text();
-  for (const s of ['webzjs-wallet 0.1.0 (MIT OR Apache-2.0)', 'zcash_client_backend 0.25.0', 'orchard 0.16.', 'Copyright (c) 2024 ChainSafe Systems', 'Copyright (c) 2013 Pieter Wuille']) {
+  for (const s of ['webzjs-wallet 0.1.0 (MIT OR Apache-2.0)', 'zcash_client_backend 0.26.0', 'orchard 0.17.', 'Copyright (c) 2024 ChainSafe Systems', 'Copyright (c) 2013 Pieter Wuille']) {
     expect(text).toContain(s);
   }
   await page.getByRole('button', { name: 'Türkçe' }).click();
