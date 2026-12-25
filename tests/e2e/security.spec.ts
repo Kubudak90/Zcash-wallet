@@ -1,5 +1,5 @@
 import { bech32m } from '@scure/base';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './helpers';
 
 import { nav } from './helpers';
 

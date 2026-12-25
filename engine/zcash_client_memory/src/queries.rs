@@ -32,6 +32,7 @@ use zcash_protocol::{
 #[cfg(feature = "orchard")]
 use zcash_client_backend::data_api::ORCHARD_SHARD_HEIGHT;
 
+use crate::outpoint::OutPointExt as _;
 use crate::{
     AccountId, MemoryWalletDb,
     types::{locks::LockKey, memory_wallet::PoolTree},
@@ -239,26 +240,26 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .max()
     }
 
-    /// `get_anchor_height`: the lesser of the Sapling and Orchard anchor heights. (As in
-    /// zcash_client_sqlite, the Ironwood tree is not consulted: `put_blocks` keeps the same
-    /// checkpoints in all three trees.)
+    /// `get_anchor_height`: the state of the trees at `target_height - min_confirmations`, by
+    /// its checkpoint: the greatest at or below that height. `None` when the trees disagree on
+    /// it, or when a block between it and that height is not scanned: an older state is never
+    /// used instead, since it would show on chain how far behind the wallet was when it spent.
     pub(crate) fn anchor_height(
         &self,
         target_height: TargetHeight,
         min_confirmations: NonZeroU32,
     ) -> Option<BlockHeight> {
-        let sapling =
-            self.max_checkpointed_height(ShieldedPool::Sapling, target_height, min_confirmations);
-        #[cfg(feature = "orchard")]
-        let orchard =
-            self.max_checkpointed_height(ShieldedPool::Orchard, target_height, min_confirmations);
-        #[cfg(not(feature = "orchard"))]
-        let orchard: Option<BlockHeight> = None;
-        sapling
-            .zip(orchard)
-            .map(|(s, o)| std::cmp::min(s, o))
-            .or(sapling)
-            .or(orchard)
+        let policy_depth = target_height.saturating_sub(u32::from(min_confirmations));
+        let mut present = Self::shielded_pools()
+            .iter()
+            .filter_map(|p| self.max_checkpointed_height(*p, target_height, min_confirmations));
+        let anchor_height = present.next()?;
+        if present.any(|h| h != anchor_height) {
+            return None;
+        }
+        self.scan_queue
+            .range_fully_scanned(anchor_height + 1, policy_depth)
+            .then_some(anchor_height)
     }
 
     /// `mempool_height`: the height of the next block.
@@ -279,7 +280,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 continue;
             }
             any = true;
-            let creating = self.tx_table.get(o.outpoint.txid());
+            let creating = self.tx_table.get(&o.outpoint.txid());
             if let Some(h) = creating.and_then(|t| t.mined_height()) {
                 max_height = Some(max_height.map_or(h, |m| m.max(h)));
             }

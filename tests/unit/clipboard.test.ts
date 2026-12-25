@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { CLEAR_AFTER_MS, ClipboardGuard, type ClipboardEnv } from '../../src/lib/clipboard';
+import { CLEAR_AFTER_MS, ClipboardGuard, copiedMarkedSource, type ClipboardEnv } from '../../src/lib/clipboard';
 
 const KEY = 'uview1secret';
 
@@ -157,5 +157,39 @@ describe('ClipboardGuard', () => {
     await vi.advanceTimersByTimeAsync(CLEAR_AFTER_MS);
     expect(env.clipboard).toBe('');
     expect([guard.getStatus(), guard.getSource()]).toEqual(['cleared', 'seed']);
+  });
+});
+
+describe('copiedMarkedSource (audit 2026-11-14, L8)', () => {
+  // Stand-ins for DOM nodes: the unit tests run without a DOM.
+  const seedEl = { getAttribute: (name: string) => (name === 'data-clipboard-clear' ? 'seed' : null) } as unknown as Element;
+  const otherEl = { getAttribute: () => 'viewing-key' } as unknown as Element;
+  /** An element whose closest() finds `found` (a node inside a marked element, or not). */
+  const elementIn = (found: Element | null) => ({ nodeType: 1, closest: () => found }) as unknown as Node;
+  const selection = (ancestor: Node, touches: Element[] = []) =>
+    ({
+      rangeCount: 1,
+      getRangeAt: () => ({ commonAncestorContainer: ancestor }),
+      containsNode: (el: Node, partial?: boolean) => partial === true && touches.includes(el as Element),
+    }) as unknown as Selection;
+
+  it('names the phrase when a selection runs from outside into it', () => {
+    // The range's common ancestor is outside the phrase (closest() finds nothing), but the
+    // selection takes part of it: the copy holds words of the phrase.
+    expect(copiedMarkedSource(selection(elementIn(null), [seedEl]), [otherEl, seedEl])).toBe('seed');
+  });
+
+  it('names the phrase for a selection inside it, found through closest()', () => {
+    // Wholly inside: containsNode(el, true) is false then, as the element holds both ends.
+    expect(copiedMarkedSource(selection(elementIn(seedEl)), [seedEl])).toBe('seed');
+    // A text node inside it: its parent element is asked.
+    const text = { nodeType: 3, parentElement: elementIn(seedEl) } as unknown as Node;
+    expect(copiedMarkedSource(selection(text), [seedEl])).toBe('seed');
+  });
+
+  it('is null for a selection that touches no marked element, and for no selection', () => {
+    expect(copiedMarkedSource(selection(elementIn(null)), [seedEl])).toBeNull();
+    expect(copiedMarkedSource(null, [seedEl])).toBeNull();
+    expect(copiedMarkedSource({ rangeCount: 0 } as unknown as Selection, [seedEl])).toBeNull();
   });
 });

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use incrementalmerkletree::Position;
 use zcash_client_backend::wallet::{Note, NoteId};
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::{ShieldedPool, memo::MemoBytes};
+use zcash_protocol::{ShieldedPool, memo::MemoBytes, value::Zatoshis};
 use zip32::Scope;
 
 use crate::{
@@ -62,8 +62,19 @@ impl ReceivedNote {
     pub fn account_id(&self) -> AccountId {
         self.account_id
     }
+    /// The note. Do not call `Note::value()` on it: that panics for a value above MAX_MONEY,
+    /// which a wallet the live build synced against a malicious server may hold (audit
+    /// 2026-11-14, M8). Use [`Self::value`].
     pub fn note(&self) -> &Note {
         &self.note
+    }
+    /// The note's value, or `None` if its raw value is above MAX_MONEY (audit 2026-11-14,
+    /// M8). No valid chain holds such a note and consensus can never spend it, so every read
+    /// skips it: balances, note selection, metadata and history leave it out. New ones are
+    /// refused when stored; this covers the ones an older build already stored, which must
+    /// still open.
+    pub fn value(&self) -> Option<Zatoshis> {
+        Zatoshis::from_u64(note_raw_value(&self.note)).ok()
     }
     pub fn is_change(&self) -> bool {
         self.is_change
@@ -99,6 +110,15 @@ pub(crate) fn note_pool(note: &Note) -> ShieldedPool {
             pool: orchard::ValuePool::Ironwood,
             ..
         } => ShieldedPool::Ironwood,
+    }
+}
+
+/// The raw value of a [`Note`], without `Note::value()`'s range check (and panic).
+pub(crate) fn note_raw_value(note: &Note) -> u64 {
+    match note {
+        Note::Sapling(n) => n.value().inner(),
+        #[cfg(feature = "orchard")]
+        Note::Orchard { note, .. } => note.value().inner(),
     }
 }
 
@@ -218,10 +238,28 @@ impl ReceivedNoteTable {
                 let rn = e.get_mut();
                 if let (Some(old), Some(new)) = (&rn.nf, &nf) {
                     if old != new {
-                        // The same output cannot have two nullifiers.
-                        return Err(Error::CorruptedData(format!(
-                            "note {note_id:?} was stored with a different nullifier"
-                        )));
+                        // A Sapling nullifier depends on the note's position in the tree. After
+                        // a reorg mines the same transaction at another position, truncation
+                        // keeps the note with its old nullifier (the transaction is only
+                        // un-mined), and the rescan reports the new one with the new position:
+                        // take it, or every sync pass fails at that block (audit 2026-11-14,
+                        // M7; zcash_client_sqlite 0.23 sapling.rs replaces the nullifier the
+                        // same way). Any other change (an Orchard or Ironwood nullifier, which
+                        // does not depend on the position, or a Sapling one without a new
+                        // position) is still corruption: the same output cannot have two
+                        // nullifiers. The uniqueness check above already refused a new
+                        // nullifier that belongs to another note.
+                        let moved = note_id.protocol() == ShieldedPool::Sapling
+                            && commitment_tree_position.is_some()
+                            && commitment_tree_position != rn.commitment_tree_position;
+                        if !moved {
+                            return Err(Error::CorruptedData(format!(
+                                "note {note_id:?} was stored with a different nullifier"
+                            )));
+                        }
+                        if self.by_nf.get(old) == Some(&note_id) {
+                            self.by_nf.remove(old);
+                        }
                     }
                 }
                 rn.account_id = account_id;
@@ -329,6 +367,29 @@ impl ReceivedNoteTable {
         }
     }
 
+    /// The note part of the repair rescan (audit 2026-11-14, REPAIR): every note forgets its
+    /// nullifier and its tree position, which the rescan derives again from the chain; the
+    /// memo, change flag, address, key scope and recorded spends stay. Notes above MAX_MONEY
+    /// (M8), which no chain holds, are removed with their spends. Returns the removed notes.
+    pub(crate) fn reset_for_rescan(&mut self) -> Vec<NoteId> {
+        let dropped: Vec<NoteId> = self
+            .notes
+            .values()
+            .filter(|rn| rn.value().is_none())
+            .map(|rn| rn.note_id)
+            .collect();
+        for id in &dropped {
+            self.notes.remove(id);
+            self.spends.remove(id);
+        }
+        self.by_nf.clear();
+        for rn in self.notes.values_mut() {
+            rn.nf = None;
+            rn.commitment_tree_position = None;
+        }
+        dropped
+    }
+
     /// Every recorded spend: note, and the transactions revealing its nullifier.
     pub(crate) fn all_spends(&self) -> impl Iterator<Item = (&NoteId, &BTreeSet<TxId>)> {
         self.spends.iter()
@@ -380,5 +441,132 @@ fn nullifier_hex(nf: &Nullifier) -> String {
         Nullifier::Sapling(nf) => hex::encode(nf.0),
         #[cfg(feature = "orchard")]
         Nullifier::Orchard(nf) | Nullifier::Ironwood(nf) => hex::encode(nf.to_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn txid(b: u8) -> TxId {
+        TxId::from_bytes([b; 32])
+    }
+
+    fn sapling_note(value: u64) -> Note {
+        let extsk = sapling::zip32::ExtendedSpendingKey::master(&[0; 32]).expect("a master key");
+        Note::Sapling(sapling::Note::from_parts(
+            extsk.default_address().1,
+            sapling::value::NoteValue::from_raw(value),
+            sapling::Rseed::AfterZip212([7; 32]),
+        ))
+    }
+
+    #[cfg(feature = "orchard")]
+    fn orchard_note(value: u64) -> Note {
+        let sk: orchard::keys::SpendingKey =
+            Option::from(orchard::keys::SpendingKey::from_bytes([1; 32])).expect("a spending key");
+        let fvk = orchard::keys::FullViewingKey::from(&sk);
+        let recipient = fvk.address_at(0u32, zip32::Scope::External);
+        let rho: orchard::note::Rho = Option::from(orchard::note::Rho::from_bytes(&[0; 32])).expect("rho");
+        let note = (0u8..)
+            .find_map(|b| {
+                let rseed = Option::from(orchard::note::RandomSeed::from_bytes([b; 32], &rho))?;
+                Option::from(orchard::Note::from_parts(
+                    recipient,
+                    orchard::value::NoteValue::from_raw(value),
+                    rho,
+                    rseed,
+                    orchard::note::NoteVersion::V2,
+                ))
+            })
+            .expect("a valid note");
+        Note::Orchard {
+            note,
+            pool: orchard::ValuePool::Orchard,
+        }
+    }
+
+    #[cfg(feature = "orchard")]
+    fn orchard_nf(b: u8) -> Nullifier {
+        Nullifier::Orchard(
+            Option::from(orchard::note::Nullifier::from_bytes(&[b; 32])).expect("a valid nullifier"),
+        )
+    }
+
+    fn received(note_id: NoteId, note: Note, nf: Nullifier, position: Option<u64>) -> NewReceivedNote {
+        NewReceivedNote {
+            note_id,
+            account_id: AccountId::from(0),
+            note,
+            nf: Some(nf),
+            is_change: false,
+            memo: None,
+            commitment_tree_position: position.map(Position::from),
+            recipient_key_scope: Some(Scope::External),
+            address_id: None,
+        }
+    }
+
+    /// A Sapling nullifier depends on the note's position, so a note re-mined at another
+    /// position after a reorg has a new nullifier, which replaces the old one (audit
+    /// 2026-11-14, M7; zcash_client_sqlite 0.23 sapling.rs replaces it unconditionally).
+    #[test]
+    fn sapling_nullifier_follows_new_position() {
+        let mut table = ReceivedNoteTable::new();
+        let id = NoteId::new(txid(1), ShieldedPool::Sapling, 0);
+        let (a, b) = (Nullifier::Sapling(sapling::Nullifier([0xa; 32])), Nullifier::Sapling(sapling::Nullifier([0xb; 32])));
+        table.put(received(id, sapling_note(1000), a, Some(5)), None).unwrap();
+        table.put(received(id, sapling_note(1000), b, Some(6)), Some(txid(9))).unwrap();
+        assert!(table.by_nullifier(&a).is_none(), "the old nullifier is gone");
+        assert_eq!(table.by_nullifier(&b).map(|rn| rn.note_id()), Some(id));
+        let rn = table.get(&id).unwrap();
+        assert_eq!(rn.nullifier(), Some(&b));
+        assert_eq!(rn.commitment_tree_position(), Some(Position::from(6)));
+        assert_eq!(table.spends_of(&id).copied().collect::<Vec<_>>(), vec![txid(9)], "spends are kept");
+        assert_eq!(table.iter().count(), 1);
+
+        // A stored note whose position was unknown also takes the nullifier its position gives.
+        let id2 = NoteId::new(txid(2), ShieldedPool::Sapling, 0);
+        let (c, d) = (Nullifier::Sapling(sapling::Nullifier([0xc; 32])), Nullifier::Sapling(sapling::Nullifier([0xd; 32])));
+        table.put(received(id2, sapling_note(2000), c, None), None).unwrap();
+        table.put(received(id2, sapling_note(2000), d, Some(9)), None).unwrap();
+        assert!(table.by_nullifier(&c).is_none());
+        assert_eq!(table.by_nullifier(&d).map(|rn| rn.note_id()), Some(id2));
+    }
+
+    /// Every other nullifier change stays refused: the same position (a Sapling nullifier is
+    /// a function of note and position), an unknown new position, an Orchard-protocol note
+    /// (its nullifier does not depend on the position), or a new nullifier that already
+    /// belongs to another note. A refused put changes nothing.
+    #[test]
+    fn nullifier_change_still_refused_otherwise() {
+        let mut table = ReceivedNoteTable::new();
+        let id = NoteId::new(txid(1), ShieldedPool::Sapling, 0);
+        let a = Nullifier::Sapling(sapling::Nullifier([0xa; 32]));
+        let b = Nullifier::Sapling(sapling::Nullifier([0xb; 32]));
+        table.put(received(id, sapling_note(1000), a, Some(5)), None).unwrap();
+        let before = table.clone();
+        assert!(table.put(received(id, sapling_note(1000), b, Some(5)), None).is_err(), "same position");
+        assert!(table.put(received(id, sapling_note(1000), b, None), None).is_err(), "unknown position");
+        assert_eq!(table, before);
+
+        // The new nullifier belongs to another note.
+        let other = NoteId::new(txid(2), ShieldedPool::Sapling, 0);
+        table.put(received(other, sapling_note(500), b, Some(7)), None).unwrap();
+        let before = table.clone();
+        assert!(table.put(received(id, sapling_note(1000), b, Some(8)), None).is_err(), "taken nullifier");
+        assert_eq!(table, before);
+
+        #[cfg(feature = "orchard")]
+        {
+            let id = NoteId::new(txid(3), ShieldedPool::Orchard, 0);
+            table.put(received(id, orchard_note(1000), orchard_nf(1), Some(5)), None).unwrap();
+            let before = table.clone();
+            assert!(
+                table.put(received(id, orchard_note(1000), orchard_nf(2), Some(6)), None).is_err(),
+                "an Orchard nullifier does not depend on the position"
+            );
+            assert_eq!(table, before);
+        }
     }
 }

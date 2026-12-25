@@ -46,12 +46,36 @@ const sameVersion = (a: number[], b: number[]) => a[0] === b[0] && a[1] === b[1]
 /**
  * Why Celari cannot pay this address, or null if it can. A TEX address is valid, but paying it
  * takes a ZIP 320 pair of transactions, and the engine turns only single-step proposals into
- * PCZTs (zcash_client_backend 0.25 create_pczt_from_proposal): every such send would fail at
+ * PCZTs (zcash_client_backend 0.26 create_pczt_from_proposal): every such send would fail at
  * building (review round 7, SPEND-2 and ES-3).
+ *
+ * A Sapling address, or a unified address whose best receiver is Sapling: since NU8 no new
+ * value may enter the Sapling pool (ZIP 219), and Celari's funds are in Ironwood, so the engine
+ * refuses the payment at building (SaplingPoolDeposit). A unified address with an Orchard
+ * receiver is paid there, whatever else it holds. One whose best receiver is post-quantum
+ * takes a version 7 transaction, which Celari does not build yet.
  */
-export function unpayableReason(check: AddressCheck): 'empty' | 'testnet' | 'invalid' | 'texUnsupported' | null {
+export type Unpayable = 'empty' | 'testnet' | 'invalid' | 'texUnsupported' | 'saplingClosed' | 'pqUnsupported';
+
+export function unpayableReason(raw: string): Unpayable | null {
+  const address = raw.trim();
+  const check = checkAddress(address);
   if (!check.ok) return check.reason;
-  return check.kind === 'tex' ? 'texUnsupported' : null;
+  switch (check.kind) {
+    case 'tex':
+      return 'texUnsupported';
+    case 'sapling':
+      return 'saplingClosed';
+    case 'transparent':
+      return null;
+    case 'unified': {
+      // An address that does not decode is left to the engine, which refuses it whole.
+      const receivers = unifiedReceivers(address);
+      if (receivers === null || receivers.includes(ORCHARD_RECEIVER)) return null;
+      if (receivers.includes(SAPLING_RECEIVER)) return 'saplingClosed';
+      return receivers.includes(PQ_P2SH_RECEIVER) ? 'pqUnsupported' : null;
+    }
+  }
 }
 
 export function checkAddress(raw: string): AddressCheck {
@@ -85,6 +109,8 @@ const P2SH_RECEIVER = 0x01;
 // The receivers that can take a memo.
 const SAPLING_RECEIVER = 0x02;
 const ORCHARD_RECEIVER = 0x03;
+// Post-quantum P2SH, new with NU8.
+const PQ_P2SH_RECEIVER = 0x04;
 
 const personal = (tag: string, i: number, j = 0) => {
   const p = new Uint8Array(16);
@@ -110,8 +136,8 @@ function f4G(i: number, u: Uint8Array, length: number): Uint8Array {
   return out;
 }
 
-/** Undoes the F4Jumble that hides a unified address's receivers (ZIP 316). */
-function f4Unjumble(m: Uint8Array): Uint8Array {
+/** Undoes the F4Jumble that hides a unified address's receivers, or a unified viewing key's items (ZIP 316). */
+export function f4Unjumble(m: Uint8Array): Uint8Array {
   const left = Math.min(64, Math.floor(m.length / 2));
   const right = m.length - left;
   const c = m.subarray(0, left);
@@ -128,7 +154,15 @@ function f4Unjumble(m: Uint8Array): Uint8Array {
 
 /** The receiver typecodes of a mainnet unified address, or null if it does not decode. */
 export function unifiedReceivers(address: string): number[] | null {
-  const decoded = bech32m.decodeUnsafe(address, false);
+  return unifiedItems(address)?.items.map(([typecode]) => typecode) ?? null;
+}
+
+/**
+ * The items of a ZIP 316 unified encoding (an address's receivers, a viewing key's keys), each
+ * [typecode, bytes] in their order, with the bech32m prefix; null if it does not decode.
+ */
+export function unifiedItems(encoded: string): { prefix: string; items: [number, Uint8Array][] } | null {
+  const decoded = bech32m.decodeUnsafe(encoded, false);
   const bytes = decoded && bech32m.fromWordsUnsafe(decoded.words);
   if (!decoded || !bytes || bytes.length < 48) return null;
   const raw = f4Unjumble(Uint8Array.from(bytes));
@@ -150,15 +184,15 @@ export function unifiedReceivers(address: string): number[] | null {
     at += n;
     return value;
   };
-  const typecodes: number[] = [];
+  const items: [number, Uint8Array][] = [];
   while (at < body.length) {
     const typecode = size();
     const length = size();
     if (typecode === null || length === null || at + length > body.length) return null;
-    typecodes.push(typecode);
+    items.push([typecode, body.slice(at, at + length)]);
     at += length;
   }
-  return typecodes;
+  return { prefix: decoded.prefix, items };
 }
 
 /**
@@ -176,6 +210,16 @@ export function isShieldedOnlyUnified(raw: string): boolean {
     receivers.some((t) => t === SAPLING_RECEIVER || t === ORCHARD_RECEIVER) &&
     !receivers.some((t) => t === P2PKH_RECEIVER || t === P2SH_RECEIVER)
   );
+}
+
+/**
+ * The first candidate that is a shielded-only unified address (isShieldedOnlyUnified), or null.
+ * Receive falls back to it when no fresh address is ready: the wallet's current address
+ * (get_current_address) keeps its transparent receiver, and must never show as the private
+ * one (audit 2026-11-14, L7).
+ */
+export function shieldedFallback(...candidates: (string | null | undefined)[]): string | null {
+  return candidates.find((a): a is string => typeof a === 'string' && isShieldedOnlyUnified(a)) ?? null;
 }
 
 /**

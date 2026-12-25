@@ -35,12 +35,14 @@ use zcash_protocol::{
 };
 
 #[cfg(feature = "transparent-inputs")]
+use crate::outpoint::OutPointExt as _;
+#[cfg(feature = "transparent-inputs")]
 use {
     ::transparent::{
         address::TransparentAddress,
         bundle::OutPoint,
-        keys::{NonHardenedChildIndex, TransparentKeyScope},
     },
+    zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope},
     std::ops::Range,
     zcash_client_backend::{
         data_api::wallet::TargetHeight,
@@ -56,6 +58,25 @@ use crate::{
 #[cfg(feature = "transparent-inputs")]
 use crate::{transparent_ops::epoch_seconds_to_time, types::address::KeyScope};
 
+impl<P: consensus::Parameters> MemoryWalletDb<P> {
+    /// For test fixtures: gives every scanned block the time `time(height)` (seconds since the
+    /// Unix epoch). The test framework's compact blocks all carry time 0, which no chain does;
+    /// a fixture whose wallet builds transactions gives its blocks a real chain's times, since
+    /// [`MemoryWalletDb::implausible_tip_time`] is checked before a build.
+    pub fn set_block_times(&mut self, time: impl Fn(BlockHeight) -> u32) {
+        for (height, block) in self.blocks.iter_mut() {
+            block.block_time = time(*height);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "orchard", feature = "transparent-inputs"))]
+mod hardening;
+/// The golden v1 blobs, for the serialization tests (audit 2026-11-14, L18).
+#[cfg(all(test, feature = "orchard", feature = "transparent-inputs"))]
+pub(crate) use hardening::{GOLDEN_FUNDED, GOLDEN_MAINNET, funded_network, golden_path};
+#[cfg(all(test, feature = "orchard", feature = "transparent-inputs"))]
+mod earlier_sends;
 #[cfg(all(test, feature = "orchard"))]
 mod mainnet_blocks;
 #[cfg(all(test, feature = "orchard", feature = "pczt-tests"))]
@@ -263,7 +284,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         }
         for o in self.transparent.iter() {
             let value = o.txout().value().into_u64();
-            rows.entry((o.account_id(), *o.outpoint().txid()))
+            rows.entry((o.account_id(), o.outpoint().txid()))
                 .or_default()
                 .push(NoteRow {
                     pool: PoolType::TRANSPARENT,
@@ -454,7 +475,7 @@ impl<P: consensus::Parameters> WalletTest for MemoryWalletDb<P> {
             let joins: Vec<_> = self
                 .transparent
                 .iter()
-                .filter(|o| o.outpoint().txid() == txid)
+                .filter(|o| o.outpoint().txid() == *txid)
                 .map(|o| {
                     self.addresses
                         .get(o.address_id)
@@ -518,7 +539,7 @@ impl<P: consensus::Parameters> WalletTest for MemoryWalletDb<P> {
         let Some(o) = self.transparent.get(outpoint) else {
             return Ok(None);
         };
-        let Some(tx) = self.tx_table.get(outpoint.txid()) else {
+        let Some(tx) = self.tx_table.get(&outpoint.txid()) else {
             return Ok(None);
         };
         if self.addresses.get(o.address_id).is_none() {
@@ -526,7 +547,7 @@ impl<P: consensus::Parameters> WalletTest for MemoryWalletDb<P> {
         }
         if let Some(target) = spendable_as_of {
             let target = BlockHeight::from(target);
-            if !tx.is_mined_or_unexpired_for(&self.params, target)
+            if !self.tx_mined_or_unexpired(tx, target)
                 || self.is_utxo_spent(outpoint, target)
                 || !self.ephemeral_output_eligible(o)?
             {
@@ -582,7 +603,8 @@ impl<P: consensus::Parameters> WalletTest for MemoryWalletDb<P> {
             return Err(Error::AccountUnknown(account));
         }
         let gap_limit = self.gap_limits.ephemeral();
-        let gap_start = self.gap_start(account, KeyScope::Ephemeral, gap_limit);
+        let window = self.issue_window(account, KeyScope::Ephemeral, gap_limit);
+        let gap_limit = gap_limit.get();
         let start = index_range
             .as_ref()
             .map_or(NonHardenedChildIndex::ZERO, |r| r.start);
@@ -604,15 +626,15 @@ impl<P: consensus::Parameters> WalletTest for MemoryWalletDb<P> {
             let exposure = row.exposed_at_height.map_or(Exposure::Unknown, |at_height| {
                 Exposure::Exposed {
                     at_height,
-                    gap_metadata: gap_start.map_or(GapMetadata::DerivationUnknown, |gap_start| {
-                        match index.index().checked_sub(gap_start.index()) {
-                            Some(gap_position) => GapMetadata::InGap {
-                                gap_position,
-                                gap_limit,
-                            },
-                            None => GapMetadata::GapRecoverable { gap_limit },
-                        }
-                    }),
+                    gap_metadata: match window {
+                        None => GapMetadata::DerivationUnknown,
+                        Some(w) if w.contains(index) => GapMetadata::InGap {
+                            gap_position: index.index() - w.start().index(),
+                            gap_limit,
+                        },
+                        Some(w) if index > w.last() => GapMetadata::BeyondGap { gap_limit },
+                        Some(_) => GapMetadata::GapRecoverable { gap_limit },
+                    },
                 }
             });
             out.push((

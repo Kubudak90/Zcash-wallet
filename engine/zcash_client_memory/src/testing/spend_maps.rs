@@ -3,7 +3,6 @@
 //! not only when the next block is scanned.
 
 use zcash_client_backend::data_api::{
-    WalletRead,
     testing::{
         AddressType, TestBuilder,
         orchard::OrchardPoolTester,

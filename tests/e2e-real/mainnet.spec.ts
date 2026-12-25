@@ -1,6 +1,15 @@
 import { expect, test, type Page } from '@playwright/test';
 
 import { isShieldedOnlyUnified } from '../../src/lib/address';
+import { PERMISSIONS_POLICY, STYLE_PROBE_CSP } from '../../vite.security';
+
+/** A securitypolicyviolation event as the init script below records it. */
+interface CspEvent {
+  directive: string;
+  blocked: string;
+  disposition: string;
+  source: string;
+}
 
 const PASSWORD = 'Gizli-Parola-2026';
 
@@ -18,11 +27,59 @@ test('real engine: create a wallet, sync from the tip, lock and unlock', async (
     console.log(`[browser] ${text}`);
     failures.push(text);
   };
+  // A CSP violation fails the test too (audit 2026-11-14, L16a): the page's events are
+  // collected below; violations in the engine's workers do not reach the document, but
+  // Chrome logs them to the console. Report-only ones do not fail it: `vite preview` sends
+  // style-src 'self' as Content-Security-Policy-Report-Only to measure what the enforcing
+  // release would refuse (L16b, vite.security.ts STYLE_PROBE_CSP), and those are listed as
+  // annotations and CI warnings instead (reviewer R10). Chrome marks them "[Report Only]"
+  // (older) or "The policy is report-only" (current).
+  const reportOnly: string[] = [];
   page.on('console', (msg) => {
-    if (/panicked|rebuilding the wallet database/.test(msg.text())) fail(msg.text());
-    else if (msg.type() === 'error') console.log(`[browser] ${msg.text()}`);
+    const text = msg.text();
+    if (/panicked|rebuilding the wallet database/.test(text)) fail(text);
+    else if (/\[Report Only\]|policy is report-only/.test(text)) reportOnly.push(text);
+    else if (/Content Security Policy|Refused to/.test(text)) fail(text);
+    else if (msg.type() === 'error') console.log(`[browser] ${text}`);
   });
   page.on('pageerror', (err) => fail(String(err)));
+  // Sent to the test through a binding as they happen: an array on window would lose the
+  // events from before the lock below reloads the page.
+  const cspEvents: CspEvent[] = [];
+  await page.exposeBinding('__celariCsp', (_source, e: CspEvent) => {
+    cspEvents.push(e);
+  });
+  await page.addInitScript(() => {
+    const send = (window as unknown as { __celariCsp: (e: CspEvent) => Promise<void> }).__celariCsp;
+    document.addEventListener('securitypolicyviolation', (e) => {
+      void send({
+        directive: e.effectiveDirective,
+        blocked: e.blockedURI,
+        disposition: e.disposition,
+        source: `${e.sourceFile}:${e.lineNumber}:${e.columnNumber}`,
+      });
+    });
+  });
+  /**
+   * The enforced violations, which fail the test. The report-only ones (the page's events and,
+   * for the workers, Chrome's console lines) become a `csp-report-only` annotation and a
+   * GitHub Actions warning each: the L16b measurement, expected to stay empty, which does not
+   * hold up a release while it only measures.
+   */
+  async function cspViolations(): Promise<CspEvent[]> {
+    const all = [...cspEvents];
+    // A violation in the page shows up twice, as an event and as a console line.
+    const reported = [
+      ...all.filter((v) => v.disposition !== 'enforce').map((e) => `event: ${JSON.stringify(e)}`),
+      ...reportOnly.map((text) => `console: ${text}`),
+    ];
+    for (const description of reported) {
+      test.info().annotations.push({ type: 'csp-report-only', description });
+      console.log(`::warning title=CSP report-only (style-src 'self', audit L16b)::${description.replace(/[\r\n]+/g, ' ')}`);
+    }
+    console.log(`[csp] report-only violations (style-src 'self' measurement): ${reported.length}`);
+    return all.filter((v) => v.disposition === 'enforce');
+  }
 
   const status = page.getByTestId('sync-status');
   // `idle` is only set once a sync pass has resolved and the database is saved.
@@ -45,6 +102,8 @@ test('real engine: create a wallet, sync from the tip, lock and unlock', async (
   const meta = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
   expect(meta).toContain("default-src 'self'");
   expect(response?.headers()['content-security-policy']).toBe(`${meta}; frame-ancestors 'none'`);
+  expect(response?.headers()['permissions-policy']).toBe(PERMISSIONS_POLICY);
+  expect(response?.headers()['content-security-policy-report-only']).toBe(STYLE_PROBE_CSP);
   // Reaching the welcome screen means wasm, the thread pool and the
   // lightwalletd connection all initialised.
   await page.getByRole('button', { name: 'Create a new wallet' }).click({ timeout: 120_000 });
@@ -108,6 +167,9 @@ test('real engine: create a wallet, sync from the tip, lock and unlock', async (
   expect(second.transparent).toBe(first.transparent);
 
   await nav(page, 'Settings');
+  // A new wallet syncs from the default server, the literal in src/: no build setting can
+  // replace it (audit 2026-11-14, M6; vite.security.ts buildEnvGuard).
+  await expect(page.locator('input[name="server"]')).toHaveValue('https://zcash-mainnet.chainsafe.dev');
   await page.getByRole('button', { name: 'Show viewing key' }).click();
   await page.getByLabel('Password').fill(PASSWORD);
   await page.getByRole('button', { name: 'Reveal' }).click();
@@ -126,5 +188,6 @@ test('real engine: create a wallet, sync from the tip, lock and unlock', async (
   const third = await receive();
   expect([first.shielded, second.shielded]).not.toContain(third.shielded);
   expect(third.transparent).toBe(first.transparent);
+  expect(await cspViolations()).toEqual([]);
   expect(failures).toEqual([]);
 });

@@ -1,5 +1,5 @@
 import QRCode from 'qrcode';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './helpers';
 
 import { isShieldedOnlyUnified } from '../../src/lib/address';
 import { PASSWORD, createWallet, fakeEngine, nav, setKnobs } from './helpers';

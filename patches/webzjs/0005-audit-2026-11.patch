@@ -1,0 +1,1538 @@
+Security audit of 2026-11-14: error codes, the repair rescan, account viewing keys, address check
+
+Applies on top of 0004-ironwood-nu7.patch. Only webzjs-wallet changes; no dependency is
+added (engine/webzjs.Cargo.lock is unchanged).
+
+- Error codes (ERR-CODES). The wallet database's coded errors reach JavaScript like the send
+  refusals: a `code` property and the code at the start of the message. `TreeConflict` (a
+  stored note commitment tree node conflicts with what the server reports, M9) and
+  `ValueOutOfRange` (amounts no valid chain holds, M3/M8) are zcash_client_memory's
+  Error::code(); the glue keeps them from every call that reads or writes the database
+  (From<zcash_client_memory::Error>, which is no longer derived), out of a sync pass
+  (From<sync::Error>: its Wallet and WalletTrees variants, the latter through
+  zcash_client_memory::is_tree_conflict, since put_*_subtree_roots returns the tree's own
+  error) and across the sync worker, where WebWallet.sync used to hand over the text only
+  (ErrorReport: code, numbers, text). Errors without a code keep their text and type.
+  Error::message() is the text JavaScript gets; Error::details() stays (name, u32) pairs and
+  is empty for the two new codes (the backend names the pool and the place in the text).
+- Repair (REPAIR-JS). WebWallet.reset_for_rescan(): Promise<{ rescanFrom, droppedNotes,
+  droppedTransparentOutputs, droppedTransactions }>, the backend's opt-in repair rescan for
+  the two codes above. It takes the database lock without waiting and is refused with code
+  `WalletBusy` while a sync pass, a payment or anything else holds it; it does not sync and
+  asks the server nothing. Until the next pass get_wallet_summary() is undefined.
+- Account viewing keys (M1). WebWallet.get_account_ufvks(): Promise<Array<[number, string]>>,
+  every account id with its UFVK encoded for the wallet's network, read from the account
+  table alone: it answers for a database that has never synced and asks the server nothing.
+- Address check (M1, planted address rows). get_current_address,
+  get_current_address_transparent and get_next_shielded_address hand out an address only if
+  the account's viewing key derives exactly it at the diversifier index the database records
+  it at (for the transparent receiver: that child index of the external chain); otherwise
+  they fail with code `AddressMismatch`. A database whose account is the wallet's own but
+  whose address rows were replaced no longer shows the other party's address. Every address
+  the wallet records is derived that way, so a database a build of this wallet stored passes;
+  the tests check every recorded address of the golden wallets
+  (engine/zcash_client_memory/testdata/golden) and of fresh ones.
+- History and enhancement (M8). The transaction history reads a received note's value
+  through ReceivedNote::value() and leaves out a note above the money supply instead of
+  panicking on it (Note::value()); its sums saturate. Before a fetched transaction is stored
+  (data_requests), its decrypted notes are checked against the money supply: upstream's
+  store_decrypted_tx reads the value of an output recovered with the outgoing viewing key
+  before the backend can refuse it, and panics.
+
+Native tests: crates/webzjs-wallet/src/tests/error_codes.rs, repair.rs, address_check.rs,
+and additions to history.rs and data_requests.rs.
+
+diff --git a/crates/webzjs-wallet/src/bindgen/transaction_history.rs b/crates/webzjs-wallet/src/bindgen/transaction_history.rs
+index 81c54f5..2e6c59b 100644
+--- a/crates/webzjs-wallet/src/bindgen/transaction_history.rs
++++ b/crates/webzjs-wallet/src/bindgen/transaction_history.rs
+@@ -250,15 +250,20 @@ pub fn extract_transaction_history<P: Parameters>(
+     let mut tx_map: BTreeMap<TxId, TxAccumulator> = BTreeMap::new();
+ 
+     for note in db.received_notes().iter().filter(|n| n.account_id() == account) {
+-        let value = note.note().value().into_u64();
++        // A note above the money supply, which a wallet synced by an older build against a
++        // malicious server may hold, is left out, as the balances leave it out: no chain
++        // holds it, and `Note::value()` panics on it (audit 2026-11-14, M8).
++        let Some(value) = note.value().map(u64::from) else {
++            continue;
++        };
+         let entry = tx_map.entry(note.txid()).or_default();
+-        entry.received_value += value;
+-        entry.shielded_received_value += value;
++        entry.received_value = entry.received_value.saturating_add(value);
++        entry.shielded_received_value = entry.shielded_received_value.saturating_add(value);
+         entry.pools.insert(pool_name(PoolType::Shielded(note.pool())));
+         push_text_memo(&mut entry.memos, note.memo());
+         for spender in db.received_notes().spends_of(&note.note_id()) {
+             let e = tx_map.entry(*spender).or_default();
+-            e.spent_value += value;
++            e.spent_value = e.spent_value.saturating_add(value);
+             e.pools.insert(pool_name(PoolType::Shielded(note.pool())));
+         }
+     }
+@@ -270,11 +275,13 @@ pub fn extract_transaction_history<P: Parameters>(
+     {
+         let value = output.txout().value().into_u64();
+         let entry = tx_map.entry(*output.outpoint().txid()).or_default();
+-        entry.received_value += value;
++        // Saturating, here and above and below: outputs a server made up may add up to more
++        // than any amount (audit 2026-11-14, M3); the entry is then wrong, as it was, not a trap.
++        entry.received_value = entry.received_value.saturating_add(value);
+         entry.pools.insert(pool_name(PoolType::Transparent));
+         for spender in db.transparent_outputs().spends_of(output.outpoint()) {
+             let e = tx_map.entry(*spender).or_default();
+-            e.spent_value += value;
++            e.spent_value = e.spent_value.saturating_add(value);
+             e.pools.insert(pool_name(PoolType::Transparent));
+         }
+     }
+@@ -287,7 +294,7 @@ pub fn extract_transaction_history<P: Parameters>(
+         let entry = tx_map.entry(*id.txid()).or_default();
+         if sent.to_account_id() != Some(account) {
+             entry.has_external_recipient = true;
+-            entry.external_sent_value += sent.value().into_u64();
++            entry.external_sent_value = entry.external_sent_value.saturating_add(sent.value().into_u64());
+             entry.pools.insert(pool_name(id.pool()));
+         }
+         push_text_memo(&mut entry.memos, sent.memo());
+diff --git a/crates/webzjs-wallet/src/bindgen/wallet.rs b/crates/webzjs-wallet/src/bindgen/wallet.rs
+index ad41bda..5e28cb8 100644
+--- a/crates/webzjs-wallet/src/bindgen/wallet.rs
++++ b/crates/webzjs-wallet/src/bindgen/wallet.rs
+@@ -285,8 +285,9 @@ impl WebWallet {
+ 
+         let result = super::sync_worker::run(move || async move {
+             assert!(thread::is_web_worker_thread());
+-            // Convert error to String since Error isn't Send (contains JsValue)
+-            db.sync().await.map_err(|e| e.to_string())
++            // Error isn't Send (it can hold a JsValue): its code, numbers and text cross
++            // (audit 2026-11-14, ERR-CODES; before, the text alone, and the code was lost).
++            db.sync().await.map_err(|e| e.report())
+         })
+         .await
+         .map_err(|msg| {
+@@ -294,12 +295,58 @@ impl WebWallet {
+             Error::Sync(msg)
+         })?;
+ 
+-        result.map_err(|err_string| {
+-            tracing::warn!("Sync error (will be retried by caller): {}", err_string);
+-            Error::Sync(err_string)
++        result.map_err(|report| {
++            tracing::warn!("Sync error (will be retried by caller): {}", report.message);
++            report.into_sync_error()
+         })
+     }
+ 
++    /// The repair rescan, for the app to offer when `sync` or `get_wallet_summary` fail with
++    /// an error whose `code` is `"TreeConflict"` or `"ValueOutOfRange"` (audit 2026-11-14,
++    /// REPAIR-JS). Call it only because the user accepted it: the wallet forgets what it
++    /// learned from the chain and scans every block from its birthday again.
++    ///
++    /// Resolves to `{ rescanFrom, droppedNotes, droppedTransparentOutputs, droppedTransactions }`:
++    /// the height the rescan starts at (the wallet birthday), and what was removed for good
++    /// (notes above the money supply; transparent outputs only a server answer vouched for,
++    /// which the next pass asks for again; transactions nothing refers to any more). Accounts,
++    /// addresses, notes with their memos and the wallet's own sends are kept. All or nothing.
++    ///
++    /// It does not sync and asks the server nothing: call `sync` afterwards. Until that pass,
++    /// `get_wallet_summary` resolves to `undefined`, as for a wallet that has not synced; the
++    /// balance rebuilds as the rescan goes, and nothing should be spent before it has ended.
++    /// What it leaves is ordinary wallet data: `db_to_bytes` writes it in the same format.
++    ///
++    /// Never waits: while a sync pass, a payment or anything else holds the wallet database
++    /// it rejects with an error whose `code` is `"WalletBusy"`, and nothing is changed.
++    #[wasm_bindgen(
++        unchecked_return_type = "{ rescanFrom: number, droppedNotes: number, droppedTransparentOutputs: number, droppedTransactions: number }"
++    )]
++    pub async fn reset_for_rescan(&self) -> Result<JsValue, Error> {
++        let reset = self.inner.reset_for_rescan()?;
++        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
++        Ok(serde_wasm_bindgen::to_value(&RescanReset {
++            rescan_from: reset.rescan_from.into(),
++            dropped_notes: count(reset.dropped_notes),
++            dropped_transparent_outputs: count(reset.dropped_transparent_outputs),
++            dropped_transactions: count(reset.dropped_transactions),
++        })?)
++    }
++
++    /// Every account of the wallet as `[account_id, ufvk]`, by account id, the unified full
++    /// viewing key encoded for the wallet's network (audit 2026-11-14, M1): the app compares
++    /// them with the viewing key of the secret its vault opened, so that a database that holds
++    /// another wallet's account is not opened.
++    ///
++    /// Reads only the account table: it answers for a database that has never synced (where
++    /// `get_wallet_summary` names no account yet), asks the server nothing, and does not fail
++    /// on what a database holds. The list is empty only for a database without an account.
++    /// Like every reader it waits while a sync pass holds the database.
++    #[wasm_bindgen(unchecked_return_type = "Array<[number, string]>")]
++    pub async fn get_account_ufvks(&self) -> Result<JsValue, Error> {
++        Ok(serde_wasm_bindgen::to_value(&self.inner.account_ufvks().await?)?)
++    }
++
+     pub async fn get_wallet_summary(&self) -> Result<Option<WalletSummary>, Error> {
+         Ok(self.inner.get_wallet_summary().await?.map(Into::into))
+     }
+@@ -541,6 +588,12 @@ impl WebWallet {
+ 
+     /// Get the current unified address for a given account. This is returned as a string in canonical encoding
+     ///
++    /// The address is a row of the wallet database. It is returned only if the account's
++    /// viewing key derives exactly it at the index it is recorded at; otherwise the call
++    /// rejects with an error whose `code` is `"AddressMismatch"` (audit 2026-11-14, M1: a
++    /// database written by someone else with their own addresses under this account). The
++    /// same holds for `get_current_address_transparent` and `get_next_shielded_address`.
++    ///
+     /// # Arguments
+     ///
+     /// * `account_id` - The ID of the account to get the address for
+@@ -783,6 +836,16 @@ impl WebWallet {
+     }
+ }
+ 
++/// What `WebWallet::reset_for_rescan` resolves to (a plain object, camelCase).
++#[derive(Debug, Serialize)]
++#[serde(rename_all = "camelCase")]
++struct RescanReset {
++    rescan_from: u32,
++    dropped_notes: u32,
++    dropped_transparent_outputs: u32,
++    dropped_transactions: u32,
++}
++
+ /// Snapshot of a sync pass, see `WebWallet::sync_progress`.
+ #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+ #[wasm_bindgen(inspectable)]
+diff --git a/crates/webzjs-wallet/src/data_requests.rs b/crates/webzjs-wallet/src/data_requests.rs
+index d8671f9..bc197a4 100644
+--- a/crates/webzjs-wallet/src/data_requests.rs
++++ b/crates/webzjs-wallet/src/data_requests.rs
+@@ -48,12 +48,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+ 
+ use tonic::client::GrpcService;
+ use tonic::codegen::{Body, Bytes, StdError};
+-use zcash_client_backend::data_api::wallet::decrypt_and_store_transaction;
+-use zcash_client_backend::data_api::{TransactionDataRequest, TransactionStatus, WalletRead, WalletWrite};
++use zcash_client_backend::data_api::{
++    DecryptedTransaction, TransactionDataRequest, TransactionStatus, WalletRead, WalletWrite,
++};
++use zcash_client_backend::decrypt_transaction;
+ use zcash_client_backend::proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient};
+ use zcash_keys::encoding::AddressCodec;
+ use zcash_primitives::transaction::{Transaction, TxId};
+ use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters};
++use zcash_protocol::value::MAX_MONEY;
+ 
+ /// Requests served per pass at most; the rest are served by the next passes (the backend asks
+ /// again for whatever is still missing).
+@@ -208,7 +211,7 @@ pub fn is_served(request: &TransactionDataRequest) -> bool {
+ 
+ /// Why one request could not be served.
+ #[derive(Debug)]
+-enum ServeError<E> {
++pub(crate) enum ServeError<E> {
+     /// The server failed; the remaining requests wait for the next pass.
+     Server(tonic::Status),
+     /// The server answered with data that does not fit the request; the request stays.
+@@ -371,6 +374,51 @@ fn parse_requested_tx<P: Parameters, E>(
+     Ok((tx, mined))
+ }
+ 
++/// zcash_client_backend's `decrypt_and_store_transaction`, with one check it lacks (audit
++/// 2026-11-14, M8): a transaction with a decrypted note above the money supply is refused
++/// as bad data. The backend refuses such a note where it is stored as received, but for an
++/// output recovered with the wallet's outgoing viewing key upstream's `store_decrypted_tx`
++/// reads the value first (`Note::value()`), which panics on it: a trap of the wasm, again at
++/// every pass, since the request stays queued. Making such an output takes the account's
++/// viewing key and a server that serves the transaction, so it is not open to a server alone.
++fn decrypt_and_store_checked<P, DbT>(
++    params: &P,
++    db: &mut DbT,
++    tx: &Transaction,
++    mined: Option<BlockHeight>,
++) -> Result<(), ServeError<<DbT as WalletRead>::Error>>
++where
++    P: Parameters,
++    DbT: WalletWrite,
++{
++    // As upstream: the tracked viewing keys, and the height the transaction is known at.
++    let ufvks = db.get_unified_full_viewing_keys().map_err(ServeError::Wallet)?;
++    let height = match mined {
++        Some(h) => Some(h),
++        None => db.get_tx_height(tx.txid()).map_err(ServeError::Wallet)?,
++    };
++    let chain_tip = db.chain_height().map_err(ServeError::Wallet)?;
++    store_decrypted_checked(db, decrypt_transaction(params, height, chain_tip, tx, &ufvks))
++}
++
++/// Stores a decrypted transaction unless one of its decrypted notes is above the money supply
++/// ([`decrypt_and_store_checked`]).
++pub(crate) fn store_decrypted_checked<DbT: WalletWrite>(
++    db: &mut DbT,
++    decrypted: DecryptedTransaction<'_, Transaction, <DbT as WalletRead>::AccountId>,
++) -> Result<(), ServeError<<DbT as WalletRead>::Error>> {
++    let sapling = decrypted.sapling_outputs().iter().map(|o| o.note().value().inner());
++    let orchard = decrypted.orchard_outputs().iter().map(|o| o.note().0.value().inner());
++    let ironwood = decrypted.ironwood_outputs().iter().map(|o| o.note().0.value().inner());
++    if let Some(value) = sapling.chain(orchard).chain(ironwood).find(|value| *value > MAX_MONEY) {
++        return Err(ServeError::BadData(format!(
++            "transaction {} holds a note of {value} zatoshis for the wallet, above the money supply; not stored",
++            decrypted.tx().txid()
++        )));
++    }
++    db.store_decrypted_tx(decrypted).map_err(ServeError::Wallet)
++}
++
+ async fn serve_one<P, DbT, S>(
+     params: &P,
+     db: &mut DbT,
+@@ -410,7 +458,7 @@ where
+                     .map_err(ServeError::Wallet);
+             };
+             let (tx, mined) = parse_requested_tx(params, &raw, chain_tip, txid)?;
+-            decrypt_and_store_transaction(params, db, &tx, mined).map_err(ServeError::Wallet)?;
++            decrypt_and_store_checked(params, db, &tx, mined)?;
+             if raw.height == HEIGHT_NOT_IN_MAIN_CHAIN {
+                 db.set_transaction_status(*txid, TransactionStatus::NotInMainChain)
+                     .map_err(ServeError::Wallet)?;
+@@ -438,7 +486,7 @@ where
+                             tx.txid()
+                         )));
+                     }
+-                    decrypt_and_store_transaction(params, db, &tx, mined).map_err(ServeError::Wallet)?;
++                    decrypt_and_store_checked(params, db, &tx, mined)?;
+                 }
+             }
+             // Every transaction of the range involving the address is now stored, so whatever
+diff --git a/crates/webzjs-wallet/src/error.rs b/crates/webzjs-wallet/src/error.rs
+index 609ce7e..3a9bb85 100644
+--- a/crates/webzjs-wallet/src/error.rs
++++ b/crates/webzjs-wallet/src/error.rs
+@@ -35,8 +35,10 @@ pub enum Error {
+     Grpc(#[from] tonic::Status),
+     #[error("Error handling wallet birthday")]
+     Birthday,
++    // Not `#[from]`: `From<zcash_client_memory::Error>` below gives the errors the backend has
++    // a code for the variant `Coded` (audit 2026-11-14, ERR-CODES).
+     #[error("Memory client error: {0}")]
+-    MemoryClient(#[from] zcash_client_memory::Error),
++    MemoryClient(zcash_client_memory::Error),
+     #[error("Error scanning: {0}")]
+     Scan(zcash_client_backend::scanning::ScanError),
+     #[error("IO Error: {0}")]
+@@ -108,6 +110,29 @@ pub enum Error {
+     },
+     #[error("PcztExpired: Refusing to send: the transaction expires at height {expiry_height} and the network is at {network_tip}, too late for it to be mined. Create the transaction again.")]
+     PcztExpired { expiry_height: u32, network_tip: u32 },
++    // The errors below also reach JavaScript with a stable code, like the three refusals above
++    // (audit 2026-11-14, ERR-CODES, REPAIR-JS, M1).
++    /// An error that had a code where it was raised, kept as its code and its text: a wallet
++    /// database error (`TreeConflict`, `ValueOutOfRange`, the codes of
++    /// `zcash_client_memory::Error::code`), also inside a sync pass's error, or any coded error
++    /// that came back from the sync worker (`ErrorReport`: an `Error` is not `Send`). `message`
++    /// starts with `"<code>: "`. Made by [`Error::coded`].
++    #[error("{message}")]
++    Coded {
++        code: &'static str,
++        details: Vec<(&'static str, u32)>,
++        message: String,
++    },
++    /// A receive address the wallet database holds is not the one the account's viewing key
++    /// derives at the index it is recorded at (audit 2026-11-14, M1: a database sealed by
++    /// someone else with their own address rows under this wallet's account). The address is
++    /// not handed out.
++    #[error("AddressMismatch: the wallet database holds an address for account {account} that the account's viewing key does not derive at its recorded index; it is not shown. The stored wallet data was changed by something other than this wallet.")]
++    AddressMismatch { account: String },
++    /// `reset_for_rescan` while a sync pass, a payment or another writer holds the wallet
++    /// database: nothing was changed. Try again once that has ended.
++    #[error("WalletBusy: the wallet database is in use (a sync pass or a payment is running); nothing was changed. Try again when it has ended.")]
++    WalletBusy,
+     // TODO: Remove this. It is just to help with the inability to handle the generic tests from LRZ at the moment
+     #[error("An generic error occurred: {0}")]
+     Generic(String),
+@@ -115,42 +140,115 @@ pub enum Error {
+ 
+ impl Error {
+     /// The stable code of an error JavaScript should tell apart: the start of its message
+-    /// (followed by `": "`) and the `code` property of the JS error. Only the send refusals
+-    /// have one: `UpgradePending` (`pczt_create`, `pczt_shield`, `pczt_send`), `PcztWrongBranch`
+-    /// and `PcztExpired` (`pczt_send`), all raised before anything is stored or broadcast.
++    /// (followed by `": "`) and the `code` property of the JS error.
++    ///
++    /// The send refusals, all raised before anything is stored or broadcast: `UpgradePending`
++    /// (`pczt_create`, `pczt_shield`, `pczt_send`), `PcztWrongBranch` and `PcztExpired`
++    /// (`pczt_send`). The wallet database's own codes (`zcash_client_memory::Error::code`,
++    /// audit 2026-11-14): `TreeConflict` (a note commitment tree conflicts with what the server
++    /// reports) and `ValueOutOfRange` (an amount no valid chain holds), from `sync`,
++    /// `get_wallet_summary` and every other call that reads or writes the database; the app
++    /// offers the repair rescan (`reset_for_rescan`) for them. `AddressMismatch` (the address
++    /// calls) and `WalletBusy` (`reset_for_rescan`).
+     pub fn code(&self) -> Option<&'static str> {
+         match self {
+             Error::UpgradePending { .. } => Some("UpgradePending"),
+             Error::PcztWrongBranch { .. } => Some("PcztWrongBranch"),
+             Error::PcztExpired { .. } => Some("PcztExpired"),
++            Error::Coded { code, .. } => Some(code),
++            // Only when made directly: `From<zcash_client_memory::Error>` makes `Coded` of these.
++            Error::MemoryClient(e) => e.code(),
++            Error::AddressMismatch { .. } => Some("AddressMismatch"),
++            Error::WalletBusy => Some("WalletBusy"),
+             _ => None,
+         }
+     }
+ 
+-    /// The numbers of an error with a [`code`](Self::code), as the JS error's properties.
++    /// The numbers of an error with a [`code`](Self::code), as the JS error's properties. All
++    /// are `u32` (block heights, branch ids, counts); `TreeConflict` and `ValueOutOfRange` have
++    /// none: the backend names the pool and the place in the text only (reviewer R8: no tree
++    /// address, whose index would not fit).
+     pub fn details(&self) -> Vec<(&'static str, u32)> {
+-        match *self {
++        match self {
+             Error::UpgradePending { activation_height, blocks_left, branch } => {
+-                vec![("activation_height", activation_height), ("blocks_left", blocks_left), ("branch", branch)]
++                vec![("activation_height", *activation_height), ("blocks_left", *blocks_left), ("branch", *branch)]
+             }
+             Error::PcztWrongBranch { pczt_branch, network_branch, next_height } => {
+-                vec![("pczt_branch", pczt_branch), ("network_branch", network_branch), ("next_height", next_height)]
++                vec![("pczt_branch", *pczt_branch), ("network_branch", *network_branch), ("next_height", *next_height)]
+             }
+             Error::PcztExpired { expiry_height, network_tip } => {
+-                vec![("expiry_height", expiry_height), ("network_tip", network_tip)]
++                vec![("expiry_height", *expiry_height), ("network_tip", *network_tip)]
+             }
++            Error::Coded { details, .. } => details.clone(),
+             _ => vec![],
+         }
+     }
++
++    /// The error's text as JavaScript gets it: `to_string()`, which for an error with a
++    /// [`code`](Self::code) starts with `"<code>: "`. Every coded variant's own text does; the
++    /// code is put in front of one that does not (a `MemoryClient` made directly).
++    pub fn message(&self) -> String {
++        let text = self.to_string();
++        match self.code() {
++            Some(code) if !has_code_prefix(&text, code) => format!("{code}: {text}"),
++            _ => text,
++        }
++    }
++
++    /// An error with `code` whose text is `text`, with `"<code>: "` in front unless it starts
++    /// with that already.
++    pub fn coded(code: &'static str, details: Vec<(&'static str, u32)>, text: String) -> Self {
++        let message = if has_code_prefix(&text, code) { text } else { format!("{code}: {text}") };
++        Error::Coded { code, details, message }
++    }
++
++    /// What of this error can leave its thread ([`ErrorReport`]).
++    pub fn report(&self) -> ErrorReport {
++        ErrorReport { code: self.code(), details: self.details(), message: self.message() }
++    }
++}
++
++fn has_code_prefix(text: &str, code: &str) -> bool {
++    text.strip_prefix(code).is_some_and(|rest| rest.starts_with(": "))
++}
++
++/// An [`Error`] as it crosses from the sync worker to the thread that called `sync`: an `Error`
++/// is not `Send` (it can hold a `JsValue`), and its text alone would lose the code (audit
++/// 2026-11-14, ERR-CODES: before, `WebWallet::sync` handed over `to_string()` only).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ErrorReport {
++    pub code: Option<&'static str>,
++    pub details: Vec<(&'static str, u32)>,
++    pub message: String,
+ }
+ 
+-/// A JS `Error` with the error's text as message; an error with a [`code`](Error::code) also
+-/// gets the properties `code` (string) and its [`details`](Error::details) (numbers), e.g.
+-/// `{ message: "PcztExpired: Refusing to send: …", code: "PcztExpired", expiry_height,
+-/// network_tip }`.
++impl ErrorReport {
++    /// The error `WebWallet::sync` fails with for a pass that failed with this report: one with
++    /// the same code, numbers and text, or, without a code, `Error::Sync` of the text, as before.
++    pub fn into_sync_error(self) -> Error {
++        match self.code {
++            Some(code) => Error::coded(code, self.details, self.message),
++            None => Error::Sync(self.message),
++        }
++    }
++}
++
++/// The code of a wallet database error inside another crate's error type, where all that is
++/// known of it is that it is an error: `zcash_client_memory::Error::code` if it is that type.
++pub(crate) fn wallet_error_code<E: std::error::Error + 'static>(e: &E) -> Option<&'static str> {
++    (e as &(dyn std::error::Error + 'static))
++        .downcast_ref::<zcash_client_memory::Error>()
++        .and_then(|e| e.code())
++}
++
++/// A JS `Error` with the error's text ([`Error::message`]) as message; an error with a
++/// [`code`](Error::code) also gets the properties `code` (string) and its
++/// [`details`](Error::details) (numbers), e.g. `{ message: "PcztExpired: Refusing to send: …",
++/// code: "PcztExpired", expiry_height, network_tip }` or `{ message: "TreeConflict: …", code:
++/// "TreeConflict" }`.
+ impl From<Error> for JsValue {
+     fn from(e: Error) -> Self {
+-        let err = js_sys::Error::new(&e.to_string());
++        let err = js_sys::Error::new(&e.message());
+         if let Some(code) = e.code() {
+             let _ = js_sys::Reflect::set(&err, &JsValue::from_str("code"), &JsValue::from_str(code));
+             for (name, value) in e.details() {
+@@ -183,13 +281,44 @@ impl From<zcash_client_backend::scanning::ScanError> for Error {
+     }
+ }
+ 
++/// A wallet database error keeps its code (audit 2026-11-14, ERR-CODES): `TreeConflict` and
++/// `ValueOutOfRange` become [`Error::Coded`], whose text starts with the code; every other one
++/// is `MemoryClient` with its text as before.
++impl From<zcash_client_memory::Error> for Error {
++    fn from(e: zcash_client_memory::Error) -> Self {
++        match e.code() {
++            Some(code) => {
++                let text = e.to_string();
++                // The backend's own coded variants start with the code already.
++                let text = if has_code_prefix(&text, code) { text } else { format!("Memory client error: {text}") };
++                Error::coded(code, vec![], text)
++            }
++            None => Error::MemoryClient(e),
++        }
++    }
++}
++
++/// A sync pass's error. One the wallet database raised with a code keeps it (audit 2026-11-14,
++/// ERR-CODES): `Wallet(e)` when `e` is the memory backend's error with a code, and
++/// `WalletTrees(e)` when `e` is a conflict between a stored tree node and one the server
++/// reports (`put_*_subtree_roots` returns the tree's own error, which has no code of its own:
++/// `zcash_client_memory::is_tree_conflict`). Every other one is `Sync` with its text, as before.
+ impl<A, B, C> From<zcash_client_backend::sync::Error<A, B, C>> for Error
+ where
+     A: Display,
+-    B: Display,
++    B: std::error::Error + 'static,
+     C: Display,
+ {
+     fn from(e: zcash_client_backend::sync::Error<A, B, C>) -> Self {
+-        Self::Sync(e.to_string())
++        use zcash_client_backend::sync::Error as SyncError;
++        let code = match &e {
++            SyncError::Wallet(e) => wallet_error_code(e),
++            SyncError::WalletTrees(e) if zcash_client_memory::is_tree_conflict(e) => Some("TreeConflict"),
++            _ => None,
++        };
++        match code {
++            Some(code) => Error::coded(code, vec![], format!("Syncing Error: {e}")),
++            None => Self::Sync(e.to_string()),
++        }
+     }
+ }
+diff --git a/crates/webzjs-wallet/src/tests/address_check.rs b/crates/webzjs-wallet/src/tests/address_check.rs
+new file mode 100644
+index 0000000..b9a6ba1
+--- /dev/null
++++ b/crates/webzjs-wallet/src/tests/address_check.rs
+@@ -0,0 +1,313 @@
++//! Audit 2026-11-14, M1: what binds a wallet database to the wallet's secret.
++//!
++//! The database is sealed with a key that a script in the page could use while the wallet was
++//! open, so a database someone else wrote opens too. Two things keep it from passing for the
++//! wallet's own: `Wallet::account_ufvks` (the app compares every account's viewing key with
++//! the secret's) and the check of every receive address against the account's viewing key
++//! (`Error::AddressMismatch`), which closes the variant where the accounts are the wallet's
++//! and only the address rows are someone else's.
++//!
++//! The other half matters as much: no database a build of this wallet stored may ever trip
++//! the check. The golden blobs (`engine/zcash_client_memory/testdata/golden/`, written by the
++//! engine the live build ships), fresh wallets and every way the wallet records an address
++//! are checked row by row.
++
++use secrecy::SecretVec;
++use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
++use zcash_client_backend::data_api::{Account as _, AccountBirthday, AddressSource, WalletRead, WalletWrite};
++use zcash_client_backend::proto::service::TreeState;
++use zcash_client_memory::{AccountId, MemoryWalletDb};
++use zcash_keys::address::{Address, UnifiedAddress};
++use zcash_keys::keys::{ReceiverRequirement, UnifiedAddressRequest, UnifiedSpendingKey};
++use zcash_protocol::consensus::{BlockHeight, Parameters};
++use zcash_protocol::local_consensus::LocalNetwork;
++use zip32::DiversifierIndex;
++
++use prost::Message;
++
++use super::boundary::mainnet_wallet;
++use super::fixtures::{ironwood_network, receive_ironwood, seed_wallet};
++use super::mock_lwd::{grpcweb_messages, mainnet, MockLwd};
++use crate::error::Error;
++use crate::wallet::derives_address;
++use crate::Wallet;
++use webzjs_common::Network;
++
++macro_rules! golden {
++    ($file:literal) => {
++        include_bytes!(concat!(
++            env!("CARGO_MANIFEST_DIR"),
++            "/../../../engine/zcash_client_memory/testdata/golden/",
++            $file
++        ))
++    };
++}
++/// The mainnet wallet of the engine's tests (seed `[7; 32]`), synced over the captured blocks.
++const GOLDEN_MAINNET: &[u8] = golden!("wallet-v1-mainnet-0ac25a7.bin");
++/// A test-framework wallet with notes in every pool, sends, memos and transparent outputs.
++const GOLDEN_FUNDED: &[u8] = golden!("wallet-v1-funded-0ac25a7.bin");
++
++/// The network of the funded golden wallet (the engine's `funded_network`).
++fn funded_network() -> LocalNetwork {
++    let activation = BlockHeight::from_u32(100_000);
++    LocalNetwork {
++        nu6: Some(activation),
++        nu6_1: Some(activation),
++        nu6_2: Some(activation),
++        nu6_3: Some(activation),
++        ..zcash_client_backend::data_api::testing::TestBuilder::<(), ()>::DEFAULT_NETWORK
++    }
++}
++
++fn open<P: Parameters + Clone + Send + 'static>(bytes: &[u8], params: P) -> Wallet<MemoryWalletDb<P>, MockLwd> {
++    let db = MemoryWalletDb::decode_new(bytes, params, crate::PRUNING_DEPTH).expect("the wallet's bytes decode");
++    Wallet::new(db, MockLwd::new(mainnet::LAST), Network::MainNetwork, ConfirmationsPolicy::MIN).unwrap()
++}
++
++/// `bytes` with the one occurrence of `from` replaced by `to` (of the same length).
++pub(crate) fn replace_once(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
++    assert_eq!(from.len(), to.len());
++    let at: Vec<usize> = bytes.windows(from.len()).enumerate().filter(|(_, w)| *w == from).map(|(i, _)| i).collect();
++    assert_eq!(at.len(), 1, "expected the bytes once");
++    let mut out = bytes.to_vec();
++    out[at[0]..at[0] + to.len()].copy_from_slice(to);
++    out
++}
++
++/// Every unified address the database records as handed out, for every account, is the one
++/// the account's viewing key derives at its recorded index, and the address calls answer.
++/// Returns how many addresses were checked.
++async fn assert_every_address_is_the_accounts<P: Parameters + Clone + Send + 'static>(
++    wallet: &Wallet<MemoryWalletDb<P>, MockLwd>,
++) -> usize {
++    let mut checked = 0;
++    let accounts = wallet.db.read().await.get_account_ids().unwrap();
++    assert!(!accounts.is_empty());
++    for id in accounts {
++        {
++            let db = wallet.db.read().await;
++            let uivk = db.get_account(id).unwrap().unwrap().ufvk().unwrap().to_unified_incoming_viewing_key();
++            for info in db.list_addresses(id).unwrap() {
++                if let Address::Unified(ua) = info.address() {
++                    let AddressSource::Derived { diversifier_index, .. } = info.source();
++                    assert!(derives_address(&uivk, diversifier_index, ua), "account {id:?}, index {diversifier_index:?}: {ua:?}");
++                    checked += 1;
++                }
++            }
++        }
++        let current = wallet.current_address(id).await.expect("an honest database never trips the check");
++        assert!(current.is_some(), "account {id:?} has a current address");
++        wallet.next_shielded_address(id).await.expect("a fresh address");
++    }
++    checked
++}
++
++/// The golden wallets, as the live build stored them: every recorded address passes, the
++/// current address and a fresh one are handed out, and the account keys are listed.
++#[tokio::test]
++async fn golden_wallets_never_trip_the_address_check() {
++    let mainnet_golden = open(GOLDEN_MAINNET, Network::MainNetwork);
++    let checked = assert_every_address_is_the_accounts(&mainnet_golden).await;
++    assert!(checked >= 1, "the mainnet golden wallet records its default address");
++    let keys = mainnet_golden.account_ufvks().await.unwrap();
++    assert_eq!(keys, vec![(1, seed_ufvk(7))], "the account of seed [7; 32] (the backend's ids start at 1)");
++
++    let funded = open(GOLDEN_FUNDED, funded_network());
++    let checked = assert_every_address_is_the_accounts(&funded).await;
++    assert!(checked >= 1, "the funded golden wallet records addresses");
++    let keys = funded.account_ufvks().await.unwrap();
++    assert!(!keys.is_empty());
++    for (_, ufvk) in &keys {
++        zcash_keys::keys::UnifiedFullViewingKey::decode(&Network::MainNetwork, ufvk).expect("an encoded viewing key");
++    }
++    eprintln!("golden: {checked} funded addresses checked, accounts {:?}", keys.iter().map(|k| k.0).collect::<Vec<_>>());
++}
++
++/// The mainnet UFVK of seed `[n; 32]`, account 0, as `account_ufvks` reports it.
++fn seed_ufvk(n: u8) -> String {
++    UnifiedSpendingKey::from_seed(&Network::MainNetwork, &[n; 32], zip32::AccountId::ZERO)
++        .unwrap()
++        .to_unified_full_viewing_key()
++        .encode(&Network::MainNetwork)
++        .unwrap()
++}
++
++/// Every way this wallet records an address, on a fresh wallet: the default address of a new
++/// account, fresh shielded-only addresses, addresses asked for at an index (with whatever
++/// receivers the index allows: about half of all indices have no Sapling receiver), before
++/// the first sync, after it, and after a save and load.
++#[tokio::test]
++async fn fresh_wallets_never_trip_the_address_check() {
++    let mock = MockLwd::new(mainnet::LAST).with_mainnet_data();
++    let (wallet, account) = mainnet_wallet(&mock, None);
++    assert_eq!(assert_every_address_is_the_accounts(&wallet).await, 1, "the default address of the new account");
++    {
++        let mut db = wallet.db.write().await;
++        let mut without_sapling = 0;
++        for j in 0..40u32 {
++            // (An index is recorded with one address: each request has indices of its own.)
++            for (first, request) in [
++                (1000, UnifiedAddressRequest::ALLOW_ALL),
++                (2000, UnifiedAddressRequest::unsafe_custom(ReceiverRequirement::Require, ReceiverRequirement::Omit, ReceiverRequirement::Omit)),
++            ] {
++                if let Some(ua) = db.get_address_for_index(account, DiversifierIndex::from(first + j), request).unwrap() {
++                    without_sapling += usize::from(first == 1000 && !ua.has_sapling());
++                }
++            }
++        }
++        assert!(without_sapling > 0, "addresses whose index has no Sapling receiver are among them");
++    }
++    let checked = assert_every_address_is_the_accounts(&wallet).await;
++    assert!(checked >= 40, "those, the default address and the fresh one of the first round: {checked}");
++    wallet.sync().await.unwrap();
++    assert_every_address_is_the_accounts(&wallet).await;
++
++    let reopened = open(&wallet.db_to_bytes().await.unwrap(), Network::MainNetwork);
++    assert!(assert_every_address_is_the_accounts(&reopened).await > checked, "all of them, and the fresh ones since");
++    assert_eq!(
++        reopened.current_address(account).await.unwrap(),
++        wallet.current_address(account).await.unwrap(),
++        "the same current address after a save and load"
++    );
++
++    // A test-framework wallet that received funds (notes refer to their address rows).
++    let (mut st, _, usk, _, _) = seed_wallet(ironwood_network(None));
++    receive_ironwood(&mut st, &usk, zcash_protocol::value::Zatoshis::const_from_u64(1_000_000));
++    let mut bytes = vec![];
++    st.wallet().encode(&mut bytes).unwrap();
++    assert_every_address_is_the_accounts(&open(&bytes, ironwood_network(None))).await;
++}
++
++/// `account_ufvks`: answers for a database that has never synced (where the summary names no
++/// account yet), without asking the server, with the key of the account's seed; the same after
++/// a save and load; every account, by id.
++#[tokio::test]
++async fn account_ufvks_of_a_database_that_never_synced() {
++    let mock = MockLwd::new(mainnet::LAST);
++    let (wallet, account) = mainnet_wallet(&mock, None);
++    assert!(wallet.get_wallet_summary().await.unwrap().is_none(), "no summary before the first pass");
++    let keys = wallet.account_ufvks().await.unwrap();
++    assert_eq!(keys, vec![(*account, seed_ufvk(7))]);
++    assert_eq!(mock.calls().len(), 0, "no network");
++
++    // Saved before its first pass and opened again (what Celari stores right after creating
++    // a wallet).
++    let reopened = open(&wallet.db_to_bytes().await.unwrap(), Network::MainNetwork);
++    assert_eq!(reopened.account_ufvks().await.unwrap(), keys);
++
++    // A second account: both, by id.
++    {
++        let tree = TreeState::decode(&grpcweb_messages(mainnet::TREESTATES[0].1)[0][..]).unwrap();
++        let birthday = AccountBirthday::from_treestate(tree, None).unwrap();
++        wallet.db.write().await.create_account("b", &SecretVec::new(vec![9u8; 32]), &birthday, None).unwrap();
++    }
++    assert_eq!(wallet.account_ufvks().await.unwrap(), vec![(*account, seed_ufvk(7)), (*account + 1, seed_ufvk(9))]);
++
++    // A database without an account: an empty list, not an error.
++    let empty = open(
++        &{
++            let mut bytes = vec![];
++            MemoryWalletDb::new(Network::MainNetwork, crate::PRUNING_DEPTH).encode(&mut bytes).unwrap();
++            bytes
++        },
++        Network::MainNetwork,
++    );
++    assert_eq!(empty.account_ufvks().await.unwrap(), vec![]);
++}
++
++/// Another wallet's address with the same receivers as `like` (so that its encoding has the
++/// same length): the default address of seed `[9; 32]`.
++fn other_wallets_address() -> UnifiedAddress {
++    UnifiedSpendingKey::from_seed(&Network::MainNetwork, &[9u8; 32], zip32::AccountId::ZERO)
++        .unwrap()
++        .to_unified_full_viewing_key()
++        .default_address(UnifiedAddressRequest::AllAvailableKeys)
++        .unwrap()
++        .0
++}
++
++async fn assert_address_mismatch(wallet: &Wallet<MemoryWalletDb<Network>, MockLwd>, account: AccountId, planted: &UnifiedAddress) {
++    let result = wallet.current_address(account).await;
++    match &result {
++        Err(e @ Error::AddressMismatch { .. }) => {
++            println!("{e}");
++            assert_eq!(e.code(), Some("AddressMismatch"));
++            assert!(e.to_string().starts_with("AddressMismatch: "), "{e}");
++        }
++        Ok(Some(address)) if address == planted => panic!("the planted address was handed out: {}", address.encode(&Network::MainNetwork)),
++        other => panic!("expected AddressMismatch, got {other:?}"),
++    }
++}
++
++/// The audit's variant of M1: the database the wallet opens holds this wallet's account, with
++/// its viewing key, but the row of its current address holds someone else's address. Receive
++/// would show it. The database decodes (the engine cannot know), the account keys compare
++/// equal, and the address calls refuse with code `AddressMismatch` (before: the planted
++/// address was returned).
++#[tokio::test]
++async fn a_planted_address_row_is_refused() {
++    let mock = MockLwd::new(mainnet::LAST).with_mainnet_data();
++    let (wallet, account) = mainnet_wallet(&mock, None);
++    wallet.sync().await.unwrap();
++    let honest = wallet.current_address(account).await.unwrap().unwrap();
++    let bytes = wallet.db_to_bytes().await.unwrap();
++    let encoded = |ua: &UnifiedAddress| ua.encode(&Network::MainNetwork).into_bytes();
++
++    // The whole address replaced by another wallet's.
++    let planted = other_wallets_address();
++    assert_ne!(planted, honest);
++    let forged = open(&replace_once(&bytes, &encoded(&honest), &encoded(&planted)), Network::MainNetwork);
++    assert_eq!(forged.account_ufvks().await.unwrap(), wallet.account_ufvks().await.unwrap(), "the accounts are the wallet's own");
++    assert_address_mismatch(&forged, account, &planted).await;
++
++    // Only the transparent receiver replaced: the shielded receivers are the wallet's own.
++    let planted = UnifiedAddress::from_receivers(
++        honest.orchard().copied(),
++        honest.sapling().copied(),
++        other_wallets_address().transparent().copied(),
++        None,
++        None,
++    )
++    .unwrap();
++    assert_ne!(planted, honest);
++    let forged = open(&replace_once(&bytes, &encoded(&honest), &encoded(&planted)), Network::MainNetwork);
++    assert_address_mismatch(&forged, account, &planted).await;
++
++    // The honest database, saved and loaded the same way, answers.
++    assert_eq!(open(&bytes, Network::MainNetwork).current_address(account).await.unwrap(), Some(honest));
++}
++
++/// What the check compares: the address the key derives at the index, with the receivers the
++/// address has. Another index, another key, and an address of receivers the key cannot give
++/// are all refused; a transparent-only address is compared, not a panic.
++#[test]
++fn derives_address_is_exact() {
++    let ufvk = |n: u8| {
++        UnifiedSpendingKey::from_seed(&Network::MainNetwork, &[n; 32], zip32::AccountId::ZERO)
++            .unwrap()
++            .to_unified_full_viewing_key()
++    };
++    let uivk = ufvk(7).to_unified_incoming_viewing_key();
++    let (ua, j) = uivk.default_address(UnifiedAddressRequest::AllAvailableKeys).unwrap();
++    assert!(derives_address(&uivk, j, &ua));
++    let mut next = j;
++    next.increment().unwrap();
++    assert!(!derives_address(&uivk, next, &ua), "another index");
++    assert!(!derives_address(&ufvk(9).to_unified_incoming_viewing_key(), j, &ua), "another key");
++
++    let orchard_only = uivk
++        .address(j, UnifiedAddressRequest::unsafe_custom(ReceiverRequirement::Require, ReceiverRequirement::Omit, ReceiverRequirement::Omit))
++        .unwrap();
++    assert!(derives_address(&uivk, j, &orchard_only), "the receivers the address has, not the key's");
++    let transparent_only = UnifiedAddress::from_receivers(None, None, ua.transparent().copied(), None, None).unwrap();
++    assert!(!derives_address(&ufvk(9).to_unified_incoming_viewing_key(), j, &transparent_only));
++    let mixed = UnifiedAddress::from_receivers(
++        ua.orchard().copied(),
++        ua.sapling().copied(),
++        ufvk(9).default_address(UnifiedAddressRequest::AllAvailableKeys).unwrap().0.transparent().copied(),
++        None,
++        None,
++    )
++    .unwrap();
++    assert!(!derives_address(&uivk, j, &mixed), "one foreign receiver is enough");
++}
+diff --git a/crates/webzjs-wallet/src/tests/data_requests.rs b/crates/webzjs-wallet/src/tests/data_requests.rs
+index 9c7f0aa..cf4955d 100644
+--- a/crates/webzjs-wallet/src/tests/data_requests.rs
++++ b/crates/webzjs-wallet/src/tests/data_requests.rs
+@@ -515,3 +515,65 @@ async fn sync_follows_the_history_enhancement_setting() {
+     assert_eq!((p.data_requests, p.data_requests_served, p.data_requests_skipped), (3, 3, 0));
+     assert_eq!(wallet.pending_data_requests().await.unwrap().0, 0);
+ }
++
++/// Audit 2026-11-14, M8, the path the backend cannot guard: an output recovered with the
++/// wallet's outgoing viewing key (a payment the account made) whose note is above the money
++/// supply. Upstream's `store_decrypted_tx` reads its value before the backend sees the note,
++/// and `Note::value()` panics on it (a wasm trap, at every pass: the request stays queued).
++/// The glue refuses the transaction as bad data and stores nothing (before: the panic).
++#[test]
++fn a_decrypted_outgoing_note_above_max_money_is_refused_not_a_panic() {
++    use zcash_client_backend::data_api::DecryptedTransaction;
++    use zcash_client_backend::wallet::Note;
++    use zcash_client_backend::{DecryptedOutput, TransferType};
++    use zcash_protocol::ShieldedPool;
++
++    use crate::data_requests::{store_decrypted_checked, ServeError};
++
++    let (mut st, account, usk, _, _) = seed_wallet(ironwood_network(None));
++    receive_ironwood(&mut st, &usk, Zatoshis::const_from_u64(1_000_000));
++    let (txid, height, _) = pay_outside(&mut st, account, &usk, Zatoshis::const_from_u64(300_000), None);
++    let tx = st.wallet().get_transaction(txid).unwrap().expect("the wallet built it");
++    // A real Ironwood note of the wallet, with a value no chain holds.
++    let template = st
++        .wallet()
++        .received_notes()
++        .iter()
++        .find_map(|n| match n.note() {
++            Note::Orchard { note, .. } => Some(*note),
++            _ => None,
++        })
++        .expect("an Ironwood note");
++    let outgoing = |value: u64| {
++        let note = Option::from(orchard::Note::from_parts(
++            template.recipient(),
++            orchard::value::NoteValue::from_raw(value),
++            template.rho(),
++            *template.rseed(),
++            template.version(),
++        ))
++        .unwrap();
++        DecryptedOutput::new(0, (note, orchard::ValuePool::Ironwood), ShieldedPool::Ironwood, account, MemoBytes::empty(), TransferType::Outgoing)
++    };
++    let encoded = |st: &St| {
++        let mut bytes = vec![];
++        st.wallet().encode(&mut bytes).unwrap();
++        bytes
++    };
++
++    let before = encoded(&st);
++    for value in [u64::MAX, zcash_protocol::value::MAX_MONEY + 1] {
++        let decrypted = DecryptedTransaction::new(Some(height), &tx, vec![], vec![], vec![outgoing(value)]);
++        match store_decrypted_checked(st.wallet_mut(), decrypted) {
++            Err(ServeError::BadData(why)) => {
++                println!("{why}");
++                assert!(why.contains("above the money supply") && why.contains(&txid.to_string()), "{why}");
++            }
++            other => panic!("expected the transaction to be refused as bad data, got {other:?}"),
++        }
++        assert!(encoded(&st) == before, "nothing was stored");
++    }
++    // The largest possible value goes to the wallet as before.
++    let decrypted = DecryptedTransaction::new(Some(height), &tx, vec![], vec![], vec![outgoing(zcash_protocol::value::MAX_MONEY)]);
++    store_decrypted_checked(st.wallet_mut(), decrypted).expect("MAX_MONEY itself is a valid amount");
++}
+diff --git a/crates/webzjs-wallet/src/tests/error_codes.rs b/crates/webzjs-wallet/src/tests/error_codes.rs
+new file mode 100644
+index 0000000..32742fc
+--- /dev/null
++++ b/crates/webzjs-wallet/src/tests/error_codes.rs
+@@ -0,0 +1,167 @@
++//! Audit 2026-11-14, ERR-CODES: the wallet database's coded errors (`TreeConflict`,
++//! `ValueOutOfRange`) keep their code through the glue, out of a sync pass and across the sync
++//! worker, with the code at the start of the text, as the send refusals have it. What
++//! JavaScript gets is `Error::code` (the `code` property), `Error::details` (the numbers) and
++//! `Error::message` (the text); `From<Error> for JsValue` itself needs a browser.
++
++use prost::Message;
++use transparent::address::Script;
++use transparent::bundle::{OutPoint, TxOut};
++use zcash_client_backend::data_api::chain::CommitmentTreeRoot;
++use zcash_client_backend::data_api::{Account as _, WalletCommitmentTrees, WalletRead, WalletWrite};
++use zcash_client_backend::proto::service::SubtreeRoot;
++use zcash_client_backend::wallet::WalletTransparentOutput;
++use zcash_client_memory::{AccountId, MemoryWalletDb};
++use zcash_protocol::consensus::BlockHeight;
++use zcash_protocol::value::{Zatoshis, MAX_MONEY};
++
++use super::boundary::mainnet_wallet;
++use super::mock_lwd::{mainnet, MockLwd};
++use crate::error::{Error, ErrorReport};
++use crate::Wallet;
++use webzjs_common::Network;
++
++pub(crate) type MainnetWallet = Wallet<MemoryWalletDb<Network>, MockLwd>;
++
++/// Puts a wrong root under index 0 of the wallet's Sapling tree: the value of the server's
++/// root 1, at root 0's height. Put directly, as a wallet holds it that an older build synced
++/// against a server reporting it (an empty tree takes any root); the mock goes on serving the
++/// real roots (reviewer R8).
++pub(crate) async fn poison_sapling_root(wallet: &MainnetWallet, mock: &MockLwd) {
++    let roots: Vec<SubtreeRoot> =
++        mock.0.lock().unwrap().subtree_roots[&0].iter().map(|m| SubtreeRoot::decode(&m[..]).unwrap()).collect();
++    let wrong = Option::from(sapling::Node::from_bytes(roots[1].root_hash[..].try_into().unwrap())).unwrap();
++    let height = BlockHeight::from_u32(roots[0].completing_block_height as u32);
++    wallet
++        .db
++        .write()
++        .await
++        .put_sapling_subtree_roots(0, &[CommitmentTreeRoot::from_parts(height, wrong)])
++        .expect("an empty tree takes any root");
++}
++
++/// Stores two transparent outputs of MAX_MONEY each for the account, in two answers of the
++/// UTXO query (each possible on its own), as a server could have a wallet store them over two
++/// passes: together they are more than any chain holds.
++pub(crate) async fn plant_impossible_utxos(wallet: &MainnetWallet, account: AccountId) {
++    let mut db = wallet.db.write().await;
++    let taddr = db.get_account(account).unwrap().unwrap().uivk().default_transparent_address().unwrap().0;
++    let tip = BlockHeight::from_u32(mainnet::LAST);
++    for n in [0xd1u8, 0xd2] {
++        // What `sync::run` does before each UTXO query: a new answer starts.
++        db.update_chain_tip(tip).unwrap();
++        let utxo = WalletTransparentOutput::from_parts(
++            OutPoint::new([n; 32], 0),
++            TxOut::new(Zatoshis::const_from_u64(MAX_MONEY), Script::from(taddr.script())),
++            Some(tip),
++            Some(account),
++            None,
++            None,
++        )
++        .unwrap();
++        db.put_received_transparent_utxo(&utxo).unwrap();
++    }
++}
++
++/// What a coded error must look like from JavaScript: the code, the code once at the start
++/// of the text, and the same after the trip from the sync worker.
++fn assert_coded(e: &Error, code: &'static str) {
++    assert_eq!(e.code(), Some(code), "{e}");
++    let text = e.to_string();
++    assert!(text.starts_with(&format!("{code}: ")), "{text}");
++    assert_eq!(e.message(), text, "the message JavaScript gets is the error's text");
++    assert_eq!(e.details(), vec![], "no numbers: the backend names the place in the text");
++    let report = e.report();
++    assert_eq!(report, ErrorReport { code: Some(code), details: vec![], message: text.clone() });
++    let crossed = report.into_sync_error();
++    assert_eq!((crossed.code(), crossed.to_string(), crossed.details()), (Some(code), text, vec![]));
++}
++
++/// A wallet that holds a wrong subtree root fails every pass against a server reporting the
++/// real ones (audit 2026-11-14, M9). The pass's error has code `TreeConflict` (before: `Sync`
++/// with the text only, which the app could not tell from a network failure), also once it has
++/// crossed from the sync worker.
++#[tokio::test]
++async fn sync_reports_a_tree_conflict_with_its_code() {
++    let mock = MockLwd::new(mainnet::LAST).with_mainnet_data();
++    let (wallet, _) = mainnet_wallet(&mock, None);
++    poison_sapling_root(&wallet, &mock).await;
++    let e = wallet.sync().await.expect_err("the server's root 0 conflicts with the stored one");
++    println!("{e}");
++    assert_coded(&e, "TreeConflict");
++    assert!(e.to_string().contains("Syncing Error: "), "still a sync error: {e}");
++    // And again at the next pass: nothing was stored.
++    assert_coded(&wallet.sync().await.unwrap_err(), "TreeConflict");
++}
++
++/// Transparent outputs that sum above the money supply (audit 2026-11-14, M3) make the summary
++/// fail with code `ValueOutOfRange` (before: "Memory client error: Balance error: …", no code).
++#[tokio::test]
++async fn summary_of_impossible_utxos_reports_value_out_of_range() {
++    let mock = MockLwd::new(mainnet::LAST).with_mainnet_data();
++    let (wallet, account) = mainnet_wallet(&mock, None);
++    wallet.sync().await.unwrap();
++    wallet.get_wallet_summary().await.unwrap().expect("a summary once synced");
++    plant_impossible_utxos(&wallet, account).await;
++    let e = wallet.get_wallet_summary().await.expect_err("the stored outputs sum above MAX_MONEY");
++    println!("{e}");
++    assert_coded(&e, "ValueOutOfRange");
++    assert_eq!(e.to_string().matches("ValueOutOfRange").count(), 1, "the code once: {e}");
++}
++
++/// The codes this patch adds, next to the send refusals' (`send_refusals_carry_a_stable_code`):
++/// each is the start of its text, and an error without a code crosses the sync worker as the
++/// `Sync` error it was before.
++#[test]
++fn wallet_data_errors_carry_a_stable_code() {
++    use zcash_client_memory::Error as DbError;
++
++    // The backend's coded variants, converted as `?` converts them.
++    let e = Error::from(DbError::ValueOutOfRange("transparent outputs sum above MAX_MONEY".into()));
++    assert_coded(&e, "ValueOutOfRange");
++    assert_eq!(e.to_string(), "ValueOutOfRange: transparent outputs sum above MAX_MONEY");
++    let e = Error::from(DbError::TreeConflict { pool: None, what: "blocks 10..12".into() });
++    assert_coded(&e, "TreeConflict");
++    // Made directly, the variant still answers the code, and the message gets it in front.
++    let e = Error::MemoryClient(DbError::ValueOutOfRange("x".into()));
++    assert_eq!((e.code(), e.message()), (Some("ValueOutOfRange"), "ValueOutOfRange: Memory client error: ValueOutOfRange: x".into()));
++
++    let e = Error::AddressMismatch { account: "AccountId(0)".into() };
++    assert_coded(&e, "AddressMismatch");
++    assert_coded(&Error::WalletBusy, "WalletBusy");
++
++    // Errors without a code keep their text; from the sync worker they come back as `Sync`.
++    let e = Error::from(DbError::CorruptedData("wallet data: unexpected end of data".into()));
++    assert_eq!((e.code(), e.details()), (None, vec![]));
++    assert_eq!(e.to_string(), "Memory client error: Corrupted Data: wallet data: unexpected end of data");
++    assert_eq!(e.message(), e.to_string());
++    let e = Error::from(DbError::UnsupportedFormat(None));
++    assert_eq!(
++        e.to_string(),
++        "Memory client error: Unsupported wallet data format (version None); the wallet must be rebuilt and rescanned",
++        "the text Celari's openError reads"
++    );
++    let e = Error::Sync("Error while communicating with lightwalletd server: status: Unavailable".into());
++    let crossed = e.report().into_sync_error();
++    assert!(matches!(&crossed, Error::Sync(text) if *text == e.to_string()), "{crossed:?}");
++    assert_eq!(crossed.to_string(), format!("Syncing Error: {e}"), "as before: the pass's text inside Sync");
++    // A send refusal keeps its numbers across the worker too.
++    let e = Error::PcztExpired { expiry_height: 3_533_903, network_tip: 3_533_900 };
++    let crossed = e.report().into_sync_error();
++    assert_eq!(crossed.code(), Some("PcztExpired"));
++    assert_eq!(crossed.details(), vec![("expiry_height", 3_533_903), ("network_tip", 3_533_900)]);
++    assert_eq!(crossed.to_string(), e.to_string());
++}
++
++/// A pass that fails for another reason than the wallet's data has no code (a server that
++/// does not answer must not look like a wallet that needs a repair).
++#[tokio::test]
++async fn a_server_failure_has_no_code() {
++    let mock = MockLwd::new(mainnet::LAST).with_mainnet_data();
++    mock.0.lock().unwrap().unavailable.insert("GetLatestBlock");
++    let (wallet, _) = mainnet_wallet(&mock, None);
++    let e = wallet.sync().await.expect_err("the server does not answer");
++    assert!(matches!(e, Error::Sync(_)), "{e:?}");
++    assert_eq!(e.code(), None);
++    assert!(e.to_string().starts_with("Syncing Error: Error while communicating with lightwalletd server"), "{e}");
++}
+diff --git a/crates/webzjs-wallet/src/tests/history.rs b/crates/webzjs-wallet/src/tests/history.rs
+index bc4fecf..60ec71f 100644
+--- a/crates/webzjs-wallet/src/tests/history.rs
++++ b/crates/webzjs-wallet/src/tests/history.rs
+@@ -55,3 +55,44 @@ fn rescanned_send_is_not_an_internal_transfer() {
+         .iter()
+         .any(|e| e.tx_type() == TransactionType::Received && e.value() == 1_000_000));
+ }
++
++/// `bytes` (a wallet as `MemoryWalletDb::encode` writes it) with the value of the received
++/// note `note` set to `value`: the note's record holds its recipient followed by its value.
++pub(crate) fn with_note_value(bytes: &[u8], note: &zcash_client_backend::wallet::Note, value: u64) -> Vec<u8> {
++    use zcash_client_backend::wallet::Note;
++    let (recipient, old) = match note {
++        Note::Sapling(n) => (n.recipient().to_bytes().to_vec(), n.value().inner()),
++        Note::Orchard { note, .. } => (note.recipient().to_raw_address_bytes().to_vec(), note.value().inner()),
++    };
++    let record = |v: u64| [&recipient[..], &v.to_le_bytes()[..]].concat();
++    super::address_check::replace_once(bytes, &record(old), &record(value))
++}
++
++/// Audit 2026-11-14, M8: a wallet that an older build synced against a malicious server may
++/// hold a received note above the money supply. It still opens, and its history must not
++/// panic on that note (before: `Note::value()` panicked, a wasm trap on every history read):
++/// the note is left out, as the balances leave it out, and the rest of the history stands.
++#[test]
++fn history_leaves_out_a_note_above_max_money() {
++    let network = ironwood_network(None);
++    let (mut st, account, usk, _, _) = seed_wallet(network);
++    receive_ironwood(&mut st, &usk, Zatoshis::const_from_u64(1_000_000));
++    receive_ironwood(&mut st, &usk, Zatoshis::const_from_u64(500_000));
++    let honest = extract_transaction_history(st.wallet(), *account, None, 100, 0).unwrap();
++    assert_eq!(honest.entries().len(), 2);
++
++    // The 500,000 note as a server could have made it: more than every coin there will be.
++    let poisoned = st.wallet().received_notes().iter().find(|n| n.value() == Some(Zatoshis::const_from_u64(500_000))).unwrap().clone();
++    let mut bytes = vec![];
++    st.wallet().encode(&mut bytes).unwrap();
++    for value in [u64::MAX, zcash_protocol::value::MAX_MONEY + 1] {
++        let db = zcash_client_memory::MemoryWalletDb::decode_new(&with_note_value(&bytes, poisoned.note(), value), network, crate::PRUNING_DEPTH)
++            .expect("a wallet holding such a note still opens");
++        assert!(db.received_notes().iter().any(|n| n.value().is_none()), "the note is there, above MAX_MONEY");
++        let history = extract_transaction_history(&db, *account, None, 100, 0).expect("the history does not panic");
++        let entries: Vec<_> = history.entries().iter().map(|e| (e.txid(), e.tx_type(), e.value())).collect();
++        assert_eq!(entries.len(), 1, "{entries:?}");
++        assert_eq!((entries[0].1, entries[0].2), (TransactionType::Received, 1_000_000));
++        assert_ne!(entries[0].0, poisoned.txid().to_string(), "the impossible note's transaction is not listed");
++    }
++}
+diff --git a/crates/webzjs-wallet/src/tests/mod.rs b/crates/webzjs-wallet/src/tests/mod.rs
+index 4f99a69..905ac77 100644
+--- a/crates/webzjs-wallet/src/tests/mod.rs
++++ b/crates/webzjs-wallet/src/tests/mod.rs
+@@ -13,3 +13,6 @@ mod sync_pass;
+ mod data_requests;
+ mod addresses;
+ mod nu7_pipeline;
++mod error_codes;
++mod repair;
++mod address_check;
+diff --git a/crates/webzjs-wallet/src/tests/repair.rs b/crates/webzjs-wallet/src/tests/repair.rs
+new file mode 100644
+index 0000000..8042781
+--- /dev/null
++++ b/crates/webzjs-wallet/src/tests/repair.rs
+@@ -0,0 +1,182 @@
++//! Audit 2026-11-14, REPAIR-JS: `Wallet::reset_for_rescan`, the repair rescan the app offers
++//! for `TreeConflict` and `ValueOutOfRange`. It changes the wallet database only, asks the
++//! server nothing, refuses while anything else holds the database, and the next pass against
++//! an honest server leaves the wallet as one that never met the problem.
++
++use std::sync::{Arc, Mutex};
++
++use zcash_client_memory::{MemoryWalletDb, RescanReset};
++use zcash_protocol::consensus::BlockHeight;
++
++use super::boundary::mainnet_wallet;
++use super::error_codes::{plant_impossible_utxos, poison_sapling_root, MainnetWallet};
++use super::mock_lwd::{mainnet, MockLwd};
++use super::sync_pass::wallet_state;
++use crate::error::Error;
++use webzjs_common::Network;
++
++/// A wallet synced over the captured blocks against the honest mock: what a repaired wallet
++/// must come back to.
++async fn honest_wallet() -> MainnetWallet {
++    let mock = MockLwd::new(mainnet::LAST).with_mainnet_data();
++    let (wallet, _) = mainnet_wallet(&mock, None);
++    wallet.sync().await.unwrap();
++    wallet
++}
++
++fn nothing_dropped(from: u32) -> RescanReset {
++    RescanReset {
++        rescan_from: BlockHeight::from_u32(from),
++        dropped_notes: 0,
++        dropped_transparent_outputs: 0,
++        dropped_transactions: 0,
++    }
++}
++
++/// A synced wallet, reset and synced again against the same server, is the wallet it was:
++/// same summary, scan ranges, chain tip, blocks and tree roots. The reset itself asks the
++/// server nothing and leaves no summary until the next pass.
++#[tokio::test]
++async fn reset_for_rescan_then_sync_gives_the_same_wallet() {
++    let mock = MockLwd::new(mainnet::LAST).with_mainnet_data();
++    let (wallet, _) = mainnet_wallet(&mock, None);
++    wallet.sync().await.unwrap();
++    let before = wallet_state(&wallet).await;
++    let summary = format!("{:?}", wallet.get_wallet_summary().await.unwrap().expect("a summary once synced"));
++    let calls = mock.calls().len();
++
++    let reset = wallet.reset_for_rescan().expect("nothing holds the database");
++    assert_eq!(reset, nothing_dropped(mainnet::FIRST), "from the wallet birthday; an honest wallet loses nothing");
++    assert_eq!(mock.calls().len(), calls, "the reset does not sync, and asks the server nothing");
++    assert!(wallet.get_wallet_summary().await.unwrap().is_none(), "no summary until the next pass");
++    let p = wallet.sync_progress();
++    assert_eq!(
++        (p.unscanned_blocks, p.wallet_tip, p.running),
++        (mainnet::LAST - mainnet::FIRST + 1, mainnet::LAST, false),
++        "every block from the birthday to the tip is queued again, and the app can read that at once"
++    );
++
++    // What it leaves is an ordinary version 1 blob, which opens.
++    let bytes = wallet.db_to_bytes().await.unwrap();
++    assert_eq!(bytes[16..20], 1u32.to_le_bytes(), "serialization format version 1");
++    let reopened = MemoryWalletDb::decode_new(&bytes, Network::MainNetwork, crate::PRUNING_DEPTH).expect("the repaired blob decodes");
++    let mut again = vec![];
++    reopened.encode(&mut again).unwrap();
++    assert!(again == bytes);
++
++    wallet.sync().await.unwrap();
++    assert!(mock.calls().len() > calls, "the next pass does the scanning");
++    assert_eq!(format!("{:?}", wallet.get_wallet_summary().await.unwrap().unwrap()), summary);
++    let after = wallet_state(&wallet).await;
++    assert_eq!(after.0, before.0);
++    // Where both have a checkpoint, the tree roots are the same (the rescan may keep others).
++    for (a, b) in after.1.iter().zip(&before.1) {
++        for pool in 0..3 {
++            if let (Some(a), Some(b)) = (&a[pool], &b[pool]) {
++                assert_eq!(a, b);
++            }
++        }
++    }
++}
++
++/// The wallet stuck on a wrong subtree root (`sync_reports_a_tree_conflict_with_its_code`):
++/// after the reset the honest roots go in, and the pass leaves the wallet an honest one has.
++#[tokio::test]
++async fn repair_clears_a_tree_conflict() {
++    let mock = MockLwd::new(mainnet::LAST).with_mainnet_data();
++    let (wallet, _) = mainnet_wallet(&mock, None);
++    poison_sapling_root(&wallet, &mock).await;
++    let e = wallet.sync().await.expect_err("stuck");
++    assert_eq!(e.code(), Some("TreeConflict"), "{e}");
++
++    assert_eq!(wallet.reset_for_rescan().unwrap(), nothing_dropped(mainnet::FIRST));
++    wallet.sync().await.expect("the honest roots go into the emptied tree");
++    let honest = honest_wallet().await;
++    assert_eq!(wallet_state(&wallet).await.0, wallet_state(&honest).await.0);
++    assert!(
++        wallet.db_to_bytes().await.unwrap() == honest.db_to_bytes().await.unwrap(),
++        "byte for byte the wallet that never held the wrong root"
++    );
++}
++
++/// The wallet whose summary fails on impossible transparent outputs
++/// (`summary_of_impossible_utxos_reports_value_out_of_range`, reviewer R7): the reset drops
++/// them (only a server answer vouched for them), and after the next pass the summary is the
++/// honest wallet's again. Without that the repair would end where it began.
++#[tokio::test]
++async fn repair_clears_a_value_out_of_range() {
++    let mock = MockLwd::new(mainnet::LAST).with_mainnet_data();
++    let (wallet, account) = mainnet_wallet(&mock, None);
++    wallet.sync().await.unwrap();
++    plant_impossible_utxos(&wallet, account).await;
++    let e = wallet.get_wallet_summary().await.expect_err("above MAX_MONEY");
++    assert_eq!(e.code(), Some("ValueOutOfRange"), "{e}");
++
++    let reset = wallet.reset_for_rescan().unwrap();
++    assert_eq!(
++        reset,
++        RescanReset { dropped_transparent_outputs: 2, dropped_transactions: 2, ..nothing_dropped(mainnet::FIRST) },
++        "the two outputs, and the two transactions they were the only trace of"
++    );
++    assert!(wallet.get_wallet_summary().await.unwrap().is_none(), "no summary, and no error, until the next pass");
++    wallet.sync().await.unwrap();
++    let honest = honest_wallet().await;
++    assert_eq!(
++        format!("{:?}", wallet.get_wallet_summary().await.unwrap().expect("a summary again")),
++        format!("{:?}", honest.get_wallet_summary().await.unwrap().unwrap())
++    );
++}
++
++/// The reset never waits for the database: while a reader, a writer or a sync pass holds it,
++/// it is refused with code `WalletBusy` and changes nothing.
++#[tokio::test]
++async fn reset_for_rescan_is_refused_while_the_database_is_held() {
++    let mock = MockLwd::new(mainnet::LAST).with_mainnet_data();
++    let (wallet, _) = mainnet_wallet(&mock, None);
++    wallet.sync().await.unwrap();
++    let before = wallet.db_to_bytes().await.unwrap();
++
++    // A payment being stored (`pczt_send`) and an account import hold it for writing; a save
++    // (`db_to_bytes`) for reading.
++    let guard = wallet.db.write().await;
++    let e = wallet.reset_for_rescan().expect_err("held for writing");
++    assert!(matches!(e, Error::WalletBusy), "{e:?}");
++    assert_eq!(e.code(), Some("WalletBusy"));
++    drop(guard);
++    let guard = wallet.db.read().await;
++    assert!(matches!(wallet.reset_for_rescan(), Err(Error::WalletBusy)), "held for reading");
++    drop(guard);
++    assert!(wallet.db_to_bytes().await.unwrap() == before, "a refused reset changes nothing");
++
++    // During a pass: asked at each of its batch downloads, when the pass holds the database.
++    let refusals = Arc::new(Mutex::new(vec![]));
++    {
++        let (wallet, refusals) = (wallet.clone(), refusals.clone());
++        mock.on_block_range(move || refusals.lock().unwrap().push(wallet.reset_for_rescan().map_err(|e| e.code())));
++    }
++    // Something to scan: the wallet learns of no new block otherwise.
++    assert_eq!(wallet.reset_for_rescan().unwrap(), nothing_dropped(mainnet::FIRST));
++    wallet.sync().await.unwrap();
++    let refusals = refusals.lock().unwrap().clone();
++    assert!(!refusals.is_empty(), "the pass downloaded batches");
++    assert!(refusals.iter().all(|r| *r == Err(Some("WalletBusy"))), "{refusals:?}");
++    assert!(wallet.db_to_bytes().await.unwrap() == before, "the pass was not disturbed: the wallet it was");
++}
++
++/// A wallet without an account has nothing to rescan from: an error, and no change.
++#[tokio::test]
++async fn reset_for_rescan_needs_an_account() {
++    let mock = MockLwd::new(mainnet::LAST);
++    let wallet: MainnetWallet = crate::Wallet::new(
++        MemoryWalletDb::new(Network::MainNetwork, crate::PRUNING_DEPTH),
++        mock.clone(),
++        Network::MainNetwork,
++        zcash_client_backend::data_api::wallet::ConfirmationsPolicy::MIN,
++    )
++    .unwrap();
++    let before = wallet.db_to_bytes().await.unwrap();
++    let e = wallet.reset_for_rescan().expect_err("no account");
++    assert_eq!(e.code(), None, "{e}");
++    assert!(wallet.db_to_bytes().await.unwrap() == before);
++    assert_eq!(mock.calls().len(), 0);
++}
+diff --git a/crates/webzjs-wallet/src/tests/sync_pass.rs b/crates/webzjs-wallet/src/tests/sync_pass.rs
+index a374003..e235086 100644
+--- a/crates/webzjs-wallet/src/tests/sync_pass.rs
++++ b/crates/webzjs-wallet/src/tests/sync_pass.rs
+@@ -263,7 +263,7 @@ async fn batches_follow_the_bytes_of_the_blocks() {
+ /// What a wallet synced over the captured blocks knows, apart from where its trees have
+ /// checkpoints: summary, scan ranges, chain tip, blocks, transactions, each tree's last leaf
+ /// (as text), and each tree's root at every height, `None` where it has no checkpoint.
+-async fn wallet_state(
++pub(crate) async fn wallet_state(
+     w: &crate::Wallet<zcash_client_memory::MemoryWalletDb<webzjs_common::Network>, MockLwd>,
+ ) -> (String, Vec<[Option<String>; 3]>) {
+     use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
+diff --git a/crates/webzjs-wallet/src/wallet.rs b/crates/webzjs-wallet/src/wallet.rs
+index e10b755..87ca114 100644
+--- a/crates/webzjs-wallet/src/wallet.rs
++++ b/crates/webzjs-wallet/src/wallet.rs
+@@ -39,7 +39,7 @@ use zcash_client_backend::data_api::wallet::{
+ };
+ use zcash_client_backend::data_api::CoinbaseFilter;
+ use zcash_client_backend::data_api::{
+-    Account, AccountBirthday, AccountPurpose, InputSource, WalletRead, WalletSummary, WalletWrite,
++    Account, AccountBirthday, AccountPurpose, AddressSource, InputSource, WalletRead, WalletSummary, WalletWrite,
+ };
+ use zcash_client_backend::data_api::{WalletCommitmentTrees, Zip32Derivation};
+ use zcash_client_backend::fees::standard::MultiOutputChangeStrategy;
+@@ -50,8 +50,8 @@ use zcash_client_backend::proto::service::{
+ };
+ use zcash_client_backend::wallet::OvkPolicy;
+ use zcash_client_backend::zip321::{Payment, TransactionRequest};
+-use zcash_client_memory::{MemBlockCache, MemoryWalletDb};
+-use zcash_keys::address::UnifiedAddress;
++use zcash_client_memory::{MemBlockCache, MemoryWalletDb, RescanReset};
++use zcash_keys::address::{Address, UnifiedAddress};
+ use zcash_keys::keys::{
+     ReceiverRequirement, UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedIncomingViewingKey,
+     UnifiedSpendingKey,
+@@ -70,6 +70,7 @@ use zcash_protocol::memo::MemoBytes;
+ use zcash_protocol::value::Zatoshis;
+ use zip32;
+ use zip32::fingerprint::SeedFingerprint;
++use zip32::DiversifierIndex;
+ 
+ /// The most blocks per download-and-scan batch of a sync pass. A batch is also bounded by the
+ /// bytes of its compact blocks (`pass_budget::BatchBytes`): 10,000 blocks of today's ~1.5 kB, a
+@@ -169,6 +170,49 @@ impl<P: Parameters, T> Wallet<MemoryWalletDb<P>, T> {
+         debug_assert_eq!(bytes.len(), size.0, "the wallet changed under its read lock");
+         Ok(bytes)
+     }
++
++    /// The repair rescan (`MemoryWalletDb::reset_for_rescan`; audit 2026-11-14, REPAIR-JS): the
++    /// wallet forgets what it learned from the chain (trees, scanned blocks, the mined state of
++    /// its transactions, amounts no valid chain holds) and queues every block from its birthday
++    /// to its chain tip for scanning; accounts, addresses, notes with their memos and the
++    /// wallet's own sends stay. For the app to offer when `sync` or `get_wallet_summary` fail
++    /// with code `TreeConflict` or `ValueOutOfRange`, and only ever on the user's word: it is a
++    /// full rescan. All or nothing.
++    ///
++    /// It does not sync and asks the server nothing: the next `sync` does the scanning. Until
++    /// that pass, `get_wallet_summary` is `None`, as for a wallet that has not synced yet.
++    ///
++    /// Refused with `Error::WalletBusy` (nothing changed) while anything else holds the wallet
++    /// database: a sync pass, a payment being built or stored, a save. It never waits, so it
++    /// cannot run in the middle of a pass or between a payment's storing and its broadcast.
++    pub fn reset_for_rescan(&self) -> Result<RescanReset, Error> {
++        let mut db = self.db.try_write().map_err(|_| Error::WalletBusy)?;
++        Ok(db.reset_for_rescan()?)
++    }
++
++    /// Every account of the wallet with its unified full viewing key, encoded for the wallet's
++    /// network, by account id (audit 2026-11-14, M1: the app compares them with the key of the secret
++    /// its vault opened, and refuses a database that holds another wallet's account).
++    ///
++    /// Reads only the account table: it answers for a database that has never synced, asks the
++    /// server nothing, and does not fail on what a saved database holds: an account always has
++    /// its viewing key, and saving the database (`MemoryWalletDb::encode`) encodes the same
++    /// keys the same way, so a key that could not be encoded here was never saved. The list is
++    /// empty only for a database without an account, which no `create_account*` call leaves
++    /// behind.
++    pub async fn account_ufvks(&self) -> Result<Vec<(u32, String)>, Error> {
++        let db = self.db.read().await;
++        let mut accounts = db
++            .get_unified_full_viewing_keys()?
++            .into_iter()
++            .map(|(id, ufvk)| match ufvk.encode(&self.network) {
++                Ok(encoded) => Ok((*id, encoded)),
++                Err(e) => Err(Error::Generic(format!("the viewing key of account {id:?} has no encoding: {e}"))),
++            })
++            .collect::<Result<Vec<(u32, String)>, Error>>()?;
++        accounts.sort();
++        Ok(accounts)
++    }
+ }
+ 
+ /// A writer that only counts the bytes written to it.
+@@ -523,7 +567,13 @@ where
+         } else {
+             UnifiedAddressRequest::ALLOW_ALL
+         };
+-        Ok(db.get_last_generated_address_matching(account_id, request)?)
++        let Some(address) = db.get_last_generated_address_matching(account_id, request)? else {
++            return Ok(None);
++        };
++        // The address is a row of the database, which is only as trustworthy as whoever wrote
++        // it: handed out only if the account's key derives it (audit 2026-11-14, M1).
++        check_stored_address(&*db, account_id, &account, &address)?;
++        Ok(Some(address))
+     }
+ 
+     /// A fresh unified address with shielded receivers only (Orchard, which also receives
+@@ -537,9 +587,15 @@ where
+             .get_account(account_id)?
+             .ok_or_else(|| Error::Generic(format!("account {account_id:?} not found")))?;
+         let request = shielded_only_request(&account.uivk())?;
+-        db.get_next_available_address(account_id, request)?
+-            .map(|(address, _)| address)
+-            .ok_or_else(|| Error::Generic(format!("account {account_id:?} not found")))
++        let (address, index) = db
++            .get_next_available_address(account_id, request)?
++            .ok_or_else(|| Error::Generic(format!("account {account_id:?} not found")))?;
++        // Derived just now, from the account's key; checked like a stored one all the same, so
++        // that no address reaches the app unchecked (audit 2026-11-14, M1).
++        if !derives_address(&viewing_key(&account), index, &address) {
++            return Err(Error::AddressMismatch { account: format!("{account_id:?}") });
++        }
++        Ok(address)
+     }
+ 
+     /// Before building a transaction: syncs when the wallet's view of the chain tip is too
+@@ -1075,6 +1131,69 @@ where
+     .map_err(|e| Error::PcztSend(format!("Failed to extract and store transaction from PCZT: {:?}", e)))
+ }
+ 
++/// The incoming viewing key the addresses of `account` are checked against: that of its full
++/// viewing key (the key the app compares with the wallet's secret), which every account of the
++/// memory backend has.
++fn viewing_key<A: Account>(account: &A) -> UnifiedIncomingViewingKey {
++    account.ufvk().map_or_else(|| account.uivk(), |ufvk| ufvk.to_unified_incoming_viewing_key())
++}
++
++/// Whether `address` is the unified address `uivk` derives at diversifier index `index` (for
++/// its transparent receiver: at that child index of the external chain) with the receivers
++/// `address` has. An address with a receiver or metadata item this build does not know is
++/// never one: the wallet derives none.
++pub fn derives_address(uivk: &UnifiedIncomingViewingKey, index: DiversifierIndex, address: &UnifiedAddress) -> bool {
++    let req = |has: bool| if has { ReceiverRequirement::Require } else { ReceiverRequirement::Omit };
++    let request = match (address.has_orchard(), address.has_sapling(), address.has_transparent()) {
++        (false, false, false) => return false,
++        // (`custom` refuses a request without a shielded receiver.)
++        (false, false, true) => UnifiedAddressRequest::TRANSPARENT_ONLY,
++        (orchard, sapling, transparent) => match UnifiedAddressRequest::custom(req(orchard), req(sapling), req(transparent)) {
++            Ok(request) => request,
++            Err(_) => return false,
++        },
++    };
++    uivk.address(index, request).is_ok_and(|derived| derived == *address)
++}
++
++/// Checks an address read from the wallet database before it is handed out (audit 2026-11-14,
++/// M1, "planted address rows"): the database is sealed with a key a script in the page could
++/// use while the wallet was open, so one whose address rows were replaced still opens, with the
++/// right account and viewing key, and Receive would show the other party's address.
++/// `address` must be recorded for the account (`list_addresses`) at a diversifier index at
++/// which the account's viewing key derives exactly it; otherwise `Error::AddressMismatch`.
++///
++/// Every address this wallet records is derived from the account's key at the index it is
++/// recorded at (`get_next_available_address`, `get_address_for_index`, the gap addresses and
++/// the default address of a new account), whichever receivers it was asked for, so one a
++/// build of this wallet stored always passes.
++fn check_stored_address<W: WalletRead>(
++    db: &W,
++    account_id: W::AccountId,
++    account: &W::Account,
++    address: &UnifiedAddress,
++) -> Result<(), Error>
++where
++    W::AccountId: Copy + Debug,
++    Error: From<W::Error>,
++{
++    let uivk = viewing_key(account);
++    let recorded = Address::Unified(Box::new(address.clone()));
++    let derived = db.list_addresses(account_id)?.iter().any(|info| {
++        info.address() == &recorded
++            && match info.source() {
++                AddressSource::Derived { diversifier_index, .. } => derives_address(&uivk, diversifier_index, address),
++                #[allow(unreachable_patterns)]
++                _ => false,
++            }
++    });
++    if derived {
++        Ok(())
++    } else {
++        Err(Error::AddressMismatch { account: format!("{account_id:?}") })
++    }
++}
++
+ /// The request for an address with every shielded receiver the key has (Orchard, which
+ /// Ironwood shares, and Sapling) and no transparent receiver.
+ pub fn shielded_only_request(uivk: &UnifiedIncomingViewingKey) -> Result<UnifiedAddressRequest, Error> {

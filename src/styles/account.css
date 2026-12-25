@@ -972,6 +972,10 @@ button.option-button::after {
   line-height: 1.5;
 }
 
+.lock-reason .link {
+  margin-left: 4px;
+}
+
 .lock-reason .icon {
   flex: none;
   width: 16px;

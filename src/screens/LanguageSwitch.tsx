@@ -1,6 +1,6 @@
 import { Icon } from '../components/icons';
 import { useI18n, type Lang } from '../i18n';
-import { useController, useWallet } from '../state/wallet';
+import { useController } from '../state/wallet';
 
 // English first: it is the primary language.
 const LANGS: { code: Lang; label: string }[] = [
@@ -12,7 +12,6 @@ const LANGS: { code: Lang; label: string }[] = [
 export function LanguageSwitch({ withIcon = false }: { withIcon?: boolean }) {
   const { lang, t } = useI18n();
   const controller = useController();
-  const { settings } = useWallet();
   return (
     <div className="lang-switch" role="group" aria-label={t('settings.language')}>
       {withIcon && <Icon name="globe" className="lang-globe" />}
@@ -24,7 +23,7 @@ export function LanguageSwitch({ withIcon = false }: { withIcon?: boolean }) {
           lang={l.code}
           className={l.code === lang ? 'chip active' : 'chip'}
           aria-pressed={l.code === lang}
-          onClick={() => void controller.saveSettings({ ...settings, lang: l.code })}
+          onClick={() => void controller.saveSettings({ lang: l.code })}
         >
           {l.label}
         </button>

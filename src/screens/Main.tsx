@@ -4,12 +4,15 @@ import { BrandLockup } from '../components/Brand';
 import { Icon, type IconName } from '../components/icons';
 import { Notice } from '../components/ui';
 import { useI18n, type MessageKey } from '../i18n';
+import { hostOf, serverAfterReload } from '../lib/serverUrl';
 import { syncLabel, syncView, type SyncView } from '../lib/syncView';
+import { vaultV2Since } from '../lib/vaultNotice';
 import { useController, useWallet } from '../state/wallet';
 import { History } from './History';
 import { Home } from './Home';
 import { NetworkBanner, useNetworkView } from './NetworkBanner';
 import { Receive } from './Receive';
+import { RepairNotice } from './Repair';
 import { Send } from './Send';
 import { Settings } from './Settings';
 import { Shield } from './Shield';
@@ -80,10 +83,13 @@ function SyncPill() {
 }
 
 export function Main() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const controller = useController();
   // Leaving the screen mid-spend would hide its outcome, so navigation waits for it.
-  const { spending, upgradeRescan, sync, settings } = useWallet();
+  const { spending, upgradeRescan, sync, settings, engineServer, reloadPending, dataProblem, repairOffer, serverRefused, vaultUpgradedFromV1, meta } =
+    useWallet();
+  // Another tab stored another server since this page started its engine (audit 2026-11-14, L5).
+  const nextServer = serverAfterReload(engineServer, settings.serverUrl);
   const network = useNetworkView();
   const [tab, setTab] = useState<Tab>('home');
   // Shield opens from Balance or from Send: that tab stays marked, and Back and Close return to it.
@@ -181,6 +187,56 @@ export function Main() {
             <p data-testid="sync-stalled">{t('sync.stalled')}</p>
             <button type="button" className="secondary" onClick={() => controller.restartEngine()}>
               {t('engine.reload')}
+            </button>
+          </Notice>
+        )}
+        {/* Reload asked for during a payment waits for it (audit 2026-11-14, L9). */}
+        {reloadPending && (
+          <Notice tone="info">
+            <p data-testid="reload-pending" role="status">
+              {t('engine.reloadPending')}
+            </p>
+          </Notice>
+        )}
+        {/* The stored server is not the one in use until a reload; the reload waits for a payment (restartEngine). */}
+        {nextServer !== null && engineServer !== null && !reloadPending && sync.status !== 'stopped' && (
+          <Notice tone="info">
+            <p data-testid="server-pending">
+              {t('settings.serverPending', { next: hostOf(nextServer), current: hostOf(engineServer) })}
+            </p>
+            <button type="button" className="secondary" onClick={() => controller.restartEngine()}>
+              {t('engine.reload')}
+            </button>
+          </Notice>
+        )}
+        {/* The server's answer was refused and nothing of it stored: another server, not a repair. */}
+        {serverRefused && (
+          <Notice tone="warn">
+            <p data-testid="server-refused" role="status">
+              {t('sync.serverDataRefused')}
+            </p>
+            <button type="button" className="secondary" onClick={() => setTab('settings')}>
+              {t('repair.openSettings')}
+            </button>
+          </Notice>
+        )}
+        {/* Balances unavailable; nothing is saved meanwhile (audit 2026-11-14, M3). With an engine
+            that can repair, the repair offer below says it, and what can be done about it. */}
+        {dataProblem?.reason === 'summary' && !repairOffer && (
+          <Notice tone="warn">
+            <p data-testid="data-problem">{t('data.summaryProblem')}</p>
+          </Notice>
+        )}
+        {/* Only for a wallet whose data needs it, and only an offer (audit 2026-11-14, REPAIR). */}
+        <RepairNotice onOpenSettings={() => setTab('settings')} />
+        {/* Once, on the unlock that upgraded a version 1 vault (audit 2026-11-14, M1.3). */}
+        {vaultUpgradedFromV1 && (
+          <Notice tone="warn">
+            <p data-testid="vault-v1-notice">
+              {t(meta?.kind === 'view' ? 'upgrade.vaultV1View' : 'upgrade.vaultV1', { date: vaultV2Since(lang) })}
+            </p>
+            <button type="button" className="secondary" onClick={() => controller.dismissVaultNotice()}>
+              {t('upgrade.vaultV1Dismiss')}
             </button>
           </Notice>
         )}

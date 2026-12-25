@@ -1,0 +1,577 @@
+The transaction history names the recipients of the wallet's payments (the app's earlier payments to the same address)
+
+Applies on top of 0008-audit-2026-11-m2-conflict.patch. Only webzjs-wallet changes; no dependency
+is added (engine/webzjs.Cargo.lock is unchanged), and nothing in engine/ changes: the history
+reads what the wallet database already stores (`sent_notes`: the `to_address` of each output a
+transaction of the account sent). The stored wallet is not touched.
+
+On the Send confirm step the app lists the wallet's own earlier payments to the address it is
+about to pay, and the core refuses the payment if that list changed between display and broadcast
+(`src/lib/earlierPayments.ts`; the app's cover for what the M2 conflict rule leaves open). It
+compares addresses, and the history had none.
+
+- `TransactionHistoryEntry` gains `recipients` (a list of strings, through serde like every
+  field of an entry; Rust: `TransactionHistoryEntry::recipients()`): for a `Sent` entry the
+  recorded address of each output outside the account (change and other outputs back to the
+  account are not recipients; an output to another account of the wallet is), each once, in byte
+  order, at most `RECIPIENTS_MAX` = 16, the app's `RECIPIENT_TAGS_MAX` (a payment the app builds
+  has one; beyond 16 the rest are not reported, and that entry matches none of them). An empty
+  list for every `Received` or `Shielded` entry, and for a payment whose outputs the wallet does
+  not know (seen in a compact block only).
+- Collected in the pass `extract_transaction_history` already makes over the account's sent
+  outputs, borrowed from the database, and copied for the entries that report them: no further
+  pass. No address is logged; it goes only where the history goes (`get_transaction_history`).
+  No wasm-bindgen getter is added: JavaScript reads the plain objects of `transactions`.
+
+What the string is. For a payment this wallet built, the encoding of the address it was paid to
+(`Recipient::External`, from the payment request; a PCZT carries it as its `user_address` text,
+decoded and encoded again): the address as given, lower-case for unified and Sapling addresses,
+a unified address's receivers in the order given. That is the app's form of the address the send
+form handed `pczt_create` (`recipientKey`) for unified addresses with any receivers, Sapling
+addresses, and transparent P2PKH and P2SH addresses. A unified or Sapling address in capitals,
+which the app's address check accepts, is not parsed by `ZcashAddress::try_from_encoded`: the
+payment is refused before anything is built, so nothing is recorded (an existing limit, not
+changed here). For a payment a wallet restored from its seed recovers with its outgoing viewing
+key (after `GetTransaction`, history enhancement on), zcash_client_backend records the receiver
+the output went to, as an address: a unified address of that Orchard receiver alone, a Sapling
+address, a transparent address. That is the address paid only where it had one receiver; a
+payment to a unified address with more receivers, or to one whose Sapling receiver was used,
+does not match its address after a restore. A repair (`reset_for_rescan`) keeps the sent outputs
+and so the addresses paid. Without enhancement a restored wallet has no recipient for its past
+payments.
+
+Tests: `tests/recipients.rs`. Through `pczt_create`, `Wallet::pczt_prove` and `pczt_send`:
+unified addresses of an Orchard receiver, of Orchard, Sapling and P2PKH receivers, and of a
+Sapling receiver, and a Sapling address, each recorded exactly as given (`boundary::sign` is
+`sign_and_prove`'s signing half, so that the glue's own prover proves the Sapling outputs).
+Through the transaction builder: P2PKH and P2SH addresses as given (this harness's database runs
+on regtest parameters and its `Wallet` on mainnet's, and the database refuses a mainnet
+transparent recipient when it stores a PCZT payment; in the app both are mainnet's); one payment
+to 19 addresses, one of them twice (each once, byte order, the first 16); a shielding (none);
+capitals not parsed. A wallet restored from the seed: none from compact blocks, then the
+receivers above once the payments are fetched; a repair keeps the addresses paid.
+
+diff --git a/crates/webzjs-wallet/src/bindgen/transaction_history.rs b/crates/webzjs-wallet/src/bindgen/transaction_history.rs
+index 785b5da..52060c9 100644
+--- a/crates/webzjs-wallet/src/bindgen/transaction_history.rs
++++ b/crates/webzjs-wallet/src/bindgen/transaction_history.rs
+@@ -60,8 +60,30 @@ pub struct TransactionHistoryEntry {
+     timestamp: Option<u64>,
+     /// Pool type: "sapling", "orchard", "ironwood", "transparent", or "mixed"
+     pool: String,
++    /// For a `Sent` entry: the addresses the wallet recorded for the transaction's outputs
++    /// outside the account (the `to_address` of its sent outputs; change and other outputs back
++    /// to the account are not among them), each once, in byte order, at most
++    /// [`RECIPIENTS_MAX`]. Empty for every other entry, and for a payment whose outputs the
++    /// wallet does not know (seen only in a compact block, not fetched in full).
++    ///
++    /// The string is the one the wallet stored. For a payment this wallet built, it is the
++    /// encoding of the address the payment was made to (`ZcashAddress::encode`: the address as
++    /// given, lower-case for unified and Sapling addresses, the receivers of a unified address
++    /// in the order given). For an output the wallet recovered with its outgoing viewing key (a
++    /// wallet restored from its seed, after `GetTransaction`), it is the receiver the output
++    /// went to, as an address: a unified address of that Orchard receiver alone, a Sapling
++    /// address, or a transparent address (zcash_client_backend's `external_address`); that is
++    /// the paid address again only if it was such an address in the first place.
++    ///
++    /// Reported where the history already goes (`get_transaction_history`), and nowhere else.
++    recipients: Vec<String>,
+ }
+ 
++/// The most recipient addresses one history entry reports
++/// ([`TransactionHistoryEntry::recipients`]); the app keeps no more
++/// (`src/lib/earlierPayments.ts`, `RECIPIENT_TAGS_MAX`). A payment the app builds has one.
++pub const RECIPIENTS_MAX: usize = 16;
++
+ #[wasm_bindgen]
+ impl TransactionHistoryEntry {
+     #[wasm_bindgen(getter)]
+@@ -115,6 +137,15 @@ impl TransactionHistoryEntry {
+     }
+ }
+ 
++impl TransactionHistoryEntry {
++    /// The entry's `recipients` field, for Rust callers. JavaScript reads it, as every field of
++    /// an entry, from the plain objects `TransactionHistoryResponse::transactions` hands over
++    /// (serde); it has no wasm-bindgen getter.
++    pub fn recipients(&self) -> Vec<String> {
++        self.recipients.clone()
++    }
++}
++
+ /// Response containing paginated transaction history
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ #[wasm_bindgen(inspectable)]
+@@ -151,7 +182,7 @@ impl TransactionHistoryResponse {
+ 
+ /// What one transaction did to one account, accumulated from the wallet's tables.
+ #[derive(Debug, Default)]
+-struct TxAccumulator {
++struct TxAccumulator<'a> {
+     /// Value of the account's outputs (shielded notes and transparent outputs) created by
+     /// the transaction.
+     received_value: u64,
+@@ -164,6 +195,8 @@ struct TxAccumulator {
+     external_sent_value: u64,
+     /// Whether any recorded output goes outside the account.
+     has_external_recipient: bool,
++    /// The recorded addresses of those outputs, borrowed from the wallet's `sent_notes`.
++    recipients: BTreeSet<&'a str>,
+     memos: Vec<String>,
+     pools: BTreeSet<&'static str>,
+ }
+@@ -190,7 +223,7 @@ fn push_text_memo(memos: &mut Vec<String>, memo: Option<&MemoBytes>) {
+ ///
+ /// `full_data_known`: the wallet holds the complete transaction, so every output it could
+ /// recover (its own, and outgoing ones through the OVK) is recorded. `fee`: the fee, if known.
+-fn classify(acc: &TxAccumulator, full_data_known: bool, fee: Option<u64>) -> (TransactionType, i64) {
++fn classify(acc: &TxAccumulator<'_>, full_data_known: bool, fee: Option<u64>) -> (TransactionType, i64) {
+     let net = acc.received_value as i64 - acc.spent_value as i64;
+     if acc.spent_value == 0 {
+         return (TransactionType::Received, net);
+@@ -239,6 +272,10 @@ fn classify(acc: &TxAccumulator, full_data_known: bool, fee: Option<u64>) -> (Tr
+ ///
+ /// `pool` names the pools the account's side of the transaction touched ("sapling",
+ /// "orchard", "ironwood", "transparent"), or "mixed" if more than one.
++///
++/// `recipients` ([`TransactionHistoryEntry::recipients`]) comes from the same pass over the
++/// account's sent outputs that finds what went outside the account: no further pass, and no
++/// address is copied for an entry that does not report it.
+ pub fn extract_transaction_history<P: Parameters>(
+     db: &MemoryWalletDb<P>,
+     account_id: u32,
+@@ -296,6 +333,9 @@ pub fn extract_transaction_history<P: Parameters>(
+             entry.has_external_recipient = true;
+             entry.external_sent_value = entry.external_sent_value.saturating_add(sent.value().into_u64());
+             entry.pools.insert(pool_name(id.pool()));
++            if let Some(address) = sent.to_address() {
++                entry.recipients.insert(address);
++            }
+         }
+         push_text_memo(&mut entry.memos, sent.memo());
+     }
+@@ -318,6 +358,10 @@ pub fn extract_transaction_history<P: Parameters>(
+             // transfer of its change (review finding R0).
+             let full_data_known = tx.is_some_and(|t| t.raw().is_some());
+             let (tx_type, value) = classify(&acc, full_data_known, fee);
++            let recipients = match tx_type {
++                TransactionType::Sent => acc.recipients.iter().take(RECIPIENTS_MAX).map(|a| a.to_string()).collect(),
++                TransactionType::Received | TransactionType::Shielded => vec![],
++            };
+ 
+             let block_height = mined_height.map(u32::from);
+             let confirmations = match (block_height, chain_tip_height) {
+@@ -364,6 +408,7 @@ pub fn extract_transaction_history<P: Parameters>(
+                 memo,
+                 timestamp,
+                 pool,
++                recipients,
+             }
+         })
+         .collect();
+diff --git a/crates/webzjs-wallet/src/tests/boundary.rs b/crates/webzjs-wallet/src/tests/boundary.rs
+index e20deca..deac62f 100644
+--- a/crates/webzjs-wallet/src/tests/boundary.rs
++++ b/crates/webzjs-wallet/src/tests/boundary.rs
+@@ -401,6 +401,24 @@ async fn pczt_create_syncs_when_the_wallet_has_not_scanned_its_tip() {
+ /// Signs every spend of the account's own notes in `pczt` (as webzjs-keys' `pczt_sign`) and
+ /// makes its Orchard and Ironwood proofs (as `Wallet::pczt_prove`).
+ pub(crate) fn sign_and_prove(pczt: pczt::Pczt, usk: &zcash_keys::keys::UnifiedSpendingKey) -> pczt::Pczt {
++    let pczt = sign(pczt, usk);
++    let mut rng = secure_rng().unwrap();
++    let branch = *pczt.global().consensus_branch_id();
++    let pk = orchard::circuit::ProvingKey::build(orchard_circuit_version(branch).unwrap());
++    let mut prover = pczt::roles::prover::Prover::new(pczt);
++    if prover.requires_orchard_proof() {
++        prover = prover.create_orchard_proof(&mut rng, &pk).unwrap();
++    }
++    if prover.requires_ironwood_proof() {
++        prover = prover.create_ironwood_proof(&mut rng, &pk).unwrap();
++    }
++    assert!(!prover.requires_sapling_proofs());
++    prover.finish()
++}
++
++/// The signing half of [`sign_and_prove`]: the account's Orchard and Ironwood spends signed
++/// with `usk`, nothing proven (for `Wallet::pczt_prove`, which proves Sapling outputs too).
++pub(crate) fn sign(pczt: pczt::Pczt, usk: &zcash_keys::keys::UnifiedSpendingKey) -> pczt::Pczt {
+     let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
+     // The account's own spends carry a ZIP 32 derivation (dummy spends do not, and the IO
+     // finalizer signed them), found as webzjs-keys' `pczt_sign` finds them.
+@@ -435,18 +453,7 @@ pub(crate) fn sign_and_prove(pczt: pczt::Pczt, usk: &zcash_keys::keys::UnifiedSp
+     for i in own_ironwood {
+         signer.sign_ironwood(&mut rng, i, &ask).unwrap();
+     }
+-    let pczt = signer.finish();
+-    let branch = *pczt.global().consensus_branch_id();
+-    let pk = orchard::circuit::ProvingKey::build(orchard_circuit_version(branch).unwrap());
+-    let mut prover = pczt::roles::prover::Prover::new(pczt);
+-    if prover.requires_orchard_proof() {
+-        prover = prover.create_orchard_proof(&mut rng, &pk).unwrap();
+-    }
+-    if prover.requires_ironwood_proof() {
+-        prover = prover.create_ironwood_proof(&mut rng, &pk).unwrap();
+-    }
+-    assert!(!prover.requires_sapling_proofs());
+-    prover.finish()
++    signer.finish()
+ }
+ 
+ /// End to end with a real PCZT: built (and signed, proven) for the block before NU7, sent once
+diff --git a/crates/webzjs-wallet/src/tests/mod.rs b/crates/webzjs-wallet/src/tests/mod.rs
+index bfc0c7a..6d46138 100644
+--- a/crates/webzjs-wallet/src/tests/mod.rs
++++ b/crates/webzjs-wallet/src/tests/mod.rs
+@@ -18,3 +18,4 @@ mod repair;
+ mod address_check;
+ mod expiry;
+ mod earlier_sends;
++mod recipients;
+diff --git a/crates/webzjs-wallet/src/tests/recipients.rs b/crates/webzjs-wallet/src/tests/recipients.rs
+new file mode 100644
+index 0000000..89613bb
+--- /dev/null
++++ b/crates/webzjs-wallet/src/tests/recipients.rs
+@@ -0,0 +1,342 @@
++//! The recipients of the wallet's payments in its history (`TransactionHistoryEntry::recipients`),
++//! which the app compares with the address of a new payment to show the earlier payments to the
++//! same address on the confirm step (`src/lib/earlierPayments.ts`: `recipientKey`, the address as
++//! the send form gives it, lower-case where the encoding is bech32 or bech32m).
++//!
++//! A payment reports the address it was given, for every kind of address the app pays: through
++//! `pczt_create`, `pczt_prove` and `pczt_send` for unified and Sapling addresses; through the
++//! transaction builder for transparent addresses, which this harness cannot send through
++//! `pczt_send` (its wallet database runs on regtest parameters and its `Wallet` on mainnet's, and
++//! the database refuses a mainnet transparent recipient when it stores the payment; in the app
++//! both are mainnet's). Both paths record `Recipient::External`'s address, the address of the
++//! payment request; a PCZT carries it as its `user_address` text, decoded and encoded again. A
++//! wallet restored from its seed reports, once it has fetched a payment in full, the receiver the
++//! payment went to, as an address: the address paid only where that was an address of one
++//! receiver.
++
++use std::collections::HashMap;
++use std::convert::Infallible;
++
++use transparent::address::TransparentAddress;
++use webzjs_common::Network;
++use zcash_address::ZcashAddress;
++use zcash_client_backend::data_api::testing::{orchard::OrchardPoolTester, pool::ShieldedPoolTester, sapling::SaplingPoolTester};
++use zcash_client_backend::data_api::wallet::{input_selection::GreedyInputSelector, ConfirmationsPolicy};
++use zcash_client_backend::data_api::{WalletRead, WalletWrite};
++use zcash_client_backend::proto::service::RawTransaction;
++use zcash_client_backend::wallet::OvkPolicy;
++use zcash_client_backend::zip321::{Payment, TransactionRequest};
++use zcash_keys::address::{Address, UnifiedAddress};
++use zcash_keys::keys::UnifiedSpendingKey;
++use zcash_primitives::transaction::TxId;
++use zcash_protocol::consensus::{BlockHeight, Parameters};
++use zcash_protocol::value::Zatoshis;
++
++use super::boundary::sign;
++use super::expiry::funded;
++use super::fixtures::*;
++use super::history::entry;
++use super::nu7_pipeline::unmined;
++use crate::bindgen::transaction_history::{extract_transaction_history, TransactionType, RECIPIENTS_MAX};
++use crate::data_requests::{serve_transaction_data_requests, TxDataSource, MAX_REQUESTS_PER_PASS};
++
++fn orchard_receiver() -> orchard::Address {
++    OrchardPoolTester::sk_to_fvk(&OrchardPoolTester::sk(&[0xf5; 32])).address_at(0u32, zip32::Scope::External)
++}
++
++fn sapling_receiver() -> sapling::PaymentAddress {
++    SaplingPoolTester::sk(&[0xf6; 32]).default_address().1
++}
++
++const P2PKH: TransparentAddress = TransparentAddress::PublicKeyHash([0x33; 20]);
++
++/// A unified address of these receivers, encoded for `params`.
++fn unified<P: Parameters>(
++    params: &P,
++    orchard: Option<orchard::Address>,
++    sapling: Option<sapling::PaymentAddress>,
++    transparent: Option<TransparentAddress>,
++) -> String {
++    UnifiedAddress::from_receivers(orchard, sapling, transparent, None, None).expect("a shielded receiver").encode(params)
++}
++
++/// The addresses the app can pay, encoded for `params`, by name.
++fn addresses<P: Parameters>(params: &P) -> Vec<(&'static str, String)> {
++    vec![
++        ("unified, Orchard", unified(params, Some(orchard_receiver()), None, None)),
++        ("unified, Orchard Sapling P2PKH", unified(params, Some(orchard_receiver()), Some(sapling_receiver()), Some(P2PKH))),
++        ("unified, Sapling", unified(params, None, Some(sapling_receiver()), None)),
++        ("Sapling", Address::Sapling(Box::new(sapling_receiver())).encode(params)),
++        ("transparent P2PKH", Address::Transparent(P2PKH).encode(params)),
++        ("transparent P2SH", Address::Transparent(TransparentAddress::ScriptHash([0x44; 20])).encode(params)),
++    ]
++}
++
++/// Pays 100,000 zatoshis to `typed` (the text the app hands `pczt_create`, parsed as the binding
++/// parses it) from a wallet with two Ironwood notes, through `pczt_create`, signing,
++/// `pczt_prove` and `pczt_send`; returns the history entry's type and recipients.
++async fn pay_through_pczt(typed: &str) -> (TransactionType, Vec<String>) {
++    let (c, _mock, wallet, _clock) = funded(0);
++    let before = unmined(&wallet).await;
++    let to = ZcashAddress::try_from_encoded(typed).unwrap_or_else(|e| panic!("{typed}: {e}"));
++    let pczt = wallet.pczt_create(c.account, to, 100_000, None).await.unwrap_or_else(|e| panic!("{typed}: pczt_create: {e:?}"));
++    let proven = wallet.pczt_prove(sign(pczt, &c.usk), None).await.unwrap_or_else(|e| panic!("{typed}: pczt_prove: {e:?}"));
++    wallet.pczt_send(proven).await.unwrap_or_else(|e| panic!("{typed}: pczt_send: {e:?}"));
++    let txid = unmined(&wallet).await.into_iter().find(|t| !before.contains(t)).expect("the payment is stored");
++    let db = wallet.db.read().await;
++    let tip = db.chain_height().unwrap().map(u32::from);
++    let history = extract_transaction_history(&*db, *c.account, tip, 100, 0).unwrap();
++    let e = history.entries().iter().find(|e| e.txid() == txid.to_string()).expect("its history entry");
++    (e.tx_type(), e.recipients())
++}
++
++/// The app's form of an address (`recipientKey`): lower-case for the bech32 and bech32m
++/// encodings (unified, Sapling), a transparent (base58: t1, t3, tm, t2) address as it is.
++fn app_key(typed: &str) -> String {
++    let typed = typed.trim();
++    if ["t1", "t3", "tm", "t2"].iter().any(|p| typed.starts_with(p)) {
++        typed.to_string()
++    } else {
++        typed.to_lowercase()
++    }
++}
++
++async fn assert_reports(name: &str, typed: &str) {
++    let (tx_type, recipients) = pay_through_pczt(typed).await;
++    assert_eq!(tx_type, TransactionType::Sent, "{name}");
++    assert_eq!(recipients, vec![app_key(typed)], "{name}: the address the payment was made to, and not its change");
++}
++
++#[tokio::test]
++async fn a_payment_to_a_unified_address_with_an_orchard_receiver_reports_it() {
++    let addresses = addresses(&Network::MainNetwork);
++    let (name, typed) = &addresses[0];
++    assert!(typed.starts_with("u1"));
++    assert_reports(name, typed).await;
++}
++
++/// The receivers are kept in the order given (zcash_address decodes and encodes a unified
++/// address preserving its items): the address paid, not one rebuilt from the receiver used.
++#[tokio::test]
++async fn a_payment_to_a_unified_address_with_every_receiver_reports_it() {
++    let addresses = addresses(&Network::MainNetwork);
++    let (name, typed) = &addresses[1];
++    assert_reports(name, typed).await;
++}
++
++#[tokio::test]
++async fn a_payment_to_a_unified_address_with_a_sapling_receiver_reports_it() {
++    let addresses = addresses(&Network::MainNetwork);
++    let (name, typed) = &addresses[2];
++    assert_reports(name, typed).await;
++}
++
++#[tokio::test]
++async fn a_payment_to_a_sapling_address_reports_it() {
++    let addresses = addresses(&Network::MainNetwork);
++    let (name, typed) = &addresses[3];
++    assert!(typed.starts_with("zs1"));
++    assert_reports(name, typed).await;
++}
++
++/// A transparent address, through the transaction builder (see the module comment): recorded as
++/// given (base58, where case matters, and which the app compares as it is).
++#[test]
++fn a_payment_to_a_transparent_address_reports_it_as_given() {
++    let (mut st, account, usk, _, _) = seed_wallet(ironwood_network(None));
++    receive_ironwood(&mut st, &usk, Zatoshis::const_from_u64(10_000_000));
++    let params = st.network().clone();
++    for (name, typed) in &addresses(&params)[4..] {
++        assert!(typed.starts_with("tm") || typed.starts_with("t2"), "{name}: {typed}");
++        let (txid, _) = pay_to(&mut st, account, &usk, vec![(typed.clone(), 100_000)]);
++        let e = entry(&st, account, txid);
++        assert_eq!(e.tx_type(), TransactionType::Sent, "{name}");
++        assert_eq!(e.recipients(), vec![app_key(typed)], "{name}");
++    }
++}
++
++/// An address typed in capitals (a QR code's alphanumeric mode), which the app's address check
++/// accepts and hands `pczt_create` as typed: the binding's parser (`ZcashAddress::try_from_encoded`)
++/// refuses a unified or Sapling address in capitals, so no such payment is built and none is
++/// recorded. (Were it parsed, the wallet would record the lower-case encoding, the app's form.)
++#[test]
++fn an_address_in_capitals_is_not_parsed_so_never_recorded() {
++    for (name, typed) in &addresses(&Network::MainNetwork)[..4] {
++        assert!(ZcashAddress::try_from_encoded(typed).is_ok(), "{name}");
++        let parsed = ZcashAddress::try_from_encoded(&typed.to_uppercase());
++        assert!(parsed.is_err(), "{name}: {parsed:?}");
++    }
++}
++
++/// Pays `to` from the fixture wallet through the transaction builder (as `pay_outside`), mines
++/// it in the next block and scans it; returns its txid and height.
++fn pay_to(st: &mut St, account: zcash_client_memory::AccountId, usk: &UnifiedSpendingKey, payments: Vec<(String, u64)>) -> (TxId, BlockHeight) {
++    let payments = payments
++        .into_iter()
++        .map(|(to, zats)| Payment::without_memo(ZcashAddress::try_from_encoded(&to).unwrap(), Zatoshis::const_from_u64(zats)))
++        .collect();
++    let request = TransactionRequest::new(payments).unwrap();
++    let proposal = st
++        .propose_transfer(account, &GreedyInputSelector::new(), &webzjs_change_strategy(), request, ConfirmationsPolicy::MIN)
++        .unwrap();
++    let txid = *st.create_proposed_transactions::<Infallible, _, Infallible, _>(usk, OvkPolicy::Sender, &proposal).unwrap().first();
++    let (h, _) = st.generate_next_block_including(txid);
++    st.scan_cached_blocks(h, 1);
++    (txid, h)
++}
++
++/// Transactions by txid, as a lightwalletd that has them answers `GetTransaction`.
++#[derive(Default)]
++struct Fetched(HashMap<TxId, RawTransaction>);
++
++impl TxDataSource for Fetched {
++    async fn get_transaction(&mut self, txid: TxId) -> Result<Option<RawTransaction>, tonic::Status> {
++        Ok(self.0.get(&txid).cloned())
++    }
++    async fn get_taddress_txids(&mut self, _: String, _: BlockHeight, _: BlockHeight) -> Result<Vec<RawTransaction>, tonic::Status> {
++        Ok(vec![])
++    }
++}
++
++/// What a wallet that made the payments shows, what a repair keeps, and what a wallet restored
++/// from the same seed shows. The repair (`reset_for_rescan`) keeps the sent outputs, so the
++/// addresses paid. The restored wallet first has the payments from compact blocks only: no
++/// recipient. Once it has fetched them in full (history enhancement, `GetTransaction`), it
++/// recovers each output with its outgoing viewing key and records the receiver the output went
++/// to, as an address (zcash_client_backend `external_address`): the address paid where that
++/// was an address of one receiver (a unified address of an Orchard receiver alone, a Sapling
++/// address, a transparent address); otherwise another address of the same recipient, which the
++/// app does not match with the one paid. (The fixture's network is regtest; the encodings
++/// differ from mainnet's in their prefixes only.)
++#[tokio::test]
++async fn a_restored_wallet_reports_the_receiver_each_payment_went_to() {
++    let (mut st, account, usk, seed, birthday) = seed_wallet(ironwood_network(None));
++    let params = st.network().clone();
++    let first = receive_ironwood(&mut st, &usk, Zatoshis::const_from_u64(100_000_000));
++    let addresses = addresses(&params);
++    let mut paid = vec![];
++    for (name, typed) in &addresses {
++        let (txid, _) = pay_to(&mut st, account, &usk, vec![(typed.clone(), 100_000)]);
++        assert_eq!(entry(&st, account, txid).recipients(), vec![typed.clone()], "{name}: the wallet that paid");
++        paid.push((name, typed, txid));
++    }
++    let last = st.wallet().chain_height().unwrap().unwrap();
++    let blocks = usize::try_from(u32::from(last) - u32::from(first) + 1).unwrap();
++    let mut source = Fetched::default();
++    for (_, _, txid) in &paid {
++        let tx = st.wallet().get_transaction(*txid).unwrap().unwrap();
++        let mut data = vec![];
++        tx.write(&mut data).unwrap();
++        let height = st.wallet().get_tx_height(*txid).unwrap().unwrap();
++        source.0.insert(*txid, RawTransaction { data, height: u64::from(u32::from(height)) });
++    }
++
++    // A repair keeps the sent outputs: the same addresses after its rescan.
++    let reset = st.wallet_mut().reset_for_rescan().unwrap();
++    st.scan_cached_blocks(reset.rescan_from, usize::try_from(u32::from(last) - u32::from(reset.rescan_from) + 1).unwrap());
++    for (name, typed, txid) in &paid {
++        assert_eq!(entry(&st, account, *txid).recipients(), vec![(*typed).clone()], "{name}: after a repair");
++    }
++
++    // Restored from the seed: compact blocks only, then the payments fetched in full.
++    st.reset();
++    let (account, _) = st.wallet_mut().create_account("a", &seed, &birthday, None).unwrap();
++    st.scan_cached_blocks(first, blocks);
++    for (name, _, txid) in &paid {
++        let e = entry(&st, account, *txid);
++        assert_eq!(e.tx_type(), TransactionType::Sent, "{name}");
++        assert!(e.recipients().is_empty(), "{name}: compact blocks name no recipient: {:?}", e.recipients());
++    }
++    let report = serve_transaction_data_requests(&params, st.wallet_mut(), &mut source, MAX_REQUESTS_PER_PASS).await;
++    assert_eq!(report.failed, 0, "{report:?}");
++
++    let orchard_alone = unified(&params, Some(orchard_receiver()), None, None);
++    let sapling_alone = Address::Sapling(Box::new(sapling_receiver())).encode(&params);
++    let recovered: Vec<(&str, Vec<String>)> = paid.iter().map(|(name, _, txid)| (**name, entry(&st, account, *txid).recipients())).collect();
++    assert_eq!(
++        recovered,
++        vec![
++            ("unified, Orchard", vec![orchard_alone.clone()]),
++            ("unified, Orchard Sapling P2PKH", vec![orchard_alone]),
++            ("unified, Sapling", vec![sapling_alone.clone()]),
++            ("Sapling", vec![sapling_alone]),
++            ("transparent P2PKH", vec![addresses[4].1.clone()]),
++            ("transparent P2SH", vec![addresses[5].1.clone()]),
++        ]
++    );
++    // So the address paid comes back for these, and not for the other two.
++    for ((name, typed, _), (_, now)) in paid.iter().zip(&recovered) {
++        let same = now == &vec![(*typed).clone()];
++        assert_eq!(same, !name.starts_with("unified, Orchard Sapling") && **name != "unified, Sapling", "{name}");
++    }
++    // The receipt names no recipient.
++    let tip = st.wallet().chain_height().unwrap().map(u32::from);
++    let history = extract_transaction_history(st.wallet(), *account, tip, 100, 0).unwrap();
++    let receipts: Vec<_> = history.entries().iter().filter(|e| e.tx_type() == TransactionType::Received).collect();
++    assert!(!receipts.is_empty());
++    assert!(receipts.iter().all(|e| e.recipients().is_empty()));
++}
++
++/// One transaction paying many addresses: each address once, in byte order, at most
++/// `RECIPIENTS_MAX` (the rest are not reported, and the app finds that payment for none of
++/// them); outputs back to the account (change) are not recipients.
++#[test]
++fn a_payment_to_many_addresses_reports_each_once_and_at_most_the_cap() {
++    let (mut st, account, usk, _, _) = seed_wallet(ironwood_network(None));
++    receive_ironwood(&mut st, &usk, Zatoshis::const_from_u64(100_000_000));
++    let params = st.network().clone();
++    let mut addresses: Vec<String> =
++        (1..=RECIPIENTS_MAX as u8 + 3).map(|i| Address::Transparent(TransparentAddress::PublicKeyHash([i; 20])).encode(&params)).collect();
++    addresses.sort();
++    // Every address once, and the first of them in byte order twice.
++    let mut payments: Vec<(String, u64)> = addresses.iter().zip(1u64..).map(|(a, i)| (a.clone(), 10_000 + i)).collect();
++    payments.push((addresses[0].clone(), 20_000));
++    let (txid, _) = pay_to(&mut st, account, &usk, payments);
++    let e = entry(&st, account, txid);
++    assert_eq!(e.tx_type(), TransactionType::Sent);
++    assert_eq!(e.recipients(), addresses[..RECIPIENTS_MAX].to_vec(), "each once, in byte order, the first RECIPIENTS_MAX");
++}
++
++/// A shielding pays only the account: no recipient.
++#[test]
++fn a_shielding_reports_no_recipient() {
++    use transparent::bundle::{OutPoint, TxOut};
++    use transparent::keys::TransparentKeyScope;
++    use zcash_client_backend::wallet::WalletTransparentOutput;
++    use zcash_keys::keys::UnifiedAddressRequest;
++
++    let (mut st, account, usk, _, _) = seed_wallet(ironwood_network(None));
++    receive_ironwood(&mut st, &usk, Zatoshis::const_from_u64(1_000_000));
++    let taddr = *st
++        .wallet()
++        .get_last_generated_address_matching(account, UnifiedAddressRequest::AllAvailableKeys)
++        .unwrap()
++        .unwrap()
++        .transparent()
++        .unwrap();
++    let utxo = WalletTransparentOutput::from_parts(
++        OutPoint::new([0x11; 32], 0),
++        TxOut::new(Zatoshis::const_from_u64(500_000), taddr.script().into()),
++        Some(st.latest_cached_block().unwrap().height()),
++        Some(account),
++        Some(TransparentKeyScope::EXTERNAL),
++        None,
++    )
++    .unwrap();
++    st.wallet_mut().put_received_transparent_utxo(&utxo).unwrap();
++    let shielding = *st
++        .shield_transparent_funds(
++            &GreedyInputSelector::new(),
++            &webzjs_change_strategy(),
++            Zatoshis::const_from_u64(10_000),
++            &usk,
++            &[taddr],
++            account,
++            ConfirmationsPolicy::MIN,
++        )
++        .expect("shielded")
++        .first();
++    let e = entry(&st, account, shielding);
++    assert_eq!(e.tx_type(), TransactionType::Shielded);
++    assert!(e.recipients().is_empty(), "{:?}", e.recipients());
++}

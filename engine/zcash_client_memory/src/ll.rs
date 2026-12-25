@@ -1,4 +1,4 @@
-//! zcash_client_backend 0.25's low-level wallet traits (`data_api::ll`), and
+//! zcash_client_backend 0.26's low-level wallet traits (`data_api::ll`), and
 //! `AddressStore` for transparent gap-limit address generation.
 //!
 //! `WalletWrite::put_blocks` and `store_decrypted_tx` delegate to
@@ -16,7 +16,7 @@ use zcash_client_backend::{
         ORCHARD_SHARD_HEIGHT, SAPLING_SHARD_HEIGHT, TransactionStatus,
         ll::{
             LowLevelWalletRead, LowLevelWalletWrite, ReceivedSaplingOutput,
-            ReceivedShieldedOutput,
+            PutBlockMetaError, ReceivedShieldedOutput,
         },
         scanning::{ScanPriority, ScanRange},
         wallet::TargetHeight,
@@ -44,7 +44,6 @@ use {
     ::transparent::{
         address::TransparentAddress,
         bundle::OutPoint,
-        keys::{NonHardenedChildIndex, TransparentKeyScope},
     },
     zcash_client_backend::{
         data_api::{DecryptedTransaction, ll::wallet::generate_transparent_gap_addresses},
@@ -55,17 +54,28 @@ use {
         keys::{
             ReceiverRequirement::{Allow, Require},
             UnifiedAddressRequest,
-            transparent::gap_limits::{AddressStore, GapLimits},
+            transparent::{
+                gap_limits::{AddressStore, GapLimits, ReconcileOutcome},
+                window::{SETTLEMENT_DEPTH, Window},
+            },
         },
+        address::TransparentReceiver,
     },
+    zcash_address::unified::PqP2shReceiver,
+    zcash_primitives::transaction::coinbase::is_coinbase,
+    std::num::NonZeroU32,
 };
 
+#[cfg(feature = "transparent-inputs")]
+use crate::outpoint::OutPointExt as _;
+#[cfg(feature = "transparent-inputs")]
+use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
 use crate::{
     Account, AccountId, MemoryWalletBlock, MemoryWalletDb, Nullifier, PRUNING_DEPTH,
     error::Error,
     types::{
         data_requests::TxQueryType,
-        notes::{NewReceivedNote, SentOutput, SentOutputId},
+        notes::{NewReceivedNote, SentOutput, SentOutputId, note_raw_value},
     },
 };
 
@@ -95,10 +105,23 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         if !self.tx_table.contains(&tx_ref) {
             return Err(Error::TransactionNotFound(tx_ref));
         }
+        let note = output.to_wallet_note();
+        // A note above MAX_MONEY exists on no valid chain: only a malicious server can hand
+        // one over (a compact block's or a raw transaction's note decrypts to any value).
+        // zcash_client_backend's `Note::value()` panics on it, which traps the wasm, so it is
+        // refused before anything is written; both callers (put_blocks, store_decrypted_tx)
+        // run inside `transactionally` and call this before upstream reads the note's value,
+        // so the sync pass stores nothing and fails with code ServerDataRefused (audit
+        // 2026-11-14, M8). Not ValueOutOfRange: the stored wallet is untouched, and the app
+        // must not offer a repair for what a server merely sent.
+        if Zatoshis::from_u64(note_raw_value(&note)).is_err() {
+            return Err(Error::ServerDataRefused(format!(
+                "the server sent a {pool:?} note above MAX_MONEY in transaction {tx_ref}; nothing of it was stored"
+            )));
+        }
         if let Some(spending_tx) = spent_in {
             self.ensure_tx_from_locator(spending_tx)?;
         }
-        let note = output.to_wallet_note();
         let output_index = u16::try_from(output.index())?;
         let address_id = self.ensure_note_address(
             account_id,
@@ -123,7 +146,35 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     }
 
     /// `mark_*_note_spent`.
+    ///
+    /// A spend seen in a scanned block overrides a mined status the server merely claimed for
+    /// another spender of the same note (audit 2026-11-14, INFO-mark_spent). Consensus allows
+    /// one mined spend of a nullifier, so when `tx_ref` was seen in a scanned block, every other
+    /// recorded spender that counts as mined without having been seen in one (a
+    /// `set_transaction_status(Mined)` answer: no block, or no index in it) is un-mined first,
+    /// as truncation would; its status request becomes active again, so the server can
+    /// re-assert it. Without this, the claim made every sync pass fail at the spend. Two
+    /// spenders both seen in scanned blocks remain an error.
     fn mark_shielded_spent(&mut self, nf: Nullifier, tx_ref: TxId) -> Result<bool, Error> {
+        let seen_in_block = |tx: &crate::TransactionEntry| tx.block().is_some() && tx.tx_index().is_some();
+        if self.tx_table.get(&tx_ref).is_some_and(seen_in_block) {
+            if let Some(note_id) = self.received_notes.by_nullifier(&nf).map(|rn| rn.note_id()) {
+                let claimed: Vec<TxId> = self
+                    .received_notes
+                    .spends_of(&note_id)
+                    .filter(|other| **other != tx_ref)
+                    .filter(|other| {
+                        self.tx_table
+                            .get(other)
+                            .is_some_and(|tx| tx.mined_height().is_some() && !seen_in_block(tx))
+                    })
+                    .copied()
+                    .collect();
+                for txid in claimed {
+                    self.tx_table.unmine(&txid);
+                }
+            }
+        }
         self.received_notes.mark_spent(&nf, tx_ref, &self.tx_table)
     }
 
@@ -169,7 +220,22 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             fallback_start_height
         };
         let range_min = range_min.map(|h| birthday_height.map_or(h, |b| std::cmp::max(b, h)));
-        let range_max = shard_end(*max_idx).map(|end| end + 1);
+        // The completing height is what the server reported for the subtree root. An honest
+        // root cannot complete above the server's chain tip, so the range ends at the wallet's
+        // tip + 1 at most: an inflated height would otherwise become a FoundNote range above
+        // the tip, which chain_tip_height() then reports as the tip (audit 2026-11-14, L19).
+        // Blocks the server mined since the last tip update are queued by the next one.
+        // Nor above the tip ceiling (audit 2026-11-14, M2, reviewer R4): a wallet saved with
+        // a tip above it, by a build without a ceiling, must not have that tip confirmed by a
+        // FoundNote range (the next chain tip update drops the unscanned queue above the
+        // ceiling).
+        let chain_tip = self.chain_tip_height();
+        let range_max = shard_end(*max_idx)
+            .map(|end| match chain_tip {
+                Some(tip) => (end + 1).min(tip + 1),
+                None => end + 1,
+            })
+            .map(|end| self.tip_ceiling.map_or(end, |ceiling| end.min(ceiling + 1)));
         Some(Range {
             start: range.start.min(range_min.unwrap_or(range.start)),
             end: range.end.max(range_max.unwrap_or(range.end)),
@@ -260,7 +326,10 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         match (t.confirmed_unmined_at_height(), t.expiry_height()) {
             (None, _) => true,
             (Some(_), Some(e)) if u32::from(e) == 0 => true,
-            (Some(c), Some(e)) => c < e,
+            // Seen unmined at or above its expiry height: over, unless the wallet built it
+            // and the expiry rule's wall-clock wait still runs (audit 2026-11-14, M2). The
+            // height it was seen unmined at is the server's tip, as inflatable as any.
+            (Some(c), Some(e)) => c < e || t.held_by_wall_clock(&self.params, self.wall_now()),
             (Some(c), None) => {
                 let delta = default_tx_expiry_delta(BranchId::for_height(
                     &self.params,
@@ -282,7 +351,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         // Addresses that received an output of `txid`, or whose output `txid` spends.
         let mut ids = BTreeSet::new();
         for o in self.transparent.iter() {
-            if *o.outpoint.txid() == txid || self.transparent.spends_of(&o.outpoint).any(|t| *t == txid)
+            if o.outpoint.txid() == txid || self.transparent.spends_of(&o.outpoint).any(|t| *t == txid)
             {
                 ids.insert(o.address_id);
             }
@@ -315,7 +384,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         }
         // The output is known to be spent, so its spend need not be searched for.
         self.transparent_spend_search_queue
-            .remove(outpoint.txid(), outpoint.n());
+            .remove(&outpoint.txid(), outpoint.n());
         if !known {
             // Remember the spend, so it can be linked when the output is discovered.
             self.transparent
@@ -361,6 +430,15 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
         }
     }
 
+    /// This backend stores no post-quantum receiver.
+    #[cfg(feature = "transparent-inputs")]
+    fn find_account_for_pq_p2sh_receiver(
+        &self,
+        _receiver: &PqP2shReceiver,
+    ) -> Result<Option<Self::AccountId>, Self::Error> {
+        Ok(None)
+    }
+
     #[cfg(feature = "transparent-inputs")]
     fn find_account_for_transparent_address(
         &self,
@@ -372,7 +450,7 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
             return Ok(Some((a.account_id, a.key_scope.as_transparent())));
         }
         for account in self.accounts.iter() {
-            use ::transparent::keys::IncomingViewingKey as _;
+            use ::zcash_keys::keys::transparent::IncomingViewingKey as _;
             use zcash_client_backend::data_api::Account as _;
             if let Some(ivk) = account.uivk().p2pkh() {
                 let (legacy, _) = ivk.default_address();
@@ -440,14 +518,14 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
         let Some(o) = self.transparent.get(outpoint) else {
             return Ok(None);
         };
-        let creating_tx = self.tx_table.get(outpoint.txid());
+        let creating_tx = self.tx_table.get(&outpoint.txid());
         if let Some(target_height) = target_height {
             let target_height = BlockHeight::from(target_height);
             // `get_wallet_transparent_output` with `:allow_unspendable` false: the creating
             // transaction is mined or unexpired, the output is unspent, and it is not a
             // likely-spent wallet-internal ephemeral output.
             let creating_ok = creating_tx
-                .is_some_and(|t| t.is_mined_or_unexpired_for(&self.params, target_height));
+                .is_some_and(|t| self.tx_mined_or_unexpired(t, target_height));
             if !creating_ok || self.is_utxo_spent(outpoint, target_height) {
                 return Ok(None);
             }
@@ -456,7 +534,7 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
             }
         }
         let funding_account = self
-            .funding_accounts_of(outpoint.txid())?
+            .funding_accounts_of(&outpoint.txid())?
             .into_iter()
             .next()
             .map(|(a, _)| a);
@@ -488,7 +566,7 @@ impl<P: consensus::Parameters> LowLevelWalletRead for MemoryWalletDb<P> {
         // unknown and whose data the wallet has.
         let mut spenders = BTreeSet::new();
         for o in self.transparent.iter() {
-            if *o.outpoint.txid() == tx_ref {
+            if o.outpoint.txid() == tx_ref {
                 spenders.extend(self.transparent.spends_of(&o.outpoint).copied());
             }
         }
@@ -558,8 +636,14 @@ impl<P: consensus::Parameters> LowLevelWalletWrite for MemoryWalletDb<P> {
         #[cfg(feature = "orchard")] orchard_action_count: u32,
         #[cfg(feature = "orchard")] ironwood_commitment_tree_size: u32,
         #[cfg(feature = "orchard")] ironwood_action_count: u32,
-    ) -> Result<(), Self::Error> {
-        // `put_block`: an upsert keyed by height.
+    ) -> Result<(), PutBlockMetaError<Self::Error>> {
+        // `put_block`: an upsert keyed by height, refused (with nothing stored) for a height the
+        // wallet holds with another hash.
+        if let Some(stored) = self.blocks.get(&block_height).map(|b| b.hash) {
+            if stored != block_hash {
+                return Err(PutBlockMetaError::HashMismatch { stored });
+            }
+        }
         self.blocks.insert(
             block_height,
             MemoryWalletBlock {
@@ -853,6 +937,13 @@ impl<P: consensus::Parameters> LowLevelWalletWrite for MemoryWalletDb<P> {
                     PoolType::TRANSPARENT,
                 )
             }
+            // Only a wallet that holds post-quantum receivers pays change to one.
+            #[cfg(feature = "transparent-inputs")]
+            Recipient::InternalPq { .. } => {
+                return Err(Error::Other(
+                    "post-quantum transparent change is not supported by this backend".into(),
+                ));
+            }
             Recipient::InternalShielded {
                 receiving_account,
                 external_address,
@@ -903,7 +994,7 @@ impl<P: consensus::Parameters> LowLevelWalletWrite for MemoryWalletDb<P> {
             .map(|(id, a)| (id, a.account_id, a.key_scope))
             .ok_or(Error::AddressNotRecognized(*output.recipient_address()))?;
 
-        let txid = *output.outpoint().txid();
+        let txid = output.outpoint().txid();
         let output_height = output.mined_height();
         let min_observed = output_height.map_or(observation_height, |h| h.min(observation_height));
         self.tx_table.upsert_for_transparent_output(
@@ -1030,13 +1121,29 @@ impl<P: consensus::Parameters> LowLevelWalletWrite for MemoryWalletDb<P> {
         Ok(())
     }
 
+    /// Not recorded: format 1 has no place for them. An address added to the wallet later is not
+    /// checked against transactions stored before it, as in every release so far; a rescan
+    /// finds them.
+    #[cfg(feature = "transparent-inputs")]
+    fn put_transparent_address_observations(
+        &mut self,
+        _tx_ref: Self::TxRef,
+        _observations: &[zcash_client_backend::wallet::TransparentAddressObservation],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     #[cfg(feature = "transparent-inputs")]
     fn queue_transparent_spend_detection(
         &mut self,
-        receiving_address: TransparentAddress,
+        receiver: TransparentReceiver,
         tx_ref: Self::TxRef,
         output_index: u32,
     ) -> Result<(), Self::Error> {
+        // Only legacy receivers are stored (no post-quantum ones, see `wallet_read.rs`).
+        let Some(receiving_address) = receiver.legacy().copied() else {
+            return Ok(());
+        };
         // ON CONFLICT DO NOTHING
         if !self
             .transparent_spend_search_queue
@@ -1056,8 +1163,8 @@ impl<P: consensus::Parameters> LowLevelWalletWrite for MemoryWalletDb<P> {
         d_tx: &DecryptedTransaction<Transaction, Self::AccountId>,
     ) -> Result<(), Self::Error> {
         if let Some(b) = d_tx.tx().transparent_bundle() {
-            if !b.is_coinbase() {
-                let prevouts: Vec<TxId> = b.vin.iter().map(|txin| *txin.prevout().txid()).collect();
+            if !is_coinbase(d_tx.tx()) {
+                let prevouts: Vec<TxId> = b.vin().iter().map(|txin| txin.prevout().txid()).collect();
                 self.queue_tx_retrieval(prevouts.into_iter(), Some(tx_ref))?;
             }
         }
@@ -1112,7 +1219,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         if !is_ephemeral {
             return Ok(true);
         }
-        let creating = *o.outpoint.txid();
+        let creating = o.outpoint.txid();
         let account_funded = self
             .received_notes
             .iter()
@@ -1134,31 +1241,55 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         })
     }
 
-    /// `find_gap_start`: the index after the first used index that is followed by at
-    /// least `gap_limit` unused indices (or by no used index at all); index 0 if no
-    /// address of the scope has been used. `None` once that index leaves the
-    /// non-hardened range.
-    pub(crate) fn gap_start(
+    /// The child indices of the scope whose addresses a mined transaction pays
+    /// (`used_child_indices`), mined at or below `max_height` if given.
+    fn used_child_indices(
         &self,
         account: AccountId,
         key_scope: KeyScope,
-        gap_limit: u32,
-    ) -> Option<NonHardenedChildIndex> {
+        max_height: Option<BlockHeight>,
+    ) -> BTreeSet<NonHardenedChildIndex> {
         let first_use = self.address_first_use_heights();
-        let used: BTreeSet<u32> = self
-            .addresses
+        self.addresses
             .for_account(account)
-            .filter(|(id, a)| a.key_scope == key_scope && first_use.contains_key(id))
-            .filter_map(|(_, a)| a.transparent_child_index.map(|i| i.index()))
-            .collect();
-        let mut iter = used.iter().peekable();
-        while let Some(i) = iter.next() {
-            match iter.peek() {
-                Some(next) if **next - *i - 1 < gap_limit => continue,
-                _ => return NonHardenedChildIndex::from_index(i + 1),
-            }
-        }
-        Some(NonHardenedChildIndex::ZERO)
+            .filter(|(id, a)| {
+                a.key_scope == key_scope
+                    && first_use
+                        .get(id)
+                        .is_some_and(|h| max_height.is_none_or(|max| *h <= max))
+            })
+            .filter_map(|(_, a)| a.transparent_child_index)
+            .collect()
+    }
+
+    /// `watch_window`: the indices watched for payments, after every index that received one.
+    pub(crate) fn watch_window_of(
+        &self,
+        account: AccountId,
+        key_scope: KeyScope,
+        size: NonZeroU32,
+    ) -> Option<Window<NonHardenedChildIndex>> {
+        Window::compute(&self.used_child_indices(account, key_scope, None), size)
+    }
+
+    /// `issue_window`: the indices addresses are handed out from. It moves only past payments
+    /// that are settled (ZIP 333, 100 confirmations), so a wallet restored from the seed watches
+    /// every index handed out here.
+    pub(crate) fn issue_window(
+        &self,
+        account: AccountId,
+        key_scope: KeyScope,
+        size: NonZeroU32,
+    ) -> Option<Window<NonHardenedChildIndex>> {
+        let settled_height = self
+            .chain_tip_height()
+            .and_then(|tip| (u32::from(tip) + 1).checked_sub(SETTLEMENT_DEPTH))
+            .map(BlockHeight::from_u32);
+        let settled = match settled_height {
+            Some(h) => self.used_child_indices(account, key_scope, Some(h)),
+            None => BTreeSet::new(),
+        };
+        Window::compute(&settled, size)
     }
 }
 
@@ -1167,13 +1298,24 @@ impl<P: consensus::Parameters> AddressStore for MemoryWalletDb<P> {
     type Error = Error;
     type AccountRef = AccountId;
 
-    fn find_gap_start(
+    fn watch_window(
         &self,
         account_ref: Self::AccountRef,
         key_scope: TransparentKeyScope,
-        gap_limit: u32,
-    ) -> Result<Option<NonHardenedChildIndex>, Self::Error> {
-        Ok(self.gap_start(account_ref, KeyScope::from_transparent(key_scope)?, gap_limit))
+        size: NonZeroU32,
+    ) -> Result<Option<Window<NonHardenedChildIndex>>, Self::Error> {
+        Ok(self.watch_window_of(account_ref, KeyScope::from_transparent(key_scope)?, size))
+    }
+
+    /// Nothing to reconcile: observations are not recorded (`put_transparent_address_
+    /// observations`).
+    fn reconcile_stored_addresses(
+        &mut self,
+        _account_id: Self::AccountRef,
+        _key_scope: TransparentKeyScope,
+        _added: &[(zcash_keys::address::Address, TransparentAddress, NonHardenedChildIndex)],
+    ) -> Result<ReconcileOutcome, Self::Error> {
+        Ok(ReconcileOutcome::Unchanged)
     }
 
     fn store_address_range(
@@ -1185,5 +1327,123 @@ impl<P: consensus::Parameters> AddressStore for MemoryWalletDb<P> {
         self.require_account(account_id)?;
         self.addresses
             .store_range(account_id, KeyScope::from_transparent(key_scope)?, list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use incrementalmerkletree::Hashable;
+    use secrecy::SecretVec;
+    use zcash_client_backend::data_api::{AccountBirthday, WalletWrite, chain::ChainState};
+    use zcash_protocol::consensus::Network;
+
+    use super::*;
+    use crate::{PRUNING_DEPTH, types::memory_wallet::SubtreeInfo};
+
+    const BIRTHDAY: u32 = 3_000_000;
+    const TIP: u32 = 3_000_100;
+    const SCANNED: u32 = 3_000_050;
+
+    /// A wallet whose chain tip is TIP, and whose Sapling subtree 0 a server reported as
+    /// completed far above it.
+    fn wallet_with_inflated_subtree_end() -> MemoryWalletDb<Network> {
+        let mut db = MemoryWalletDb::new(Network::MainNetwork, PRUNING_DEPTH as usize);
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from_u32(BIRTHDAY - 1), BlockHash([0; 32])),
+            None,
+        );
+        db.create_account("test", &SecretVec::new(vec![7u8; 32]), &birthday, None)
+            .unwrap();
+        db.update_chain_tip(BlockHeight::from_u32(TIP)).unwrap();
+        db.sapling.subtrees.insert(
+            0,
+            SubtreeInfo {
+                root: sapling::Node::empty_leaf(),
+                end_height: BlockHeight::from_u32(499_000_000),
+            },
+        );
+        db
+    }
+
+    /// Audit 2026-11-14, L19: a subtree's completing height comes from the server; the range
+    /// to scan for a note in it ends at the wallet's chain tip at most.
+    #[test]
+    fn extend_range_clips_to_chain_tip() {
+        let db = wallet_with_inflated_subtree_end();
+        let h = BlockHeight::from_u32(SCANNED);
+        let extended = db
+            .extend_range(
+                ShieldedPool::Sapling,
+                &(h..h + 1),
+                &BTreeSet::from([0]),
+                None,
+                db.wallet_birthday(),
+            )
+            .expect("an extended range");
+        assert!(extended.end <= BlockHeight::from_u32(TIP + 1), "{extended:?}");
+        assert!(extended.start <= h && extended.end >= h + 1, "the scanned range is never cut");
+    }
+
+    /// Audit 2026-11-14, L19: scanning a note in that subtree leaves the wallet's chain tip
+    /// where the last chain tip update put it.
+    #[test]
+    fn scan_complete_keeps_chain_tip() {
+        let mut db = wallet_with_inflated_subtree_end();
+        let h = BlockHeight::from_u32(SCANNED);
+        db.scan_complete(h..h + 1, &[(ShieldedPool::Sapling, Position::from(5))])
+            .unwrap();
+        assert_eq!(db.chain_tip_height(), Some(BlockHeight::from_u32(TIP)));
+    }
+
+    /// Audit 2026-11-14, M2 (reviewer R4): with a tip ceiling, a subtree whose completing
+    /// height the server reports far above it cannot lift the wallet's chain tip past the
+    /// ceiling when a note in it is scanned, whatever tip the wallet was saved with.
+    #[test]
+    fn subtree_completing_height_cannot_lift_tip_above_ceiling() {
+        const CEILING: u32 = TIP - 20;
+        let h = BlockHeight::from_u32;
+
+        // A tip update under the ceiling first, as in every pass: the tip is the ceiling, and
+        // the scan keeps it there.
+        let mut db = wallet_with_inflated_subtree_end();
+        db.set_tip_ceiling(Some(h(CEILING)));
+        db.update_chain_tip(h(499_000_000)).unwrap();
+        assert_eq!(db.chain_tip_height(), Some(h(CEILING)));
+        db.scan_complete(h(SCANNED)..h(SCANNED + 1), &[(ShieldedPool::Sapling, Position::from(5))])
+            .unwrap();
+        assert_eq!(db.chain_tip_height(), Some(h(CEILING)));
+
+        // A wallet saved with a tip above the ceiling (TIP, by a build without one) that scans
+        // before its next tip update: the extension ends at the ceiling, not at that tip.
+        let mut db = wallet_with_inflated_subtree_end();
+        db.set_tip_ceiling(Some(h(CEILING)));
+        let extended = db
+            .extend_range(
+                ShieldedPool::Sapling,
+                &(h(SCANNED)..h(SCANNED + 1)),
+                &BTreeSet::from([0]),
+                None,
+                db.wallet_birthday(),
+            )
+            .expect("an extended range");
+        assert_eq!(extended.end, h(CEILING + 1), "{extended:?}");
+        // The scanned range itself is never cut, also above the ceiling.
+        let above = h(CEILING + 5)..h(CEILING + 6);
+        let extended = db
+            .extend_range(ShieldedPool::Sapling, &above, &BTreeSet::from([0]), None, db.wallet_birthday())
+            .expect("an extended range");
+        assert_eq!(extended.end, above.end);
+        // Without a ceiling: the chain tip, as before (L19).
+        db.set_tip_ceiling(None);
+        let extended = db
+            .extend_range(
+                ShieldedPool::Sapling,
+                &(h(SCANNED)..h(SCANNED + 1)),
+                &BTreeSet::from([0]),
+                None,
+                db.wallet_birthday(),
+            )
+            .expect("an extended range");
+        assert_eq!(extended.end, h(TIP + 1));
     }
 }

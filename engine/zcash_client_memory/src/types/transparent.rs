@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use ::transparent::{
     address::TransparentAddress,
     bundle::{OutPoint, TxOut},
-    keys::TransparentKeyScope,
 };
+use zcash_keys::keys::transparent::TransparentKeyScope;
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::consensus::BlockHeight;
+use zcash_protocol::{consensus::BlockHeight, value::Zatoshis};
 
-use crate::{AccountId, types::address::AddressId};
+use crate::{AccountId, outpoint::OutPointExt as _, types::address::AddressId};
 
 /// A transparent output paying one of the wallet's addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub struct ReceivedTransparentOutput {
     pub(crate) address_id: AddressId,
     /// The key scope the address was derived at; `None` for an imported standalone address.
     pub(crate) key_scope: Option<TransparentKeyScope>,
-    pub(crate) txout: TxOut,
+    pub(crate) txout: TxOut<Zatoshis>,
     /// The greatest height at which the output was observed to be in the UTXO set as of
     /// the end of the block.
     pub(crate) max_observed_unspent_height: Option<BlockHeight>,
@@ -47,7 +47,7 @@ impl ReceivedTransparentOutput {
     pub fn key_scope(&self) -> Option<TransparentKeyScope> {
         self.key_scope
     }
-    pub fn txout(&self) -> &TxOut {
+    pub fn txout(&self) -> &TxOut<Zatoshis> {
         &self.txout
     }
     pub fn max_observed_unspent_height(&self) -> Option<BlockHeight> {
@@ -105,8 +105,8 @@ impl TransparentOutputs {
     }
 
     pub(crate) fn remove_tx(&mut self, txid: &TxId) {
-        self.outputs.retain(|op, _| op.txid() != txid);
-        self.spends.retain(|op, _| op.txid() != txid);
+        self.outputs.retain(|op, _| op.txid() != *txid);
+        self.spends.retain(|op, _| op.txid() != *txid);
         for txs in self.spends.values_mut() {
             txs.remove(txid);
         }

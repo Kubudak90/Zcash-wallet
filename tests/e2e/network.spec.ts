@@ -1,6 +1,6 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './helpers';
 
-import { OLD_ENGINE, PASSWORD, TIP, UA, createWallet, en, fakeEngine, nav, setKnobs } from './helpers';
+import { OLD_ENGINE, PASSWORD, TIP, UA, createWallet, en, fakeEngine, fillVerification, nav, setKnobs } from './helpers';
 
 // The network guard on the fake engine: by default it is the ported engine, on a
 // network under NU6.3 (Ironwood) rules, which it supports. OLD_ENGINE with
@@ -21,6 +21,17 @@ async function nextNetworkCheck(page: Page) {
   const checks = () => page.evaluate(() => (window as { __fakeEngine?: { networkChecks?: number } }).__fakeEngine?.networkChecks ?? 0);
   const before = await checks();
   await expect.poll(checks, { timeout: 45_000 }).toBeGreaterThan(before);
+}
+/**
+ * Locks and unlocks with new knobs: the page reloads, so the next boot's network check is the
+ * first one. Creating a wallet needs an answer to the network check (audit 2026-11-14, L6), so a
+ * wallet that should start without one is created first and reopened.
+ */
+async function reopenWith(page: Page, knobs: Parameters<typeof fakeEngine>[1]) {
+  await fakeEngine(page, knobs);
+  await page.getByRole('button', { name: 'Lock' }).click();
+  await page.getByLabel('Password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Unlock' }).click();
 }
 const disabled = (page: Page) => page.getByTestId('spend-disabled');
 const sendButton = (page: Page) => page.locator('form').getByRole('button', { name: 'Send', exact: true });
@@ -117,8 +128,8 @@ test('the network notices in Turkish', async ({ page }) => {
 });
 
 test('a server that does not answer the network check keeps spending off until it does', async ({ page }) => {
-  await fakeEngine(page, { networkUnreachable: true });
   await createWallet(page);
+  await reopenWith(page, { networkUnreachable: true });
   await expect(page.locator('.main')).toHaveAttribute('data-network', 'unverified');
   const unreachable = 'Celari could not check the network version. Sending and shielding stay disabled until it can.';
   await expect(banner(page)).toHaveText(unreachable);
@@ -221,11 +232,33 @@ test('once the engine is behind the network, a later "supported" answer does not
   await expect(page.getByLabel('Recipient address')).toHaveCount(0);
 });
 
+test('a new wallet is not created while the server does not answer the network check', async ({ page }) => {
+  // Its tip would be taken unchecked as the new wallet's birthday (audit 2026-11-14, L6).
+  await fakeEngine(page, { networkUnreachable: true });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Create a new wallet' }).click();
+  await page.getByRole('button', { name: 'Reveal words' }).click();
+  const words = await page.locator('[data-testid="seed-grid"] .seed-word').allTextContents();
+  await page.getByLabel('I wrote the words down in order').check();
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await fillVerification(page, words);
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.getByLabel('Password', { exact: true }).fill(PASSWORD);
+  await page.getByLabel('Password (again)').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Create wallet' }).click();
+  await expect(page.getByText('The server did not answer, so Celari cannot tell which block')).toBeVisible();
+  // Once it answers, the same screen creates the wallet.
+  await setKnobs(page, { networkUnreachable: false });
+  await page.getByRole('button', { name: 'Create wallet' }).click();
+  await expect(page.getByTestId('sync-status')).toHaveText(/^Up to date/, { timeout: 20_000 });
+});
+
 test('what the engine knows without a server stands before and without an answer', async ({ page }) => {
   // WebZjs knows on its own that NU6.2 and NU6.3 are active: no 'checking', and no
   // 'unverified' that would suggest spending may come back.
-  await fakeEngine(page, { ...OLD_ENGINE, localOutdated: true, holdNetworkCheck: true });
+  await fakeEngine(page, { ...OLD_ENGINE, localOutdated: true });
   await createWallet(page);
+  await reopenWith(page, { ...OLD_ENGINE, localOutdated: true, holdNetworkCheck: true });
   await expect(page.locator('.main')).toHaveAttribute('data-network', 'outdated');
   await expect(banner(page)).toContainText('Celari is behind the Zcash network');
   await expect(pill(page)).toHaveClass(/pill-warn/);
@@ -264,8 +297,8 @@ test('the Ironwood notes follow what the engine can see, not the network check',
 });
 
 test('the network notices are announced: their live region is there before they are', async ({ page }) => {
-  await fakeEngine(page, { holdNetworkCheck: true });
   await createWallet(page);
+  await reopenWith(page, { holdNetworkCheck: true });
   const live = page.locator('.network-live[role="status"]');
   await expect(live).toHaveCount(1);
   await expect(live).toBeEmpty();
@@ -277,8 +310,8 @@ test('the network notices are announced: their live region is there before they 
 });
 
 test('until the first network check answers, a spend waits', async ({ page }) => {
-  await fakeEngine(page, { holdNetworkCheck: true });
   await createWallet(page);
+  await reopenWith(page, { holdNetworkCheck: true });
   await expect(page.locator('.main')).toHaveAttribute('data-network', 'checking');
   await expect(banner(page)).toHaveCount(0);
   await review(page, '0.1');
