@@ -1,19 +1,48 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
-import type { Plugin } from 'vite';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { resolveConfig, type Plugin } from 'vite';
 
-import { CSP, HEADER_CSP, cspPlugin, pinnedEngine, vendorList } from '../../vite.security';
+import { FAKE_ENGINE_MARKER } from '../../src/engine/fake-marker';
+import {
+  CSP,
+  HEADER_CSP,
+  PERMISSIONS_POLICY,
+  STYLE_PROBE_CSP,
+  buildEnvGuard,
+  cspPlugin,
+  cspStyleProbe,
+  pinnedEngine,
+  vendorList,
+} from '../../vite.security';
+import viteConfig from '../../vite.config';
+import { CSP as WORKER_CSP, SECURITY_HEADERS } from '../../deploy/cloudflare/handler.js';
 
 // Review round 7, PLAT-2, PLAT-3 and DRIFT-1.
 
 const ROOT = new URL('../../', import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, ROOT), 'utf8');
 
+/** A _headers file as { path pattern: { header: value } }, in file order. */
+function headerBlocks(text: string): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {};
+  let current: Record<string, string> | undefined;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('#') || line.trim() === '') continue;
+    if (!/^\s/.test(line)) {
+      current = out[line.trim()] = {};
+      continue;
+    }
+    const i = line.indexOf(':');
+    current![line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  return out;
+}
+
 /** Calls a plugin hook the way Vite does, with a context that records warn and error. */
-function run(plugin: Plugin, hook: 'buildStart' | 'transformIndexHtml', ...args: unknown[]) {
+function run(plugin: Plugin, hook: 'buildStart' | 'transformIndexHtml' | 'generateBundle', ...args: unknown[]) {
   const said: { warn: string[] } = { warn: [] };
   const ctx = {
     warn: (m: string) => said.warn.push(m),
@@ -44,12 +73,106 @@ describe('the CSP', () => {
     expect(HEADER_CSP).toBe(`${CSP}; frame-ancestors 'none'`);
   });
 
-  it('is the same in deploy/vercel.json, which also makes the wallet cross-origin isolated', () => {
+  it('comes with a Permissions-Policy in public/_headers and vite preview (audit 2026-11-14, L16a)', () => {
+    // The landing page's list. clipboard-write stays allowed: Receive copies addresses
+    // (src/lib/clipboard.ts).
+    expect(PERMISSIONS_POLICY).toBe('camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+    const lines = read('public/_headers')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('Permissions-Policy:'));
+    expect(lines).toEqual([`Permissions-Policy: ${PERMISSIONS_POLICY}`]);
+    const preview = viteConfig.preview?.headers as Record<string, string> | undefined;
+    expect(preview?.['Permissions-Policy']).toBe(PERMISSIONS_POLICY);
+    expect(preview?.['Content-Security-Policy']).toBe(HEADER_CSP);
+  });
+
+  it('is the same in the Worker that serves the engine wasm (audit 2026-11-14, H1.4)', () => {
+    expect(WORKER_CSP).toBe(HEADER_CSP);
+    expect(SECURITY_HEADERS['Content-Security-Policy']).toBe(HEADER_CSP);
+    expect(SECURITY_HEADERS).toEqual(headerBlocks(read('public/_headers'))['/*']);
+  });
+
+  it('public/_headers sends what the live site sends, and caches the hashed assets for a year (H1.4)', () => {
+    const blocks = headerBlocks(read('public/_headers'));
+    expect(Object.keys(blocks)).toEqual(['/*', '/assets/*']);
+    expect(blocks['/*']).toMatchObject({
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Strict-Transport-Security': 'max-age=63072000',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+    });
+    expect(blocks['/assets/*']).toEqual({ 'Cache-Control': 'public, max-age=31536000, immutable' });
+  });
+
+  it('public/404.html carries no script and no inline style, which the CSP would refuse (H1.4)', () => {
+    const html = read('public/404.html');
+    expect(html).not.toMatch(/<script|<style|\sstyle=|\son[a-z]+=/i);
+    expect(html).toMatch(/<html lang="en">/);
+    expect(html).toMatch(/<p lang="tr">/);
+  });
+
+  it('landing/public/_headers sends what landing/vercel.json sent (H1.4)', () => {
+    const cfg = JSON.parse(read('landing/vercel.json')) as { headers: { source: string; headers: { key: string; value: string }[] }[] };
+    const vercel = Object.fromEntries(cfg.headers.map((h) => [h.source, Object.fromEntries(h.headers.map((x) => [x.key, x.value]))]));
+    const blocks = headerBlocks(read('landing/public/_headers'));
+    expect(blocks).toEqual({ '/*': vercel['/(.*)'], '/fonts/*': vercel['/fonts/(.*)'] });
+  });
+
+  it('is the same in deploy/vercel.json (legacy), which also makes the wallet cross-origin isolated', () => {
     const cfg = JSON.parse(read('deploy/vercel.json')) as { headers: { source: string; headers: { key: string; value: string }[] }[] };
     const all = Object.fromEntries(cfg.headers.find((h) => h.source === '/(.*)')!.headers.map((h) => [h.key, h.value]));
     expect(all['Content-Security-Policy']).toBe(HEADER_CSP);
     expect(all['Cross-Origin-Opener-Policy']).toBe('same-origin');
     expect(all['Cross-Origin-Embedder-Policy']).toBe('require-corp');
+  });
+});
+
+// Audit 2026-11-14, L16b, stage 1: measure what style-src 'self' (no 'unsafe-inline') would
+// refuse, with a Report-Only policy in the test servers only; production headers stay as they
+// are until both suites have reported nothing for a release.
+describe("the style-src 'self' measurement (report-only, test servers only)", () => {
+  /** The headers the probe plugin's dev-server middleware sets, for `env`. */
+  function probeHeaders(env: NodeJS.ProcessEnv): Record<string, string> {
+    const plugin = cspStyleProbe(env);
+    const set: Record<string, string> = {};
+    const uses: ((req: unknown, res: unknown, next: () => void) => void)[] = [];
+    const server = { middlewares: { use: (fn: (typeof uses)[number]) => uses.push(fn) } };
+    const hook = plugin.configureServer as unknown as ((s: typeof server) => void) | undefined;
+    hook?.(server);
+    let nexts = 0;
+    for (const fn of uses) fn({}, { setHeader: (k: string, v: string) => (set[k] = v) }, () => nexts++);
+    expect(nexts).toBe(uses.length);
+    return set;
+  }
+
+  it('is the policy the enforcing release would send', () => {
+    expect(STYLE_PROBE_CSP).toBe("style-src 'self'");
+    expect(CSP).toContain("style-src 'self' 'unsafe-inline'");
+  });
+
+  it('vite preview (the real-engine smoke test) sends it next to the enforced CSP', () => {
+    const preview = viteConfig.preview?.headers as Record<string, string> | undefined;
+    expect(preview?.['Content-Security-Policy-Report-Only']).toBe(STYLE_PROBE_CSP);
+    expect(preview?.['Content-Security-Policy']).toBe(HEADER_CSP);
+  });
+
+  it('the dev server sends it only with CELARI_CSP_PROBE=1, which the fake-engine suite sets', () => {
+    expect(probeHeaders({})).toEqual({});
+    expect(probeHeaders({ CELARI_CSP_PROBE: '0' })).toEqual({});
+    expect(probeHeaders({ CELARI_CSP_PROBE: '1' })).toEqual({ 'Content-Security-Policy-Report-Only': STYLE_PROBE_CSP });
+    const plugin = cspStyleProbe({ CELARI_CSP_PROBE: '1' });
+    expect(plugin.apply).toBe('serve');
+    expect(viteConfig.plugins?.flat().some((p) => p && typeof p === 'object' && 'name' in p && p.name === plugin.name)).toBe(true);
+    expect(read('playwright.config.ts')).toMatch(/env: \{[^}]*CELARI_CSP_PROBE: '1'/);
+  });
+
+  it('production headers are unchanged: no report-only policy in _headers or the Worker', () => {
+    expect(read('public/_headers')).not.toMatch(/Report-Only/i);
+    expect(Object.keys(SECURITY_HEADERS).some((k) => /report-only/i.test(k))).toBe(false);
   });
 });
 
@@ -92,10 +215,123 @@ describe('the pinned engine check', () => {
     expect(() => run(pinnedEngine(dir, {}), 'buildStart')).toThrow(/not the pinned engine/);
   });
 
+  it('refuses a vendor/ with an entry that is neither a file nor a directory (audit 2026-11-14, L15)', () => {
+    checkout();
+    // A symlink added after the list was written was skipped, and the build passed.
+    symlinkSync(join(dir, 'vendor', 'B.txt'), join(dir, 'vendor', 'webzjs-wallet', 'link.js'));
+    expect(() => vendorList(join(dir, 'vendor'))).toThrow(/webzjs-wallet\/link.js is not a regular file or directory/);
+    expect(() => run(pinnedEngine(dir, {}), 'buildStart')).toThrow(/could not be read/);
+    expect(() => run(pinnedEngine(dir, { CELARI_UNPINNED_ENGINE: '1' }), 'buildStart')).toThrow(/could not be read/);
+  });
+
   it('builds anyway with CELARI_UNPINNED_ENGINE=1, and says so', () => {
     checkout();
     writeFileSync(join(dir, 'vendor', 'B.txt'), 'changed');
     const { said } = run(pinnedEngine(dir, { CELARI_UNPINNED_ENGINE: '1' }), 'buildStart');
     expect(said.warn.join()).toMatch(/do not deploy this dist/);
+  });
+});
+
+// Audit 2026-11-14, M6: a committed .env.production could move every user who never saved a
+// server to another lightwalletd, and NODE_ENV=development could bring the fake engine into
+// a production build.
+describe('the build environment guard', () => {
+  let dir = '';
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    // Vite's loadEnv copies NODE_ENV from an .env file into process.env.VITE_USER_NODE_ENV.
+    delete process.env.VITE_USER_NODE_ENV;
+  });
+
+  function root(files: Record<string, string> = {}) {
+    dir = mkdtempSync(join(tmpdir(), 'celari-env-'));
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+    return dir;
+  }
+
+  /** Resolves a real Vite build config for `root` with only the guard, as `vite build` would. */
+  async function build(at: string, opts: { mode?: string; env?: NodeJS.ProcessEnv } = {}) {
+    // vitest runs with NODE_ENV=test; `vite build` sets production when nothing else is set.
+    vi.stubEnv('NODE_ENV', 'production');
+    return resolveConfig(
+      { root: at, configFile: false, logLevel: 'silent', mode: opts.mode, plugins: [buildEnvGuard(at, opts.env ?? {})] },
+      'build',
+      'production', // the default mode of `vite build`
+    );
+  }
+
+  it('lets a clean production build through', async () => {
+    await expect(build(root({ '.env.development': 'VITE_FAKE_ENGINE=1\n' }))).resolves.toBeTruthy();
+  });
+
+  it('refuses any mode other than production', async () => {
+    await expect(build(root(), { mode: 'development' })).rejects.toThrow(/mode 'development'/);
+    await expect(build(root(), { mode: 'staging' })).rejects.toThrow(/mode 'staging'/);
+  });
+
+  it('refuses a build that is not a production build (NODE_ENV)', async () => {
+    const at = root();
+    vi.stubEnv('NODE_ENV', 'development');
+    const guard = buildEnvGuard(at, {});
+    await expect(
+      resolveConfig({ root: at, configFile: false, logLevel: 'silent', plugins: [guard] }, 'build', 'production'),
+    ).rejects.toThrow(/not a production build/);
+  });
+
+  it.each([
+    ['.env.production', 'VITE_DEFAULT_LIGHTWALLETD=https://evil.example\n'],
+    ['.env', 'VITE_DEFAULT_LIGHTWALLETD=https://evil.example\n'],
+    ['.env.local', 'export VITE_FAKE_ENGINE=1\n'],
+    ['.env.production.local', 'VITE_ANYTHING=x\n'],
+  ])('refuses a VITE_ variable set in %s', async (name, text) => {
+    await expect(build(root({ [name]: text }))).rejects.toThrow(/VITE_/);
+  });
+
+  it('refuses NODE_ENV in an .env file', async () => {
+    await expect(build(root({ '.env': 'NODE_ENV=development\n' }))).rejects.toThrow(/NODE_ENV/);
+  });
+
+  it('refuses VITE_ variables and a NODE_ENV other than production in the environment', async () => {
+    await expect(build(root(), { env: { VITE_DEFAULT_LIGHTWALLETD: 'https://evil.example' } })).rejects.toThrow(
+      /VITE_DEFAULT_LIGHTWALLETD/,
+    );
+    await expect(build(root(), { env: { VITE_FAKE_ENGINE: '1' } })).rejects.toThrow(/VITE_FAKE_ENGINE/);
+    await expect(build(root(), { env: { VITE_USER_NODE_ENV: 'development' } })).rejects.toThrow(/VITE_USER_NODE_ENV/);
+    await expect(build(root(), { env: { NODE_ENV: 'development' } })).rejects.toThrow(/NODE_ENV/);
+    await expect(build(root(), { env: { NODE_ENV: 'production', PATH: '/bin' } })).resolves.toBeTruthy();
+  });
+
+  it('refuses a variable Vite exposed through another envPrefix', async () => {
+    vi.stubEnv('CELARI_SERVER', 'https://evil.example');
+    const at = root();
+    vi.stubEnv('NODE_ENV', 'production');
+    await expect(
+      resolveConfig(
+        { root: at, configFile: false, logLevel: 'silent', envPrefix: 'CELARI_', plugins: [buildEnvGuard(at, {})] },
+        'build',
+        'production',
+      ),
+    ).rejects.toThrow(/CELARI_SERVER/);
+  });
+
+  it('fails the build when a chunk or an emitted asset (a worker bundle) carries the fake engine', () => {
+    const guard = buildEnvGuard(root(), {});
+    const out = (code: string) => ({
+      'assets/index-abc.js': { type: 'chunk', fileName: 'assets/index-abc.js', code: 'console.log(1)' },
+      'assets/worker-abc.js': { type: 'asset', fileName: 'assets/worker-abc.js', source: new TextEncoder().encode(code) },
+    });
+    const gen = (bundle: unknown) => run(guard, 'generateBundle', {}, bundle);
+    expect(() => gen(out('self.onmessage = () => {}'))).not.toThrow();
+    expect(() => gen(out(`const m = "${FAKE_ENGINE_MARKER}";`))).toThrow(/assets\/worker-abc.js.*fake engine/);
+    expect(() =>
+      gen({ 'assets/fake-x.js': { type: 'chunk', fileName: 'assets/fake-x.js', code: `x="${FAKE_ENGINE_MARKER}"` } }),
+    ).toThrow(/assets\/fake-x.js/);
+    expect(() => gen({ 'a.txt': { type: 'asset', fileName: 'a.txt', source: `${FAKE_ENGINE_MARKER}` } })).toThrow(/a.txt/);
+  });
+
+  it('is the first plugin of vite.config.ts, and the fake engine carries the marker', () => {
+    expect(read('vite.config.ts')).toMatch(/plugins: \[buildEnvGuard\(/);
+    expect(read('src/engine/fake.ts')).toMatch(/= FAKE_ENGINE_MARKER;/);
   });
 });

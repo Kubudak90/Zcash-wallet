@@ -1,17 +1,22 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  CHAIN_ANCHOR,
   LONG_SCAN_BLOCKS,
   NU7_ACTIVATION_HEIGHT,
   SAPLING_ACTIVATION_HEIGHT,
   blocksToScan,
+  chainCeiling,
   currentMonth,
   estimateBirthday,
+  heightAfter,
   heightBefore,
   newWalletBirthday,
+  newWalletBirthdayAt,
   parseBirthdayMonth,
   restoreNow,
   secondsBetween,
+  shownBirthday,
   syncProgress,
 } from '../../src/lib/birthday';
 import {
@@ -168,6 +173,58 @@ describe('birthday estimation', () => {
     expect(syncProgress(1000, 1500, 2000)).toBe(0.5);
     expect(syncProgress(1000, 2500, 2000)).toBe(1);
     expect(syncProgress(2000, 2000, 2000)).toBe(1);
+  });
+});
+
+describe('new wallet birthday cap (audit 2026-11-14, L6)', () => {
+  const DAY = 86_400_000;
+
+  it('heightAfter is the inverse of secondsBetween, across NU7', () => {
+    for (const from of [CHAIN_ANCHOR.height, NU7_ACTIVATION_HEIGHT - 3, NU7_ACTIVATION_HEIGHT + 10]) {
+      for (const seconds of [0, 74, 75, 150, 3_600, 86_400, 30 * 86_400]) {
+        const h = heightAfter(from, seconds);
+        expect(secondsBetween(from, h)).toBeLessThanOrEqual(seconds);
+        expect(secondsBetween(from, h + 1)).toBeGreaterThan(seconds);
+      }
+    }
+  });
+
+  it('caps a tip a lying server inflates at the height the clock allows', () => {
+    const now = CHAIN_ANCHOR.time + DAY;
+    const ceiling = chainCeiling(now);
+    // A day of 75 s blocks from the anchor, plus the fixed margin.
+    expect(ceiling).toBe(CHAIN_ANCHOR.height + 86_400 / 75 + 400);
+    expect(newWalletBirthdayAt(10_000_000, now)).toBeLessThanOrEqual(ceiling);
+    expect(newWalletBirthdayAt(10_000_000, now)).toBe(newWalletBirthday(ceiling));
+  });
+
+  it('keeps an honest tip at the target spacing as it is, before and after NU7', () => {
+    for (const days of [1, 30, 365]) {
+      const now = CHAIN_ANCHOR.time + days * DAY;
+      const honest = heightAfter(CHAIN_ANCHOR.height, (days * DAY) / 1000);
+      expect(newWalletBirthdayAt(honest, now)).toBe(newWalletBirthday(honest));
+    }
+    // A year on, the honest tip is far past NU7, where blocks are 25 s apart.
+    expect(heightAfter(CHAIN_ANCHOR.height, 365 * 86_400)).toBeGreaterThan(NU7_ACTIVATION_HEIGHT + 1_000_000);
+  });
+
+  it('uses the anchor plus the margin for a clock before the anchor', () => {
+    expect(chainCeiling(CHAIN_ANCHOR.time - 30 * DAY)).toBe(CHAIN_ANCHOR.height + 400);
+    expect(newWalletBirthdayAt(10_000_000, 0)).toBe(newWalletBirthday(CHAIN_ANCHOR.height + 400));
+  });
+});
+
+describe('a stored birthday shown before the first pass (audit 2026-11-14, L4.1)', () => {
+  const now = CHAIN_ANCHOR.time + 86_400_000;
+
+  it('is the stored one within the chain the clock allows', () => {
+    expect(shownBirthday(3_500_000, now)).toBe(3_500_000);
+  });
+
+  it('is clamped to Sapling activation and to the ceiling of the clock', () => {
+    expect(shownBirthday(9_000_000, now)).toBe(chainCeiling(now));
+    expect(shownBirthday(1, now)).toBe(SAPLING_ACTIVATION_HEIGHT);
+    expect(shownBirthday(Number.NaN, now)).toBe(SAPLING_ACTIVATION_HEIGHT);
   });
 });
 

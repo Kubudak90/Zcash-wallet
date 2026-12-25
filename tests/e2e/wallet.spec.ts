@@ -1,9 +1,21 @@
 import { bech32m } from '@scure/base';
 import { generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english';
-import { expect, test } from '@playwright/test';
+import { expect, test } from './helpers';
 
-import { PASSWORD, UA, createWallet, nav } from './helpers';
+import {
+  PASSWORD,
+  UA,
+  createWallet,
+  fakeEngine,
+  fillVerification,
+  nav,
+  putStoredEntry,
+  saveServer,
+  setHidden,
+  setKnobs,
+  storedEntry,
+} from './helpers';
 
 test('create, receive, send, shield, lock and unlock', async ({ page }) => {
   await createWallet(page);
@@ -44,7 +56,7 @@ test('create, receive, send, shield, lock and unlock', async ({ page }) => {
   await nav(page, 'History');
   const history = page.getByTestId('history');
   await expect(history.locator('.tx').first()).toContainText('Sent');
-  await expect(history.locator('.tx').first()).toContainText(/[-\u2212]0\.5001/);
+  await expect(history.locator('.tx').first()).toContainText(/[-\u2212]0\.50002/);
   await expect(history).toContainText('Received');
 
   // Shield the transparent balance.
@@ -65,7 +77,7 @@ test('create, receive, send, shield, lock and unlock', async ({ page }) => {
   await expect(page.getByText('Wrong password.')).toBeVisible();
   await page.getByLabel('Password').fill(PASSWORD);
   await page.getByRole('button', { name: 'Unlock' }).click();
-  await expect(page.getByTestId('balance-shielded')).toContainText('0.7499');
+  await expect(page.getByTestId('balance-shielded')).toContainText('0.74998');
 });
 
 test('nothing secret is stored in plaintext', async ({ page }) => {
@@ -144,7 +156,9 @@ test('settings: reveal recovery phrase and viewing key, then wipe', async ({ pag
   // Typing in the field closes the note and leaves the focus where the typing is.
   await save.click();
   await expect(page.getByTestId('server-trust')).toBeFocused();
-  await server.press('End');
+  // Collapse the selection at the end. On macOS, End can leave the caret at the start.
+  await server.selectText();
+  await page.keyboard.press('ArrowRight');
   await page.keyboard.type('x');
   await expect(page.getByTestId('server-trust')).toHaveCount(0);
   await expect(server).toBeFocused();
@@ -193,7 +207,7 @@ test('Settings links the licence notices of the engine, and the app serves them'
   const res = await page.request.get('/THIRD_PARTY_LICENSES.txt');
   expect(res.status()).toBe(200);
   const text = await res.text();
-  for (const s of ['webzjs-wallet 0.1.0 (MIT OR Apache-2.0)', 'zcash_client_backend 0.25.0', 'orchard 0.16.', 'Copyright (c) 2024 ChainSafe Systems', 'Copyright (c) 2013 Pieter Wuille']) {
+  for (const s of ['webzjs-wallet 0.1.0 (MIT OR Apache-2.0)', 'zcash_client_backend 0.26.0', 'orchard 0.17.', 'Copyright (c) 2024 ChainSafe Systems', 'Copyright (c) 2013 Pieter Wuille']) {
     expect(text).toContain(s);
   }
   await page.getByRole('button', { name: 'Türkçe' }).click();
@@ -268,4 +282,170 @@ test('"I don’t know" the month means a full scan from Sapling activation (revi
   await expect(page.getByText(/scan from Sapling activation in October 2018, so no payment is missed/)).toBeVisible();
   await page.getByRole('button', { name: 'Continue' }).click();
   await expect(page.getByText('Sync will start at block 419,200.')).toBeVisible();
+});
+
+test('"Remove wallet" puts the server back to the default and keeps the other settings (audit 2026-11-14, L4.3)', async ({
+  page,
+}) => {
+  await createWallet(page);
+  await saveServer(page, 'https://lightd.example.com');
+  await page.getByLabel('Password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await nav(page, 'Settings');
+  await page.getByLabel('Auto-lock').selectOption('30');
+  // The confirmation says the server goes back to the default.
+  await expect(page.getByTestId('wipe-server')).toContainText('zcash-mainnet.chainsafe.dev');
+  await page.getByLabel('Type DELETE to confirm').fill('DELETE');
+  await page.getByRole('button', { name: 'Remove wallet from this browser' }).click();
+  await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeVisible();
+  expect(await storedEntry(page, 'settings')).toMatchObject({
+    serverUrl: 'https://zcash-mainnet.chainsafe.dev',
+    autoLockMinutes: 30,
+  });
+
+  await createWallet(page);
+  await nav(page, 'Settings');
+  await expect(page.getByLabel('Server (lightwalletd gRPC-web proxy)')).toHaveValue('https://zcash-mainnet.chainsafe.dev');
+  await expect(page.getByLabel('Auto-lock')).toHaveValue('30');
+});
+
+// Review of the L5 fix: a settings change in this tab reads back what another tab stored, and
+// Home then named a server this page's engine was not using.
+test('a server another tab chose shows as waiting for a reload, and Home names the one in use', async ({ page }) => {
+  await createWallet(page);
+  const card = page.locator('.privacy-card');
+  await expect(card).toContainText('zcash-mainnet.chainsafe.dev');
+  await expect(page.getByTestId('server-pending')).toBeHidden();
+
+  // Another tab (a lock screen's "Use the default server", or Settings elsewhere) stored a server.
+  await nav(page, 'Settings');
+  await page.getByLabel('Auto-lock').selectOption('30');
+  await expect.poll(async () => ((await storedEntry(page, 'settings')) as { autoLockMinutes?: number })?.autoLockMinutes).toBe(30);
+  await putStoredEntry(page, 'settings', {
+    ...((await storedEntry(page, 'settings')) as object),
+    serverUrl: 'https://lightd.example.com',
+  });
+  // An unrelated change here reads the stored settings back.
+  await page.getByLabel('Auto-lock').selectOption('60');
+
+  const pending = page.getByTestId('server-pending');
+  await expect(pending).toContainText('lightd.example.com');
+  await expect(pending).toContainText('zcash-mainnet.chainsafe.dev');
+  await nav(page, 'Balance');
+  await expect(pending).toBeVisible();
+  // The server this page syncs through, not the one it will use after a reload.
+  await expect(card).toContainText('zcash-mainnet.chainsafe.dev');
+  await expect(card).not.toContainText('lightd.example.com');
+
+  await pending.locator('..').getByRole('button', { name: 'Reload Celari' }).click();
+  await expect(page.getByRole('heading', { name: 'Your wallet is locked' })).toBeVisible();
+  await page.getByLabel('Password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await expect(card).toContainText('lightd.example.com');
+  await expect(page.getByTestId('server-pending')).toBeHidden();
+});
+
+test.describe('idle on the setup screens (audit 2026-11-14, L10)', () => {
+  /** Create, up to the password step. */
+  async function toPasswordStep(page: import('@playwright/test').Page) {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Create a new wallet' }).click();
+    await page.getByRole('button', { name: 'Reveal words' }).click();
+    const words = await page.locator('[data-testid="seed-grid"] .seed-word').allTextContents();
+    await page.getByLabel('I wrote the words down in order').check();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await fillVerification(page, words);
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByLabel('Password', { exact: true }).fill(PASSWORD);
+    await page.getByLabel('Password (again)').fill(PASSWORD);
+  }
+
+  test('a password typed and left in a background tab is cleared', async ({ page }) => {
+    await page.clock.install();
+    await toPasswordStep(page);
+    await setHidden(page, true);
+    await page.clock.fastForward(61_000);
+    await setHidden(page, false);
+    await expect(page.getByLabel('Password', { exact: true })).toHaveValue('');
+    await expect(page.getByLabel('Password (again)')).toHaveValue('');
+    // Still on the password step: the phrase was written down, only the passwords go.
+    await expect(page.getByRole('button', { name: 'Create wallet' })).toBeVisible();
+  });
+
+  test('Create left idle goes back to Welcome and drops the phrase', async ({ page }) => {
+    await page.clock.install();
+    await toPasswordStep(page);
+    await page.clock.fastForward(15 * 60_000 + 15_000);
+    await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeVisible();
+    expect(await storedEntry(page, 'vault')).toBeUndefined();
+  });
+
+  // Review of the fix: the return to Welcome could fire while the wallet was being created (a
+  // server that holds a request open, or a device that sleeps right after Finish), and a second
+  // flow then ran into the first.
+  test('Create does not go back to Welcome while the wallet is being created', async ({ page }) => {
+    await page.clock.install();
+    // The network check that the new wallet's birthday waits for does not answer.
+    await fakeEngine(page, { holdNetworkCheck: true });
+    await toPasswordStep(page);
+    await page.getByRole('button', { name: 'Create wallet' }).click();
+    await expect(page.getByText('Creating wallet…')).toBeVisible();
+    await page.clock.fastForward(15 * 60_000 + 15_000);
+    await expect(page.getByText('Creating wallet…')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeHidden();
+    // The server answers at last: the wallet the flow was for opens.
+    await setKnobs(page, { holdNetworkCheck: false });
+    await page.clock.fastForward(1_000);
+    await expect(page.getByTestId('sync-status')).toBeVisible({ timeout: 20_000 });
+    expect(await storedEntry(page, 'vault')).toBeDefined();
+  });
+
+  test('Restore does not go back to Welcome while the wallet is being created', async ({ page }) => {
+    await page.clock.install();
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Restore an existing wallet' }).click();
+    await page.getByRole('textbox').fill(generateMnemonic(wordlist, 256));
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByLabel('Month', { exact: true }).fill('2025-03');
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByLabel('Password', { exact: true }).fill(PASSWORD);
+    await page.getByLabel('Password (again)').fill(PASSWORD);
+    // The server holds the request the new account waits for.
+    await setKnobs(page, { holdAccount: true });
+    await page.getByRole('button', { name: 'Create wallet' }).click();
+    await expect(page.getByText('Creating wallet…')).toBeVisible();
+    // The creation is past the tab lock (its wait is a timer too) and waits for the server.
+    await expect.poll(() => page.evaluate(async () => (await navigator.locks.query()).held?.length)).toBe(1);
+    // Asleep overnight right after Finish: the timers stood still, the wall clock did not.
+    await page.clock.setSystemTime((await page.evaluate(() => Date.now())) + 8 * 3600_000);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.clock.fastForward(15 * 60_000 + 15_000);
+    await expect(page.getByText('Creating wallet…')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeHidden();
+    await setKnobs(page, { holdAccount: false });
+    await page.clock.fastForward(1_000);
+    await expect(page.getByTestId('sync-status')).toBeVisible({ timeout: 20_000 });
+  });
+
+  test('a creation that failed starts the idle time again, on the password step', async ({ page }) => {
+    await page.clock.install();
+    await fakeEngine(page, { networkUnreachable: true });
+    await toPasswordStep(page);
+    await page.getByRole('button', { name: 'Create wallet' }).click();
+    await expect(page.getByText(/has not created the wallet yet/)).toBeVisible();
+    await page.clock.fastForward(15 * 60_000 + 15_000);
+    await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeVisible();
+    expect(await storedEntry(page, 'vault')).toBeUndefined();
+  });
+
+  test('Restore left idle goes back to Welcome and drops what was typed', async ({ page }) => {
+    await page.clock.install();
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Restore an existing wallet' }).click();
+    await page.getByRole('textbox').fill(generateMnemonic(wordlist, 256));
+    await page.clock.fastForward(15 * 60_000 + 15_000);
+    await expect(page.getByRole('button', { name: 'Create a new wallet' })).toBeVisible();
+    await page.getByRole('button', { name: 'Restore an existing wallet' }).click();
+    await expect(page.getByRole('textbox')).toHaveValue('');
+  });
 });

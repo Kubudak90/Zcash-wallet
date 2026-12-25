@@ -42,8 +42,8 @@ describe('olderPoolSpent', () => {
   it('rather warns once too often near a pool balance', () => {
     // Measured: Ironwood + Orchard, no Sapling; still a visible crossing, named as Sapling here.
     expect(olderPoolSpent(funds('0.1', '0.3', '0.3'), z('0.5'), true)).toBe('sapling');
-    // The fee bound is high: 0.29999 of 0.3 in Ironwood counts as not covered.
-    expect(olderPoolSpent(funds('0', '1', '0.3'), z('0.29999'), true)).toBe('orchard');
+    // The fee bound is high: 0.29995 of 0.3 in Ironwood counts as not covered.
+    expect(olderPoolSpent(funds('0', '1', '0.3'), z('0.29995'), true)).toBe('orchard');
   });
 
   it('treats Orchard as the current pool for an engine without Ironwood', () => {

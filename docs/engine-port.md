@@ -1,9 +1,11 @@
-# The wallet engine: NU6.3 "Ironwood" and NU7 port, design record
+# The wallet engine: NU6.3 "Ironwood", NU7 and NU8 port, design record
 
 Celari's wasm engine is ChainSafe's WebZjs, pinned and patched, on top of the
-librustzcash releases of 2026-10, which know NU6.2, NU6.3 ("Ironwood", active on
-mainnet since block 3,428,143) and NU7 (activates at block 3,543,405, around
-5-6 November 2026). This file is the condensed design record of that port: the
+librustzcash releases of 2026-12, which know NU6.2, NU6.3 ("Ironwood", active on
+mainnet since block 3,428,143), NU7 (block 3,543,405, November 2026) and NU8
+(block 3,685,000, December 2026). What NU8 changed is in
+[NU8](#nu8-the-port-to-the-2026-12-releases); the rest was written for the
+2026-10 releases and still holds. This file is the condensed design record of that port: the
 decisions and why they were taken, what is deliberately not done (and fails with
 an explicit error instead), what must still be tested before real funds depend on
 it, and how the build is reproduced and checked. Comments in the code, the
@@ -16,6 +18,7 @@ not. The decision numbers are that log's, so they are not contiguous by topic.
 
 Contents: [Layout](#layout) · [Decisions](#decisions) ·
 [Review round 7](#review-round-7-core-and-engine-before-nu7) ·
+[NU8](#nu8-the-port-to-the-2026-12-releases) ·
 [Deferred: explicit errors and known gaps](#deferred-explicit-errors-and-known-gaps) ·
 [Before real funds depend on it](#before-real-funds-depend-on-it) ·
 [Reproducible vendor/](#reproducible-vendor) · [Tests](#tests) ·
@@ -29,6 +32,7 @@ Contents: [Layout](#layout) · [Decisions](#decisions) ·
 | `patches/webzjs/0001`, `0002` | Celari's original patches: pass counters (`sync_progress()`), a nested-read deadlock fix, memos for `pczt_create`. |
 | `patches/webzjs/0003` | Manifests, toolchain (`nightly-2026-10-28`), cargo configuration: the 2026-10 crates from crates.io instead of ChainSafe's NU6.1 fork. |
 | `patches/webzjs/0004` | The Rust side: Ironwood balances and spends, NU7 rules, the sync pass, data requests, the browser fixes of rounds 3-7; native tests of the glue. |
+| `patches/webzjs/0010` | NU8: the 2026-12 crates, and what they changed in the glue. |
 | `engine/zcash_client_memory/` | The wallet backend, Celari source (`UPSTREAM.md`: origin, licence, what changed). |
 | `engine/webzjs.Cargo.lock` | The whole lockfile of the patched WebZjs workspace; every build is `--locked`. |
 | `engine/zcash_client_memory/Cargo.lock` | The backend's own lockfile for its native tests: the one above, pruned to the crate, plus its test-only dev-dependencies. |
@@ -394,6 +398,56 @@ the production build, the mainnet smoke test and the engine audit. Its
 hashes, the headers are there, and the mainnet smoke test passed against the live
 address.
 
+## NU8: the port to the 2026-12 releases
+
+NU8 (ZIP 280) has consensus branch `0x42E13092`. Version 5 and 6 transactions stay
+valid under it; Celari builds version 6, as before. The engine moved to
+zcash_client_backend 0.26, zcash_primitives 0.32, zcash_protocol 0.12, orchard
+0.17, sapling-crypto 0.10 and pczt 0.11, with zcash_client_sqlite 0.24 as the
+backend's reference (`patches/webzjs/0010`, `engine/zcash_client_memory`).
+
+**Existing wallets are opened as they are.** The saved format stays version 1, and
+seed phrases, keys and addresses do not change; the golden fixtures of wallets
+written before NU7 decode, and encode to the same bytes (`testing/hardening.rs`).
+Two things the new releases want stored have no place in format 1, and are left
+out rather than changing it:
+- the scan priority `Anchor` is written as `Verify`, the next lower one;
+- observations of transparent addresses (`put_transparent_address_observations`)
+  are not kept. They only save server queries.
+
+What changed for a user:
+- **Fees.** ZIP 2009 lowers the ZIP 317 marginal fee from 5,000 to 1,000 zats from
+  block 3,590,000. The engine takes it by target height; the app shows it
+  (`MARGINAL_FEE_ZATS`).
+- **No new value enters Sapling** (ZIP 219). The transaction builder refuses such a
+  payment (`SaplingPoolDeposit`), so Send refuses a Sapling address, and a unified
+  address with a Sapling receiver and no Orchard one, before anything is built
+  (`unpayableReason`). Spending Sapling notes works as before. Home warns a
+  wallet that still holds some.
+- **An address in capitals** (some QR codes) can be paid: it is read as its lower-case
+  form, which is also what the history records. The engine refused it before.
+- **Nothing is spendable while blocks below the tip are unscanned.** Older notes used to
+  be, against an older anchor; they now show as pending until the wallet has caught up.
+  Building was already refused then (`TipNotScanned`).
+- **Transparent value** counts as spendable once a payment may spend it, as in
+  sqlite 0.24: with Celari's policy, once mined. Before, an output still in the
+  mempool counted too.
+
+Kept against upstream, on purpose:
+- A commitment tree conflict in `put_blocks` stays `Error::TreeConflict`. Upstream
+  made it a continuity error, which would rewind again and again where Celari
+  offers a rescan (audit 2026-11-14, M9). A block with another hash at a scanned
+  height is a continuity error, as upstream.
+- A reserved ephemeral or internal address is never released when its transaction
+  expires, so it is never handed out twice.
+- The wallet's chain tip is not raised to the height of a mined transaction: the
+  tip ceiling (audit M2) decides alone.
+- sqlite's `mark_anchor_priority_window`, a scan-order optimisation, is not ported.
+
+Not supported: post-quantum P2SH receivers and version 7 transactions (ZIP 248,
+273, 274, 333). The backend returns none and refuses to store any; Send refuses a
+unified address whose best receiver is one.
+
 ## Deferred: explicit errors and known gaps
 
 None of these is a `todo!()` on a path Celari uses; each returns an error or is
@@ -437,7 +491,7 @@ not reached.
   ~15 minutes); run `scripts/test-engine-native.sh` before changing the engine.
 - From review round 7, each for after NU7 (an engine change, a new `vendor/` and
   list, and native tests each):
-  - TEX recipients are refused in the Send form: zcash_client_backend 0.25's
+  - TEX recipients are refused in the Send form: zcash_client_backend 0.26's
     `create_pczt_from_proposal` turns only single-step proposals into PCZTs, and a
     TEX payment is a ZIP 320 two-step proposal (SPEND-2).
   - The exact fee before signing (a read-only `propose_fee` binding running
@@ -518,6 +572,8 @@ Everything else below has not been done with real funds.
      History, `db-legacy`. Also from the exact artifact users run today (main's CI
      vendor/, whose hashes are in main's `scripts/webzjs-vendor.sha256`): the
      measured upgrades started from a local build of main.
+   - After NU8, with the engine of this port: a send to a `u1…` and to a `t1…`, and a
+     shielding, each version 6 with branch `0x42E13092` and the ZIP 2009 fee. Not done.
 2. **Orchard -> Ironwood migration** (`zcash_pool_migration`): not ported; decide
    whether Celari offers it at all (ordinary sends already move Orchard value into
    Ironwood, publicly at the turnstile).
@@ -625,7 +681,36 @@ Result (MEASURED 2026-10-29, advisory database at `ee1a49a2`, 2026-10-29):
     <- `postcard` <- `pczt` (librustzcash). Not compiled into either wasm
     (`cargo tree --target wasm32-unknown-unknown` with the build's features does
     not reach it).
+- Added 2026-11-14 (audit 2026-11-14, L12; the weekly `engine-audit` run had been
+  red since 9 November, run 42622758756), both recorded in `scripts/deny.toml`:
+  - RUSTSEC-2026-0459, `libsqlite3-sys` 0.35.0, a vulnerability in the bundled
+    SQLite (uninitialized page-cache memory for a crafted database and `-wal`
+    pair; fixed in 0.39). Reached only through webzjs-wallet's optional
+    `sqlite-db` feature (`zcash_client_sqlite`), which neither wasm build
+    enables; cargo-deny sees it because `scripts/deny.toml` sets all-features.
+    The wallet stores its data in IndexedDB. Upgrading means librustzcash's
+    `zcash_client_sqlite` moving to rusqlite 0.41.
+  - RUSTSEC-2026-0441, `pin-utils` 0.1.1, unmaintained (archived upstream). In
+    the wallet wasm only through `async-std` <- `wasm_thread`, the path of
+    RUSTSEC-2025-0052; it goes when `wasm_thread` does.
+- `scripts/audit-engine.sh` checks what these entries rely on, on the graphs the
+  build resolves (`cargo tree --target wasm32-unknown-unknown -e normal,build`
+  with the crates and features of `scripts/build-webzjs.sh`, from the patched
+  crate's directory, so `.webzjs/.cargo/config.toml`'s wasm32 rustflags decide
+  the cfg()-gated dependencies, and with the caller's RUSTFLAGS cleared): no
+  `libsqlite3-sys` or `atomic-polyfill` in either wasm, `pin-utils` only through
+  `async-std` <- `wasm_thread`. Two sanity checks keep the guard honest:
+  `wasm_thread` must be in the wallet's graph, and the config's rustflags must
+  change that graph (getrandom 0.4 and uuid add `js-sys` only under
+  `target_feature = "atomics"`), which fails if they were not applied.
+  MEASURED 2026-11-14: passes on the real files; with `sqlite-db` added to the
+  wallet's features it fails ("libsqlite3-sys reaches the wasm"); evaluated
+  with RUSTFLAGS set to nothing it fails the rustflags check.
 - Sources: crates.io and that one git dependency, pinned by full commit.
+  `scripts/check-pins.sh` (also in `engine-audit`, audit 2026-11-14, L15) checks
+  that every pinned git commit (WEBZJS_COMMIT and each git source of both
+  lockfiles) is on a branch or tag of its upstream repository; `wasm_thread`'s
+  `9e432077` is on upstream branch `ec2/bundler`, not on its default branch.
 - Licences: all permissive. 269 crates MIT OR Apache-2.0, 58 MIT, 13 Apache-2.0,
   3 CC0-1.0 (secp256k1, secp256k1-sys, bounded-vec), a few BSD-2/3-Clause, ISC,
   Zlib, Unicode-3.0, CDLA-Permissive-2.0 (webpki-roots, native only); the only

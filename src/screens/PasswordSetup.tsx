@@ -3,8 +3,10 @@ import { useId, useState, type FocusEvent, type FormEvent, type ReactNode } from
 import { ErrorDetails, Notice, PasswordField, Screen, Spinner, StrengthMeter } from '../components/ui';
 import { useI18n } from '../i18n';
 import { WalletExistsError } from '../lib/storage';
-import { MIN_PASSWORD_LENGTH } from '../lib/vault';
-import { OtherTabError } from '../state/controller';
+import { MIN_NEW_PASSWORD_LENGTH } from '../lib/vault';
+import { OtherTabError, ServerNotAnsweringError } from '../state/controller';
+import { useIdle } from '../state/useIdle';
+import { useWallet } from '../state/wallet';
 import { Flow } from './AccountLayout';
 
 export function PasswordSetup({
@@ -25,10 +27,23 @@ export function PasswordSetup({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [typingRepeat, setTypingRepeat] = useState(false);
+  // Passwords typed and left here go after the auto-lock time without input, or a minute in the
+  // background (audit 2026-11-14, L10). Create and Restore around this step go back to Welcome
+  // on the first of those.
+  const { settings } = useWallet();
+  useIdle(
+    !busy,
+    settings.autoLockMinutes,
+    () => {
+      setPassword('');
+      setRepeat('');
+    },
+    { hidden: true },
+  );
   const tooShortId = useId();
   const mismatchId = useId();
 
-  const tooShort = password.length < MIN_PASSWORD_LENGTH;
+  const tooShort = password.length < MIN_NEW_PASSWORD_LENGTH;
   const showTooShort = password !== '' && tooShort;
   // While the repeat is being typed, a correct start is not an error yet; the
   // error is announced as it appears. Outside that field any difference is,
@@ -72,7 +87,7 @@ export function PasswordSetup({
           <StrengthMeter password={password} />
           {/* The error slots stay mounted (empty when valid) so the polite live region exists before its text. */}
           <p id={tooShortId} className="field-error" aria-live="polite">
-            {showTooShort && t('password.tooShort', { n: MIN_PASSWORD_LENGTH })}
+            {showTooShort && t('password.tooShort', { n: MIN_NEW_PASSWORD_LENGTH })}
           </p>
           <PasswordField
             label={t('password.repeat')}
@@ -92,6 +107,8 @@ export function PasswordSetup({
                 <p>{t('common.otherTab')}</p>
               ) : error instanceof WalletExistsError ? (
                 <p>{t('password.walletExists')}</p>
+              ) : error instanceof ServerNotAnsweringError ? (
+                <p>{t('password.serverNotAnswering')}</p>
               ) : (
                 t('common.genericError')
               )}

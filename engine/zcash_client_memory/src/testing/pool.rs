@@ -1,10 +1,16 @@
 //! zcash_client_backend's shielded-pool and chain tests (`data_api::testing::pool`), run for
 //! the Sapling and Orchard testers, plus the cross-pool and Ironwood tests. The list follows
-//! zcash_client_sqlite 0.23 (`wallet/sapling.rs`, `wallet/orchard.rs`, `chain.rs`,
+//! zcash_client_sqlite 0.24 (`wallet/sapling.rs`, `wallet/orchard.rs`, `chain.rs`,
 //! `testing/pool.rs`); tests sqlite runs only behind its `expensive-tests` feature are left
 //! out. The ZIP 318 canonical-crossing tests run (they test ordinary sends after NU6.3);
 //! only tests of sqlite's pool-migration store would be left out, and upstream has none in
 //! `data_api::testing::pool`.
+//!
+//! Left out from 0.24's list: the post-quantum tests (not supported), `shield_transparent_to_pool`
+//! (an API the engine does not call), the witness-settled-height tests (not modelled, see
+//! `input_source.rs`), the release of expired ephemeral reservations (never released), and
+//! `put_blocks_commitment_tree_conflict_is_a_continuity_error`: a tree conflict is
+//! `Error::TreeConflict` here, by design (audit 2026-11-14, M9).
 
 use crate::testing::{MemBlockCache, TestMemDbFactory};
 
@@ -90,6 +96,14 @@ macro_rules! single_pool_tests {
         upstream!(#[cfg(all(feature = "pczt-tests", feature = "transparent-inputs"))] propose_shielding_coinbase_with_limit_truncates_inputs::<$T, _>(dsf(), cache()));
         upstream!(#[cfg(all(feature = "pczt-tests", feature = "transparent-inputs"))] propose_shielding_coinbase_with_zero_limit_insufficient_funds::<$T, _>(dsf(), cache()));
         upstream!(#[cfg(all(feature = "pczt-tests", feature = "transparent-inputs"))] propose_and_build_shielding_coinbase_succeeds::<$T, _>(dsf(), cache()));
+
+        // New in 0.26: fees and dust by height (ZIP 2009), the anchor rule, reorgs.
+        upstream!(anchor_is_policy_depth_state_or_absent::<$T, _>(dsf(), cache()));
+        upstream!(spendable_balance_agrees_with_note_selection::<$T, _>(dsf(), cache()));
+        upstream!(dust_threshold_follows_marginal_fee_at_target_height::<$T, _>(dsf(), cache()));
+        upstream!(proposal_fee_is_fixed_at_its_target_height_across_fee_reduction::<$T>(dsf(), cache()));
+        upstream!(received_outputs_exclude_outputs_to_outside_recipients::<$T>(dsf(), cache()));
+        upstream!(reorg_below_scanned_height_is_a_continuity_error::<$T, _>(dsf(), cache()));
 
         // Chain tests (sqlite `chain.rs`).
         upstream!(valid_chain_states::<$T>(dsf(), cache()));
@@ -240,6 +254,7 @@ mod cross_pool {
     upstream!(multi_note_crossing_is_not_bucketed(dsf(), cache()));
     upstream!(canonical_crossing_prefers_single_note(dsf(), cache()));
     upstream!(self_migration_keeps_spending_orchard(dsf(), cache()));
+    upstream!(canonical_crossing_fee_follows_marginal_fee_at_target_height(dsf(), cache()));
 
     /// sqlite deletes every checkpoint record at the height (the checkpoint and retained
     /// checkpoint tables of all three trees); here the same records leave the shard stores.

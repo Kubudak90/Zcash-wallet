@@ -1,4 +1,4 @@
-//! An in-memory wallet backend for zcash_client_backend 0.25.
+//! An in-memory wallet backend for zcash_client_backend 0.26.
 //!
 //! Celari's port of ChainSafe's `zcash_client_memory` (see `UPSTREAM.md`). Writes go
 //! through zcash_client_backend's low-level traits (`data_api::ll`), so block, note,
@@ -7,9 +7,12 @@
 
 mod block_source;
 mod db_ops;
+mod earlier_sends;
 mod error;
 mod input_source;
 mod ll;
+#[cfg(feature = "transparent-inputs")]
+mod outpoint;
 mod output_lock_store;
 mod queries;
 mod serialization;
@@ -27,11 +30,14 @@ mod wallet_write;
 
 pub use block_source::*;
 pub use serialization::FORMAT_VERSION;
-pub use error::Error;
+pub use earlier_sends::{ResolutionOptions, UnresolvedSend};
+pub use error::{Error, is_tree_conflict};
+pub use wallet_write::RescanReset;
 pub use types::{
-    Account, AccountId, MemoryWalletDb, ReceivedNote, ReceivedNoteTable, ReceivedTransparentOutput,
-    ScanQueueObserver, ScanQueueSize, SentNoteTable, SentOutput, SentOutputId, TransactionEntry,
-    TransactionTable, TransparentOutputs,
+    Account, AccountId, EXPIRY_TIP_SPAN_BLOCKS, ImplausibleTipTime, MemoryWalletDb, ReceivedNote,
+    ReceivedNoteTable, ReceivedTransparentOutput, ScanQueueObserver, ScanQueueSize, SentNoteTable,
+    SentOutput, SentOutputId, TIP_SPAN_MIN_BLOCKS, TIP_TIME_AHEAD_SECS, TransactionEntry,
+    TransactionTable, TransparentOutputs, UnbuildableTip, WallClock,
 };
 pub(crate) use types::*;
 

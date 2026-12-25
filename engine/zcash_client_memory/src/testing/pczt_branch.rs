@@ -1,4 +1,4 @@
-//! The PCZT a send builds once NU6.3 is active, and again once NU7 is, through the calls
+//! The PCZT a send builds once NU6.3 is active, again once NU7 is, and once NU8 is, through the calls
 //! and parameters webzjs-wallet's `Wallet::pczt_create` uses
 //! (`webzjs/crates/webzjs-wallet/src/wallet.rs`): `propose_transfer` with
 //! `SpendPolicy::default()`, no input locks and no forced transaction version (what
@@ -11,8 +11,9 @@
 //! through Ironwood after NU6.3, as a Celari user sending to a `u1…` address.
 //!
 //! The network is upstream's `nu7_activating_network` shape: every upgrade through NU6.3 at
-//! Sapling activation, NU7 a few blocks later. Branch ids depend only on the upgrade in force
-//! at the target height, so they are the mainnet ones: 0x37a5165b (NU6.3) and 0x77190ad9 (NU7).
+//! Sapling activation, NU7 a few blocks later, NU8 a few after that. Branch ids depend only on the upgrade in force
+//! at the target height, so they are the mainnet ones: 0x37a5165b (NU6.3),
+//! 0x77190ad9 (NU7) and 0x42e13092 (NU8).
 
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
@@ -24,6 +25,7 @@ use zcash_client_backend::{
             TestBuilder,
             orchard::OrchardPoolTester,
             pool::{ShieldedPoolTester, dsl::TestDsl},
+            sapling::SaplingPoolTester,
         },
         wallet::{ConfirmationsPolicy, input_selection::GreedyInputSelector},
     },
@@ -47,6 +49,7 @@ use crate::{
 };
 
 const NU7_OFFSET: u32 = 20;
+const NU8_OFFSET: u32 = 40;
 
 /// webzjs-wallet's `Wallet::change_strategy` for a transaction targeting `target`
 /// (`runtime::fallback_change_pool`: Ironwood from NU6.3, else Orchard).
@@ -74,15 +77,14 @@ fn webzjs_change_strategy(
 #[test]
 fn send_pczt_has_nu6_3_then_nu7_branch_and_v6() {
     let base = TestBuilder::<(), ()>::DEFAULT_NETWORK;
-    let start = base.sapling.unwrap();
-    let network = LocalNetwork {
-        nu6: Some(start),
-        nu6_1: Some(start),
-        nu6_2: Some(start),
-        nu6_3: Some(start),
-        nu7: Some(start + NU7_OFFSET),
-        ..base
-    };
+    let start = base.activation_height(NetworkUpgrade::Sapling).unwrap();
+    let network = base
+        .activating_through(NetworkUpgrade::Nu6_3, start)
+        .unwrap()
+        .activating_through(NetworkUpgrade::Nu7, start + NU7_OFFSET)
+        .unwrap()
+        .activating_through(NetworkUpgrade::Nu8, start + NU8_OFFSET)
+        .unwrap();
     let nu7 = network.activation_height(NetworkUpgrade::Nu7).unwrap();
     let mut st = TestDsl::from(
         TestBuilder::new()
@@ -104,6 +106,11 @@ fn send_pczt_has_nu6_3_then_nu7_branch_and_v6() {
     let second = st.wallet().chain_height().unwrap().unwrap() + 1;
     assert_eq!(second, nu7, "the second PCZT targets the NU7 activation height");
     built.push(build(&mut st, account, &to, second));
+    let nu8 = st.network().activation_height(NetworkUpgrade::Nu8).unwrap();
+    st.add_empty_blocks(usize::try_from(u32::from(nu8) - u32::from(second)).unwrap());
+    let third = st.wallet().chain_height().unwrap().unwrap() + 1;
+    assert_eq!(third, nu8, "the third PCZT targets the NU8 activation height");
+    built.push(build(&mut st, account, &to, third));
 
     for (target, b) in &built {
         eprintln!(
@@ -113,10 +120,41 @@ fn send_pczt_has_nu6_3_then_nu7_branch_and_v6() {
             b.sapling.0, b.sapling.1, b.bytes,
         );
     }
-    assert_eq!(built.len(), 2);
+    assert_eq!(built.len(), 3);
     assert_eq!(built[0].1.branch, 0x37a5_165b, "NU6.3 (Ironwood) branch before NU7");
     assert_eq!(built[1].1.branch, 0x7719_0ad9, "NU7 branch from NU7 activation");
+    assert_eq!(built[2].1.branch, 0x42e1_3092, "NU8 branch from NU8 activation");
     assert_eq!(u32::from(built[1].0), u32::from(nu7));
+
+    // From NU8 no value may enter the Sapling pool (ZIP 219): the same payment to a Sapling
+    // receiver, funded from Orchard, is refused when it is built, and nothing is stored.
+    let sapling: Address = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[0xf5; 32]));
+    let before = st.wallet().tx_table.iter().count();
+    let refused = propose_and_create(&mut st, account, &sapling, third)
+        .expect_err("a deposit into Sapling is refused from NU8");
+    assert!(refused.contains("SaplingPoolDeposit"), "{refused}");
+    assert_eq!(st.wallet().tx_table.iter().count(), before);
+}
+
+/// Proposes and builds the payment [`build`] makes, with every error as its `Debug` text.
+fn propose_and_create(
+    st: &mut St,
+    account: crate::AccountId,
+    to: &Address,
+    target: BlockHeight,
+) -> Result<(), String> {
+    let request = TransactionRequest::new(vec![Payment::without_memo(
+        to.to_zcash_address(st.network()),
+        Zatoshis::const_from_u64(50_000),
+    )])
+    .unwrap();
+    let change = webzjs_change_strategy(st.network(), target);
+    let proposal = st
+        .propose_transfer(account, &GreedyInputSelector::new(), &change, request, ConfirmationsPolicy::MIN)
+        .map_err(|e| format!("{e:?}"))?;
+    st.create_pczt_from_proposal::<Infallible, _, Infallible>(account, OvkPolicy::Sender, &proposal, None)
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
 }
 
 struct Built {

@@ -20,7 +20,7 @@ permissions:
 
 # Actions are pinned by commit SHA (tag in the comment). The tags were
 # resolved with `git ls-remote https://github.com/actions/<name> refs/tags/<tag>`;
-# all four are lightweight tags on the commit itself.
+# all six are lightweight tags on the commit itself.
 jobs:
   app:
     name: Typecheck, unit and UI tests
@@ -29,6 +29,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # A committed .env could set the build's settings (audit 2026-11-14, M6); .gitignore
+      # keeps them out, this catches one added with `git add -f`. vite.security.ts
+      # (buildEnvGuard) refuses such a build too; this fails the pull request first.
+      - name: No tracked .env or .vercel/ files
+        shell: bash
+        run: |
+          tracked="$(git ls-files -z -- ':(glob)**/.env' ':(glob)**/.env.*' ':(glob)**/.vercel/**' | tr '\0' '\n' | cat -v)"
+          if [ -n "$tracked" ]; then
+            printf 'Tracked build settings files:\n%s\n' "$tracked"
+            echo "::error title=Tracked .env or .vercel/ file::Remove them from the repository (git rm --cached); a production build takes no settings from the environment."
+            exit 1
+          fi
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -43,6 +55,14 @@ jobs:
         run: npm audit --audit-level=low || echo "::warning title=npm audit::a dev dependency has an advisory; see the log"
       - run: npm run typecheck
       - run: npm test
+      # deploy/release.sh and scripts/verify-live.sh against stand-ins for gh, wrangler, the
+      # Cloudflare API, R2 and the live site: every refusal path, no network (audit 2026-11-14,
+      # H1.3, H1.5, H1.6).
+      - name: Release and live-check scripts (stand-ins, no network)
+        shell: bash
+        run: |
+          bash tests/scripts/test-release.sh
+          bash tests/scripts/test-verify-live.sh
       - run: npx playwright install --with-deps chromium
       - name: UI tests (fake engine)
         run: npm run test:e2e
@@ -71,6 +91,15 @@ jobs:
         run: bash scripts/audit-engine.sh
       - name: public/THIRD_PARTY_LICENSES.txt is up to date (cargo-about)
         run: bash scripts/gen-licenses.sh --check
+      # Every pinned git commit (WEBZJS_COMMIT, git sources in both lockfiles) is on a branch or
+      # tag of its upstream repository (audit 2026-11-14, L15). The harness first: it uses a
+      # stand-in gh and no network.
+      - name: The pinned-commit check and the vendor list fetcher (stand-in gh)
+        run: bash scripts/test-check-pins.sh
+      - name: Pinned git commits are on an upstream branch or tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/check-pins.sh
 
   # vendor/ (the WebZjs wasm packages) is pinned by scripts/webzjs-vendor.sha256,
   # the sorted SHA-256 of every file in vendor/:
@@ -112,8 +141,12 @@ jobs:
   #      uploads it as the artifact webzjs-vendor-sha256. Without the file the
   #      run only adds a notice and passes, and nothing is cached; with a stale
   #      file it fails and shows the diff.
-  #   2. gh run download <run-id> -n webzjs-vendor-sha256 -D scripts
-  #      writes scripts/webzjs-vendor.sha256. Compare it with a second
+  #   2. scripts/fetch-vendor-list.sh <run-id>, in a checkout of the commit
+  #      the run built, writes scripts/webzjs-vendor.sha256. It prints the
+  #      run's event, branch and commit, refuses a run of another commit
+  #      (--commit <sha> names it) or a pull request run (unless --allow-pr),
+  #      and downloads into a temporary directory that must hold the list and
+  #      nothing else (audit 2026-11-14, L15). Compare it with a second
   #      from-source run (Run workflow, full_rebuild) before you trust it,
   #      review the diff and commit the file.
   #   3. After the merge, the push to main builds, matches and saves the cache;
@@ -126,6 +159,13 @@ jobs:
     # wasm; the wasm records the compiler's version, so it is part of what
     # scripts/webzjs-vendor.sha256 pins (22.04's default clang is 14).
     runs-on: ubuntu-24.04
+    # What the attest job may sign (review of the release pipeline, item 1): the artifact this
+    # job uploaded, by its id, and the SHA-256 of the hash list as this job wrote it, before
+    # any test tooling ran. An artifact's name says nothing about who uploaded it: another job
+    # of the run, or a later step of this one, could upload something else under it.
+    outputs:
+      release_artifact_id: ${{ steps.upload_release.outputs.artifact-id }}
+      release_list_sha256: ${{ steps.release_list.outputs.sha256 }}
     env:
       # From github.com/wasm-bindgen/wasm-pack/releases. The release publishes
       # no checksum file; this hash was computed from repeated downloads of the
@@ -208,7 +248,7 @@ jobs:
         run: |
           asset="wasm-pack-v${WASM_PACK_VERSION}-x86_64-unknown-linux-musl"
           tgz="$RUNNER_TEMP/$asset.tar.gz"
-          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$tgz" \
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --connect-timeout 20 --max-time 300 -o "$tgz" \
             "https://github.com/wasm-bindgen/wasm-pack/releases/download/v${WASM_PACK_VERSION}/$asset.tar.gz"
           echo "$WASM_PACK_SHA256  $tgz" | sha256sum --check --strict -
           bin="$RUNNER_TEMP/wasm-pack-bin"
@@ -281,7 +321,7 @@ jobs:
               echo "### scripts/webzjs-vendor.sha256 does not exist yet"
               echo
               echo "This build was not checked and vendor/ was not cached. To pin it, commit this list as"
-              echo "\`scripts/webzjs-vendor.sha256\` (\`gh run download $GITHUB_RUN_ID -n webzjs-vendor-sha256 -D scripts\`):"
+              echo "\`scripts/webzjs-vendor.sha256\` (\`scripts/fetch-vendor-list.sh $GITHUB_RUN_ID\` in a checkout of the commit this run built):"
               echo
               echo '```text'
               cat "$list"
@@ -300,7 +340,7 @@ jobs:
             echo "### vendor/ does not match scripts/webzjs-vendor.sha256"
             echo
             echo "If the build inputs changed on purpose (WEBZJS_COMMIT, patches/webzjs, engine/, a tool version, the runner image),"
-            echo "replace the file with this run's list: \`gh run download $GITHUB_RUN_ID -n webzjs-vendor-sha256 -D scripts\`."
+            echo "replace the file with this run's list: \`scripts/fetch-vendor-list.sh $GITHUB_RUN_ID\` (in a checkout of the commit this run built)."
             echo
             echo '```diff'
             cat "$RUNNER_TEMP/webzjs-vendor.diff"
@@ -335,10 +375,90 @@ jobs:
         run: npm run typecheck:vendor
       - name: Production build
         run: npm run build
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # The default lightwalletd server is the literal in src/, never a build setting (audit
+      # 2026-11-14, M6; vite.security.ts buildEnvGuard refuses VITE_ variables). The smoke test
+      # checks the Settings field too.
+      - name: The entry chunk carries the default server
+        run: |
+          entry="$(sed -n 's|.*<script type="module" crossorigin src="/\(assets/index-[A-Za-z0-9_-]*\.js\)".*|\1|p' dist/index.html)"
+          [ -n "$entry" ] && [ -f "dist/$entry" ] || { echo "::error::no entry chunk named in dist/index.html"; exit 1; }
+          grep -F -q "'https://zcash-mainnet.chainsafe.dev'" "dist/$entry" || grep -F -q '"https://zcash-mainnet.chainsafe.dev"' "dist/$entry" || {
+            echo "::error title=Default server::dist/$entry does not contain https://zcash-mainnet.chainsafe.dev"
+            exit 1
+          }
+          echo "dist/$entry carries https://zcash-mainnet.chainsafe.dev"
+      # What the celari-app Worker needs from the build (audit 2026-11-14, H1.4): the headers
+      # file and the 404 page, and every file over Cloudflare's 25 MiB static asset limit listed
+      # in deploy/cloudflare/engines.json (served from R2). deploy/release.sh refuses a build
+      # whose engine is not listed; this says so on the pull request that changes the engine.
+      - name: The build has what the Worker deploys
+        run: |
+          [ -f dist/404.html ] || { echo "::error::dist/404.html is missing"; exit 1; }
+          cmp -s public/_headers dist/_headers || { echo "::error::dist/_headers is not public/_headers"; exit 1; }
+          while IFS= read -r -d '' f; do
+            path="/${f#dist/}" size="$(wc -c < "$f")" sum="$(sha256sum "$f" | cut -c 1-64)"
+            if ! jq -e --arg p "$path" --argjson s "$size" --arg h "$sum" 'any(.[]; .path == $p and .size == $s and .sha256 == $h)' deploy/cloudflare/engines.json > /dev/null; then
+              echo "::warning title=Engine not in deploy/cloudflare/engines.json::$path ($size bytes) is over 25 MiB; deploy/release.sh will refuse this build until deploy/cloudflare/engines.json lists {\"path\": \"$path\", \"size\": $size, \"sha256\": \"$sum\"} and wrangler.toml routes it (run_worker_first)."
+            else
+              echo "$path is a listed engine ($size bytes)"
+            fi
+          done < <(find dist -type f -size +26214400c -print0)
+      # The security contact (audit 2026-11-14, L13; RFC 9116). Vite copies public/.well-known/
+      # into dist/; the release upload keeps it with include-hidden-files, and the attest job
+      # checks that it arrived. scripts/security-txt.mjs: the file is there, has the site's
+      # Canonical line and one Expires. From 60 days before Expires this step warns (an
+      # annotation), so the file is renewed in time (public/ and landing/public/, SECURITY.md);
+      # it fails only once the date has passed. This job is one a release needs, and a near
+      # date must not keep an urgent fix from shipping (review of the release pipeline, item 17).
+      - name: dist/.well-known/security.txt is current
+        run: node scripts/security-txt.mjs dist/.well-known/security.txt https://app.celariwallet.com
+
+      # The release artifact (audit 2026-11-14, H1.1). Right after the build, before any test
+      # tooling runs, dist/ is copied out of the workspace and its hash list is written next
+      # to the copy, in the format of scripts/webzjs-vendor.sha256:
+      #   (cd dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum)
+      # The copy is what ships: artifact celari-release holds dist/ and
+      # release/celari-dist.sha256, and only a push to main built from source (and checked
+      # against scripts/webzjs-vendor.sha256) uploads it. Pull request, schedule and manual
+      # runs build and smoke-test the same way but upload nothing. The attest job signs the
+      # list only once this whole job passed (needs: webzjs), so a failed smoke test means no
+      # attestation, and deploy/release.sh deploys only attested runs.
+      - name: Hash list of dist/
+        id: release_list
+        run: |
+          # Files and directories only, since the list only covers files; names go to the
+          # log through ls -b / cat -v, as in the vendor/ checks above.
+          odd="$(find dist ! -type f ! -type d -exec ls -ldb -- {} +)" || odd="dist/ cannot be listed"
+          if [ -n "$odd" ]; then
+            printf 'Not a regular file or directory:\n%s\n' "$odd" | cat -v
+            echo "::error title=dist/ holds entries that are not regular files::see the log"
+            exit 1
+          fi
+          rel="$RUNNER_TEMP/celari-release"
+          rm -rf "$rel"
+          mkdir -p "$rel/release"
+          cp -R dist "$rel/dist"
+          list="$rel/release/celari-dist.sha256"
+          (cd "$rel/dist" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$list"
+          # The copy is dist/ as built.
+          (cd dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) | cmp - "$list"
+          [ -s "$list" ] || { echo "::error::dist/ has no files"; exit 1; }
+          echo "SHA-256 of dist/ ($(wc -l < "$list") files):"
+          cat -v "$list"
+          list_sha256="$(sha256sum "$list" | cut -d ' ' -f 1)"
+          echo "SHA-256 of the list: $list_sha256"
+          echo "sha256=$list_sha256" >> "$GITHUB_OUTPUT"
+      - name: Upload the release artifact (push to main, built from source)
+        id: upload_release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.plan.outputs.from_source == 'true' && steps.plan.outputs.have_list == 'true' && steps.check.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: celari-dist
-          path: dist
+          name: celari-release
+          path: ${{ runner.temp }}/celari-release/
+          # dist/.well-known/ (security.txt) would be left out otherwise, and the attest job's
+          # check of the list would fail.
+          include-hidden-files: true
+          if-no-files-found: error
       - run: npx playwright install --with-deps chromium
       - name: Mainnet smoke test (real engine)
         run: npm run test:e2e:real
@@ -347,3 +467,100 @@ jobs:
         with:
           name: playwright-traces
           path: test-results
+
+  # Signs release/celari-dist.sha256 of the celari-release artifact with a build provenance
+  # attestation (audit 2026-11-14, H1.2), which deploy/release.sh verifies before deploying.
+  # A job of its own so that only it holds id-token: write and attestations: write, and it
+  # runs no repository or third-party code besides the two pinned actions: no checkout, the
+  # pinned vendor list is fetched as one file through the API. needs: webzjs, so it runs only
+  # when the build, the list, the upload and the smoke test all succeeded. It downloads the
+  # artifact the build job uploaded by its id, not by its name, and signs the list only if it
+  # hashes to what the build job wrote (review of the release pipeline, item 1).
+  attest:
+    name: Attest the release hash list
+    needs: webzjs
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Without an id the download below would take every artifact of the run.
+      - name: The build job named its artifact and its hash list
+        env:
+          ARTIFACT_ID: ${{ needs.webzjs.outputs.release_artifact_id }}
+          LIST_SHA256: ${{ needs.webzjs.outputs.release_list_sha256 }}
+        run: |
+          if [[ ! "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || [[ ! "$LIST_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error title=celari-release::the build job gave no artifact id or no SHA-256 of the hash list; nothing is signed"
+            exit 1
+          fi
+          echo "artifact $ARTIFACT_ID, release/celari-dist.sha256 $LIST_SHA256"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.webzjs.outputs.release_artifact_id }}
+          path: ${{ runner.temp }}/rel
+      - name: Check the artifact against its hash list
+        working-directory: ${{ runner.temp }}/rel
+        env:
+          LIST_SHA256: ${{ needs.webzjs.outputs.release_list_sha256 }}
+        run: |
+          # The list in the downloaded artifact is the one the build job wrote.
+          got="$(sha256sum release/celari-dist.sha256 2>/dev/null | cut -d ' ' -f 1)" || got=""
+          if [ -z "$LIST_SHA256" ] || [ "$got" != "$LIST_SHA256" ]; then
+            echo "::error title=celari-release::release/celari-dist.sha256 of the downloaded artifact hashes to '$got'; the build job wrote $LIST_SHA256. Nothing is signed."
+            exit 1
+          fi
+          odd="$(find . ! -type f ! -type d -exec ls -ldb -- {} +)" || odd="the artifact cannot be listed"
+          if [ -n "$odd" ]; then
+            printf 'Not a regular file or directory:\n%s\n' "$odd" | cat -v
+            echo "::error title=celari-release::entries that are not regular files or directories"
+            exit 1
+          fi
+          top="$(find . -mindepth 1 -maxdepth 1 -print | LC_ALL=C sort)"
+          inner="$(find release -mindepth 1 -print)"
+          if [ "$top" != $'./dist\n./release' ] || [ "$inner" != release/celari-dist.sha256 ] || [ ! -d dist ]; then
+            printf 'Top level:\n%s\nrelease/:\n%s\n' "$top" "$inner" | cat -v
+            echo "::error title=celari-release::the artifact must hold exactly dist/ and release/celari-dist.sha256"
+            exit 1
+          fi
+          (cd dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$RUNNER_TEMP/recomputed.sha256"
+          if ! cmp -s release/celari-dist.sha256 "$RUNNER_TEMP/recomputed.sha256"; then
+            diff -u release/celari-dist.sha256 "$RUNNER_TEMP/recomputed.sha256" | cat -v || true
+            echo "::error title=celari-release::dist/ does not match release/celari-dist.sha256"
+            exit 1
+          fi
+          # Hidden files reach the artifact only with include-hidden-files (upload step).
+          if [ ! -f dist/.well-known/security.txt ]; then
+            echo "::error title=celari-release::dist/.well-known/security.txt is missing (hidden files dropped?)"
+            exit 1
+          fi
+          echo "dist/ matches release/celari-dist.sha256 ($(wc -l < release/celari-dist.sha256) files)."
+      - name: The engine in the list is the pinned one
+        working-directory: ${{ runner.temp }}/rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          pinned="$RUNNER_TEMP/webzjs-vendor.sha256"
+          gh api "repos/$REPO/contents/scripts/webzjs-vendor.sha256?ref=$SHA" -H 'Accept: application/vnd.github.raw' > "$pinned"
+          [ -s "$pinned" ] || { echo "::error::scripts/webzjs-vendor.sha256 at $SHA is empty"; exit 1; }
+          wasm="$(grep -E '\.wasm$' release/celari-dist.sha256 | cut -c 1-64)"
+          [ -n "$wasm" ] || { echo "::error::release/celari-dist.sha256 lists no .wasm"; exit 1; }
+          status=0
+          for hash in $wasm; do
+            if ! grep -q "^$hash  " "$pinned"; then
+              echo "::error title=celari-release::a wasm in dist/ ($hash) is not in scripts/webzjs-vendor.sha256 at $SHA"
+              status=1
+            fi
+          done
+          [ "$status" = 0 ] && echo "Every wasm in dist/ is in scripts/webzjs-vendor.sha256 at $SHA."
+          exit "$status"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/rel/release/celari-dist.sha256

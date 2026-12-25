@@ -69,6 +69,8 @@ export const tr: Record<MessageKey, string> = {
   'password.creating': 'Cüzdan oluşturuluyor…',
   'password.walletExists':
     'Bu arada başka bir sekme bu tarayıcıya bir cüzdan ekledi; bu yüzden bu cüzdan kaydedilmedi ve hiçbir şey değiştirilmedi. O cüzdanı açmak için sayfayı yenile. Yerine bunu koymak istersen önce onu kilit ekranından ya da Ayarlar’dan kaldır.',
+  'password.serverNotAnswering':
+    'Sunucu yanıt vermedi; Celari ağın hangi blokta olduğunu bilemediği için cüzdanı henüz oluşturmadı. Bağlantını kontrol edip tekrar dene.',
 
   'restore.title': 'Cüzdanı geri yükle',
   'restore.modeSeed': 'Kurtarma kelimeleri',
@@ -109,6 +111,9 @@ export const tr: Record<MessageKey, string> = {
     'Şifreyi kurtarmanın yolu yok. Cüzdanı bu tarayıcıdan silip görüntüleme anahtarınla (uview1…) yeniden ekleyebilirsin.',
   'unlock.autoLocked': '{n} dakika işlem yapılmadığı için otomatik olarak kilitlendi.',
   'unlock.autoLockedHidden': 'Bu sekme 1 dakika arka planda kaldığı için otomatik olarak kilitlendi.',
+  'unlock.serverCustom': 'Sunucu: {host} (varsayılan değil). Kilidi açınca eşitleme bu sunucu üzerinden yapılır.',
+  'unlock.serverInvalid': 'Kayıtlı sunucu adresi geçerli değil; hiçbir yere bağlanılmıyor.',
+  'unlock.useDefaultServer': 'Varsayılan sunucuyu kullan',
   'unlock.softLocked':
     'Eşitleme, ilerlemesi kaydedilene kadar arka planda sürüyor; böylece uzun bir geri yükleme boşa gitmez.',
   'unlock.upgradeRescan':
@@ -119,9 +124,69 @@ export const tr: Record<MessageKey, string> = {
     'Celari bu cüzdanın kayıtlı verilerini okuyamadı, bu yüzden hiçbir şeyi değiştirmedi. Sayfayı yenileyip tekrar dene. Sorun sürerse cüzdanı bu tarayıcıdan silip görüntüleme anahtarınla (uview1…) yeniden ekleyebilirsin.',
   'unlock.dbNewer':
     'Bu cüzdan, şu an çalışan sürümden daha yeni bir Celari sürümüyle kaydedilmiş; bu sürüm onu açamıyor. Hiçbir şey değiştirilmedi, paran güvende. Yeni sürümü almak için sayfayı yenile.',
+  'unlock.walletMismatch':
+    'Bu tarayıcıda kayıtlı cüzdan verileri birbiriyle uyuşmuyor: değiştirilmiş, belki başka biri tarafından. Hiçbir şey açılmadı ya da değiştirilmedi. Cüzdanı bu tarayıcıdan silip kendi kurtarma kelimelerinle yeniden yükle.',
+  'unlock.walletMismatchView':
+    'Bu tarayıcıda kayıtlı cüzdan verileri birbiriyle uyuşmuyor: değiştirilmiş, belki başka biri tarafından. Hiçbir şey açılmadı ya da değiştirilmedi. Cüzdanı bu tarayıcıdan silip kendi görüntüleme anahtarınla (uview1…) yeniden ekle.',
+  'unlock.rebuildTitle': 'Bu cüzdan yeniden oluşturulsun mu?',
+  'unlock.rebuildMissing': 'Bu cüzdanın kayıtlı verileri eksik.',
+  'unlock.rebuildOldFormat': 'Bu cüzdanın kayıtlı verileri Celari’nin eski bir sürümüyle yazılmış.',
+  'unlock.rebuildConsent':
+    'Celari bunu cüzdanla birlikte saklanan kurtarma kelimelerinden yeniden oluşturup zinciri {height}. bloktan itibaren yeniden tarayabilir; bu bir saati aşabilir. Bunu beklemiyorsan biri bu cüzdanı değiştirmiş olabilir: yeniden oluşturma; cüzdanı silip kendi kurtarma kelimelerinle yeniden yükle. Yeniden oluşturmak için şifreni tekrar gir.',
+  'unlock.rebuildConsentView':
+    'Celari bunu cüzdanla birlikte saklanan görüntüleme anahtarından yeniden oluşturup zinciri {height}. bloktan itibaren yeniden tarayabilir; bu bir saati aşabilir. Bunu beklemiyorsan biri bu cüzdanı değiştirmiş olabilir: yeniden oluşturma; cüzdanı silip kendi görüntüleme anahtarınla yeniden ekle. Yeniden oluşturmak için şifreni tekrar gir.',
+  'unlock.rebuildButton': 'Yeniden oluştur ve tara',
 
   'upgrade.rescanning':
     'Celari yeni Zcash ağ kuralları için güncellendi ve bu cüzdanı başlangıç bloğundan itibaren yeniden tarıyor. Bu biraz sürebilir, eski bir cüzdanda bir saati aşabilir; tarama yalnızca Celari’nin kilidi açıkken ilerler: cüzdan kilitlendiğinde ({minutes} dakika işlem yapılmayınca ya da sekme 1 dakika arka planda kalınca) durur, kilidi açınca devam eder. Bitene kadar bu sekmeyi açık ve önde tut ya da Ayarlar’dan otomatik kilit süresini uzat. Paran güvende; bakiye ve geçmiş tarama ilerledikçe tamamlanır.',
+  'upgrade.vaultV1':
+    'Celari bu cüzdanın kurtarma kelimelerinin saklanma biçimini güncelledi. Bunu yalnızca bir kez görürsün, o da cüzdan {date} tarihinde ya da daha önce Celari ile oluşturulduysa ve o günden beri açılmadıysa. Bu cüzdanı bu tarayıcıda {date} sonrasında açtıysan biri onu değiştirmiş olabilir: Al ekranındaki adresi daha önce kullandığın bir adresle karşılaştır ya da cüzdanı silip kendi kurtarma kelimelerinle yeniden yükle.',
+  'upgrade.vaultV1View':
+    'Celari bu cüzdanın görüntüleme anahtarının saklanma biçimini güncelledi. Bunu yalnızca bir kez görürsün, o da cüzdan {date} tarihinde ya da daha önce Celari’ye eklendiyse ve o günden beri açılmadıysa. Bu cüzdanı bu tarayıcıda {date} sonrasında açtıysan biri onu değiştirmiş olabilir: Al ekranındaki adresi daha önce kullandığın bir adresle karşılaştır ya da cüzdanı silip kendi görüntüleme anahtarınla yeniden ekle.',
+  'upgrade.vaultV1Dismiss': 'Anladım',
+
+  // İsteğe bağlı onarım taraması (denetim 2026-11-14, REPAIR): öneri, onayı ve ardından gelen tarama.
+  'repair.offer.conflict':
+    'Celari bu cüzdanı eşitleyemiyor: kaydettiği zincir verileri sunucunun bildirdikleriyle uyuşmuyor, bu yüzden her eşitleme başarısız oluyor. Paran güvende. Yanlış zincir bildiren bir sunucu da aynı hataya yol açar: önce Ayarlar’dan güvendiğin başka bir sunucu seç. Eşitleme orada da başarısız olursa cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltir.',
+  'repair.offer.range':
+    'Bu cüzdanın kayıtlı verilerinde geçerli hiçbir Zcash zincirinde bulunamayacak tutarlar var; bu yüzden Celari bakiyeyi hesaplayamıyor ve kayıtlı cüzdanın üzerine hiçbir şey kaydetmiyor. Paran güvende. Böyle tutarlar bir sunucudan gelir: önce Ayarlar’dan güvendiğin başka bir sunucu seç, sonra cüzdanı onar; onarım cüzdanı yeniden tarar ve sorunu düzeltir.',
+  'repair.offer.summary':
+    'Celari bu cüzdanın bakiyesini kayıtlı verilerinden hesaplayamıyor; bu yüzden bakiye gösterilmiyor ve Celari bunu yapabilene kadar kayıtlı cüzdanın üzerine hiçbir şey kaydetmiyor. Paran güvende. Cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltebilir.',
+  'repair.offer.stuck':
+    'Eşitleme 30 dakikadan uzun süredir aynı hatayla başarısız oluyor ve hiç ilerlemiyor. Çoğu zaman neden sunucudur: önce Ayarlar’dan güvendiğin başka bir sunucu seç. Eşitleme orada da başarısız olursa cüzdanı onarmak onu yeniden tarar; bu, sorunu düzeltebilir. Paran güvende.',
+  'repair.openSettings': 'Ayarları aç',
+  'repair.open': 'Bu cüzdanı onar…',
+  'repair.confirmTitle': 'Bu cüzdan onarılsın mı?',
+  'repair.confirmIntro':
+    'Celari bu cüzdan için zinciri {height}. bloktan itibaren yeniden tarayacak. Sen onaylayana kadar hiçbir şey değişmez.',
+  'repair.kept':
+    'Korunur: hesapların ve adreslerin, gönderdiğin ödemeler ve notları, bu cüzdanın oluşturduğu geçmiş.',
+  'repair.dropped':
+    'Silinir ve taramayla yeniden oluşturulur: aldığın ödemeler ve bakiyelerin, bir de sunucunun bildirdiği şeffaf paran.',
+  'repair.balance':
+    'Bakiyen önce sıfır görünür, tarama ilerledikçe tamamlanır. Şeffaf paran ilk eşitlemede geri gelir.',
+  'repair.duration':
+    'Tarama {height}. bloktan başlar ve eski bir cüzdanda bir saati aşabilir. Yalnızca Celari’nin kilidi açıkken ilerler.',
+  'repair.spending': 'Gönderme ve gizliye aktarma, tarama bitene kadar bekler.',
+  'repair.copy': 'Cüzdan verilerinin şimdiki hâlinin bir kopyası, tarama bitene kadar bu tarayıcıda saklanır.',
+  'repair.confirm': 'Onar ve yeniden tara',
+  'repair.running': 'Onarılıyor…',
+  'repair.failed': 'Cüzdan onarılmadı. Hiçbir şey değiştirilmedi: cüzdan eskisi gibi duruyor.',
+  'repair.rescanning':
+    'Bu cüzdan onarıldı ve {height}. bloktan itibaren yeniden taranıyor. Bakiyen önce sıfır görünür, tarama ilerledikçe tamamlanır; şeffaf paran ilk eşitlemede geri gelir. Gönderme ve gizliye aktarma tarama bitene kadar bekler. Tarama yalnızca Celari’nin kilidi açıkken ilerler: cüzdan kilitlendiğinde ({minutes} dakika işlem yapılmayınca ya da sekme 1 dakika arka planda kalınca) durur, kilidi açınca devam eder. Paran güvende.',
+  'repair.rescanningView':
+    'Bu cüzdan onarıldı ve {height}. bloktan itibaren yeniden taranıyor. Bakiye önce sıfır görünür, tarama ilerledikçe tamamlanır; şeffaf para ilk eşitlemede geri gelir. Tarama yalnızca Celari’nin kilidi açıkken ilerler: cüzdan kilitlendiğinde ({minutes} dakika işlem yapılmayınca ya da sekme 1 dakika arka planda kalınca) durur, kilidi açınca devam eder.',
+  'repair.rescanningLocked':
+    'Bu cüzdan onarıldı ve başlangıç bloğundan itibaren yeniden taranıyor. Tarama cüzdan açıkken sürer. Paran güvende.',
+  'repair.spendWait': 'Cüzdan onarımdan sonra yeniden taranıyor. Tarama bitince devam edebilirsin.',
+  'repair.unlock.conflict': 'Celari bu cüzdanın kayıtlı verilerini açamıyor: içindeki zincir kayıtları birbiriyle çelişiyor.',
+  'repair.unlock.range':
+    'Celari bu cüzdanın kayıtlı verilerini açamıyor: içinde geçerli hiçbir Zcash zincirinde bulunamayacak tutarlar var.',
+  'repair.unlockConsent':
+    'Celari bunu onarabilir: verileri cüzdanla birlikte saklanan kurtarma kelimelerinden yeniden oluşturup zinciri {height}. bloktan itibaren yeniden tarar; bu bir saati aşabilir. Hesapların kalır; ödemeler, bakiyeler ve geçmiş, tarama onları buldukça geri gelir. Bakiye önce sıfır görünür, şeffaf paran ilk eşitlemede geri gelir; gönderme ve gizliye aktarma tarama bitene kadar bekler. Kayıtlı verilerin şimdiki hâlinin bir kopyası o zamana kadar bu tarayıcıda saklanır. Bunu beklemiyorsan biri bu cüzdanı değiştirmiş olabilir: onarma; cüzdanı silip kendi kurtarma kelimelerinle yeniden yükle. Onarmak için şifreni tekrar gir.',
+  'repair.unlockConsentView':
+    'Celari bunu onarabilir: verileri cüzdanla birlikte saklanan görüntüleme anahtarından yeniden oluşturup zinciri {height}. bloktan itibaren yeniden tarar; bu bir saati aşabilir. Hesapların kalır; ödemeler, bakiyeler ve geçmiş, tarama onları buldukça geri gelir. Bakiye önce sıfır görünür, şeffaf para ilk eşitlemede geri gelir. Kayıtlı verilerin şimdiki hâlinin bir kopyası tarama bitene kadar bu tarayıcıda saklanır. Bunu beklemiyorsan biri bu cüzdanı değiştirmiş olabilir: onarma; cüzdanı silip kendi görüntüleme anahtarınla yeniden ekle. Onarmak için şifreni tekrar gir.',
+  'repair.unlockButton': 'Onar ve aç',
 
   'nav.home': 'Bakiye',
   'nav.receive': 'Al',
@@ -143,6 +208,9 @@ export const tr: Record<MessageKey, string> = {
   'engine.stopped':
     'Celari’nin cüzdan motoru durdu (belleği yetmedi ya da iç bir hata oluştu) ve bu sekmede devam edemiyor. Paran güvende; şimdiye kadar kaydedilen her şey duruyor. Kaldığı yerden sürmesi için Celari’yi yeniden yükle.',
   'engine.reload': 'Celari’yi yeniden yükle',
+  'engine.reloadPending': 'Celari, ödeme bitince yeniden yüklenecek (en fazla 5 dakika).',
+  'data.summaryProblem':
+    'Celari bu cüzdanın bakiyesini kayıtlı verilerinden hesaplayamıyor; bu yüzden bakiye gösterilmiyor ve Celari bunu yapabilene kadar kayıtlı cüzdanın üzerine hiçbir şey kaydetmiyor. Paran güvende.',
   'sync.firstSyncNote': 'Eşitleme sürüyor. Bitene kadar bakiye eksik görünebilir.',
 
   'network.outdatedTitle': 'Celari Zcash ağının gerisinde kaldı',
@@ -177,9 +245,9 @@ export const tr: Record<MessageKey, string> = {
   'home.orchardNote':
     'Gizli bakiyenin {amount} ZEC’lik kısmı Orchard havuzunda ve her zamanki gibi harcanabilir. Ondan yapılan bir ödeme yeni gizli havuz Ironwood’a geçer ve geçen tutar zincirde görünür (ZIP 318 turnike kuralı). Para üstü Orchard’da kalır, bu yüzden ondan yapılan her yeni ödeme yeniden geçer. Celari henüz Ironwood’a gizli ve kademeli bir taşıma sunmuyor.',
   'home.saplingNote':
-    'Gizli bakiyenin {amount} ZEC’lik kısmı eski Sapling havuzunda. Celari ondan bir ödeme yaptığında harcadığı her Sapling notunun değerinin tamamı Ironwood’a geçer ve zincirde görünür. Ironwood’un tek başına karşıladığı ödemeler ona dokunmaz.',
+    'Gizli bakiyenin {amount} ZEC’lik kısmı eski Sapling havuzunda. Celari ondan bir ödeme yaptığında harcadığı her Sapling notunun değerinin tamamı Ironwood’a geçer ve zincirde görünür. Ironwood’un tek başına karşıladığı ödemeler ona dokunmaz. Zcash bu havuzu emekliye ayırıyor: NU8 güncellemesinden beri para buradan yalnızca çıkabiliyor ve havuzun tamamen durdurulması önerildi. Bu parayı bir an önce taşımanı öneririz: bakiyenin tümünü (Tümü) Al ekranındaki kendi adresine gönder.',
   'home.saplingNoteViewOnly':
-    'Bu bakiyenin {amount} ZEC’lik kısmı eski Sapling havuzunda. Ironwood’a geçtiğinde değeri zincirde görünür.',
+    'Bu bakiyenin {amount} ZEC’lik kısmı eski Sapling havuzunda. Ironwood’a geçtiğinde değeri zincirde görünür. Zcash bu havuzu emekliye ayırıyor: NU8 güncellemesinden beri para buradan yalnızca çıkabiliyor ve havuzun tamamen durdurulması önerildi. Bu parayı, kurtarma cümlesinin olduğu cüzdandan bir an önce taşımanı öneririz.',
   'home.orchardNoteViewOnly':
     'Bu bakiyenin {amount} ZEC’lik kısmı Orchard havuzunda. Yeni gizli para artık Ironwood havuzuna gidiyor; Orchard’daki para Ironwood’a geçtiğinde geçen tutar zincirde görünür (ZIP 318 turnike kuralı).',
   'home.orchardMigrateNoticeViewOnly':
@@ -214,6 +282,8 @@ export const tr: Record<MessageKey, string> = {
   'receive.showUnified': 'Gizli adrese dön',
   'receive.noTransparent': 'Bu anahtarın şeffaf adresi yok.',
   'receive.preparing': 'Yeni bir adres hazırlanıyor…',
+  'receive.notReady': 'Celari henüz gizli bir adres hazırlayamadı. Cüzdan büyük olasılıkla eşitleniyor; biraz sonra tekrar dene.',
+  'receive.retry': 'Tekrar dene',
   'receive.freshNote':
     'Gizliliğin için Celari bu ekranı her açtığında yeni bir adres gösterir. Önceki adreslerin de çalışmaya devam eder.',
   'receive.previousNote':
@@ -223,12 +293,12 @@ export const tr: Record<MessageKey, string> = {
 
   'send.title': 'ZEC gönder',
   'send.to': 'Alıcı adresi',
-  'send.toPlaceholder': 'u1…, zs1…, t1… veya zcash: bağlantısı',
+  'send.toPlaceholder': 'u1…, t1… veya zcash: bağlantısı',
   'send.amount': 'Tutar (ZEC)',
   'send.max': 'Tümü',
   'send.available': 'Gönderilebilir gizli bakiye: {amount} ZEC',
   'send.fee':
-    'Ağ ücreti en az {amount} ZEC. ZIP 317 adım başına 0,00005 ZEC alır: ödemenin kullandığı her gizli havuz, orada harcanan ve oluşturulan notlardan hangisi çoksa o kadar adım sayılır, en az iki; her şeffaf çıktı da bir adımdır. Ödenen ücret Geçmiş’te görünür.',
+    'Ağ ücreti en az {amount} ZEC. ZIP 317 adım başına 0,00001 ZEC alır: ödemenin kullandığı her gizli havuz, orada harcanan ve oluşturulan notlardan hangisi çoksa o kadar adım sayılır, en az iki; her şeffaf çıktı da bir adımdır. Ödenen ücret Geçmiş’te görünür.',
   'send.atLeast': 'en az {amount} ZEC',
   'send.review': 'Gözden geçir',
   'send.confirmTitle': 'Gönderimi onayla',
@@ -254,6 +324,10 @@ export const tr: Record<MessageKey, string> = {
   'send.err.address.testnet': 'Bu bir test ağı adresi. Celari ana ağda çalışır.',
   'send.err.address.texUnsupported':
     'Celari henüz TEX adreslerine ödeme yapamıyor: böyle bir ödeme birbirine bağlı iki işlem gerektirir ve Celari’nin motoru bunları kuramıyor. Hiçbir şey gönderilmez; borsadan bir t1 ya da birleşik adres iste.',
+  'send.err.address.saplingClosed':
+    'Bu adres yalnızca eski Sapling havuzuna para alır. NU8 ağ güncellemesinden (Aralık 2026) beri bu havuza yeni para giremiyor. Alıcıdan daha yeni bir birleşik adres (u1…) iste.',
+  'send.err.address.pqUnsupported':
+    'Bu adreste yalnızca kuantum sonrası (post-quantum) bir alıcı var; Celari henüz buna ödeme yapamıyor. Alıcıdan Orchard alıcısı olan bir birleşik adres iste.',
   'send.err.amount.empty': 'Tutarı gir.',
   'send.err.amount.invalid': 'Geçersiz tutar.',
   'send.err.amount.tooManyDecimals': 'En fazla 8 ondalık basamak girebilirsin.',
@@ -281,6 +355,38 @@ export const tr: Record<MessageKey, string> = {
     'Hiçbir şey gönderilmedi: işlem hazırlanırken bir ağ yükseltmesi etkinleşti, bu yüzden bu işlem hiçbir bloğa giremezdi. Tekrar dene; yeni kurallarla yeni bir işlem oluşturulur.',
   'send.refused.expired':
     'Hiçbir şey gönderilmedi: işlemin süresi bir bloğa giremeden dolacaktı. Tekrar dene; yeni bir işlem oluşturulur.',
+  // Denetim 2026-11-14, M2: tek blok; saatin ilerisindeki sunucu için başlık da burada.
+  'send.refused.walletTipAhead':
+    'Hiçbir şey gönderilmedi: bu cüzdan, sunucuda bulunmayan blokları eşitlemiş; şimdi hazırlanan bir ödemenin süresinin zamanında dolacağına güvenilemez. Ayarlar’dan güvendiğin başka bir sunucu seç; durum sürerse cüzdanı onar.',
+  'send.refused.tipAboveClock':
+    'Hiçbir şey gönderilmedi: sunucunun bildirdiği zincir, bu cihazın tarih ve saatinin izin verdiğinden ileride. Cihazının saatini kontrol et (tarih, saat ve saat dilimi). Saat doğruysa sunucu henüz var olmayan bloklar bildiriyor: Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  'send.refused.tipTimeImplausible':
+    'Hiçbir şey gönderilmedi: bu cüzdanın eşitlediği en yeni bloklar bu cihazın tarih ve saatiyle uyuşmuyor. Cihazının saatini kontrol et (tarih, saat ve saat dilimi) ya da Ayarlar’dan güvendiğin başka bir sunucu seç; sonra tekrar dene.',
+  'send.refused.expiryTooFar':
+    'Hiçbir şey gönderilmedi: işlem, ağın ilerisindeki bir zincire göre hazırlanmıştı; bu yüzden olması gerekenden çok daha uzun süre geçerli kalacaktı. Tekrar dene; yeni bir işlem oluşturulur.',
+  'send.refused.serverNotAnswering':
+    'Hiçbir şey gönderilmedi: sunucu, işlem gönderilmeden hemen önce yanıt vermeyi bıraktı. Tekrar dene; yine olursa Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  // Denetim 2026-11-14, M2, çakışma kuralı (patches/webzjs/0008).
+  'send.refused.earlierSendUnresolved':
+    'Hiçbir şey gönderilmedi: onaylanmamış önceki bir ödeme hâlâ gerçekleşebilir. İkisinden yalnızca birinin gerçekleşebilmesi için bu ödemenin aynı paranın bir kısmını kullanması gerekiyor ve şu an kullanamıyor: o para önceki ödemenin süresinin dolmasını ya da son ödemenin onaylanmasını bekliyor olabilir ya da bu tutar için yetersiz kalabilir. Birkaç dakika sonra ya da daha küçük bir tutarla tekrar dene. Böyle devam ederse Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  'send.refused.earlierSendBlocked':
+    'Hiçbir şey gönderilmedi: onaylanmamış önceki bir ödeme hâlâ gerçekleşebilir ve bunu önlemek için o ödemenin parasından hiçbiri kullanılamıyor (başka bir yerde harcanmış). Ağın, o ödemenin gerçekleşebileceği noktayı kesin olarak geçtiği ana kadar bu cüzdan hiçbir şey göndermez; böylece iki kez ödeme yapamazsın. Bu cihazın saatine göre bu yaklaşık {when} (tahmini); daha erken de olabilir. Paran güvende. Bir yanlışlık varsa Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  // Onay adımında aynı adrese yapılmış önceki ödemeler (lib/earlierPayments.ts): M2'nin çakışma
+  // kuralının kapsayamadığı, süresi dolmuş görünüp sunucunun sonradan madenlendi dediği ödeme.
+  'send.refused.earlierPaymentsChanged':
+    'Hiçbir şey gönderilmedi: sen onaylarken bu adrese yapılmış önceki bir ödemenin durumu değişti. Şimdi gösterilene bak, sonra yeniden onayla.',
+  'send.earlier.title': 'Bu adrese daha önce gönderdin',
+  'send.earlier.check': 'Bunun aynı ödemenin tekrarı olmadığından emin ol.',
+  'send.earlier.changed':
+    'Sen onaylarken bu adrese yapılmış önceki bir ödemenin durumu değişti. Hiçbir şey gönderilmedi. Şimdi gösterilene bak, sonra şifrenle yeniden onayla.',
+  // Denetim düzeltmelerinin incelemesi (tek blok): zincirin ucuna kadar taramamış cüzdan ve
+  // sunucunun hiçbir zincirde bulunmayan veri gönderdiği eşitleme (asla onarım gerekçesi değil).
+  'send.refused.stillSyncing':
+    'Hiçbir şey gönderilmedi: bu cüzdan en yeni bloğa kadar eşitlemeyi henüz bitirmedi; ödeme ancak bittikten sonra hazırlanabilir. Eşitleme bitene kadar bekle, sonra tekrar dene. Eşitleme bitmiyorsa sunucu, bildirdiği blokları vermiyor olabilir: Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  'sync.serverDataRefused':
+    'Sunucu, geçerli hiçbir Zcash zincirinde bulunmayan veri gönderdi. Celari bunu reddetti ve kaydetmedi; paran güvende. Bu sunucuyla eşitleme sürdürülemez: Ayarlar’dan güvendiğin başka bir sunucu seç.',
+  'network.serverAhead':
+    'Celari’nin kullandığı sunucu, bu cihazın tarih ve saatine göre henüz var olamayacak bloklar bildiriyor. Ya bu cihazın saati geride (cihazının saatini kontrol et: tarih, saat ve saat dilimi) ya da sunucu gerçek zinciri bildirmiyor (Ayarlar’dan güvendiğin başka bir sunucu seç). Celari saatin izin verdiğinden ötesini eşitlemez; o zamana kadar gönderme ve gizliye aktarma kapalı kalır. Hiçbir şey kaybolmaz.',
   'send.unsaved':
     'Bu tarayıcı, bu işlemden sonra cüzdanı kaydedemedi. İşlem yine de gönderilmiş olabilir: yeniden ödeme yapma. Bu sayfayı açık tut; Celari bir sonraki eşitlemede yeniden dener. Kayıt başarılı olana kadar sayfa yenilenirse işlem, Geçmiş’te ancak madenlendiğinde görünür.',
   'send.maybeSent':
@@ -311,14 +417,15 @@ export const tr: Record<MessageKey, string> = {
   'send.kind.unifiedPublic': 'Birleşik · herkese açık',
   'send.kind.unifiedPartial': 'Birleşik · kısmen gizli',
   'send.kind.unified': 'Birleşik adres',
-  'send.kind.sapling': 'Sapling · kısmen gizli',
+  'send.kind.sapling': 'Sapling · yeni ödemeye kapalı',
   'send.kind.transparent': 'Şeffaf · herkese açık',
   'send.kind.tex': 'TEX · herkese açık',
   'send.previewTitle': 'Ödeme özeti',
   'send.total': 'Toplam',
   'send.outcome.shielded': 'Gizli ödeme: alıcı ve not zincirde gizli kalır.',
   'send.outcome.partial':
-    'Kısmen gizli ödeme: alıcı ve not gizli kalır, ama eski Sapling havuzuna geçen tutar zincirde görülebilir.',
+    'Kısmen gizli ödeme: alıcı ve not gizli kalır, ama havuzlar arasında geçen tutar zincirde görülebilir.',
+  'send.outcome.unpayable': 'Celari bu adrese ödeme yapamaz.',
   'send.outcome.fromOrchard':
     'Kısmen gizli ödeme: alıcı ve not gizli kalır, ama ödeme Orchard’daki paranla yapılır ve Orchard’dan Ironwood’a geçen tutar zincirde görünür (ZIP 318 turnike kuralı).',
   'send.outcome.fromSapling':
@@ -388,6 +495,8 @@ export const tr: Record<MessageKey, string> = {
   'settings.serverTrust':
     'Celari bu sunucunun zincir hakkında söylediklerine inanır: dürüst olmayan bir sunucu hiç olmamış ödemeleri gösterebilir, gerçek ödemeleri gizleyebilir ya da gönderdiklerini iletmeyebilir. Yalnızca güveniyorsan kaydet ve büyük bir gelen ödemeye güvenmeden önce onu başka bir sunucuda ya da bir blok gezgininde kontrol et.',
   'settings.serverShort': 'Sunucu',
+  'settings.serverPending':
+    'Sunucu başka bir sekmede {next} olarak değiştirildi. Celari yeniden yüklenene kadar bu sekme {current} üzerinden eşitlemeyi sürdürür; yeniden yüklemek cüzdanı kilitler.',
   'settings.serverSave': 'Kaydet ve yeniden başlat',
   'settings.serverConfirmSave': 'Bu sunucuya güveniyorum, kaydet ve yeniden başlat',
   'settings.serverReset': 'Varsayılana dön',
@@ -417,6 +526,8 @@ export const tr: Record<MessageKey, string> = {
   'settings.wipeHelp': 'Kurtarma kelimelerin yanında değilse paran kalıcı olarak kaybolur.',
   'settings.wipeHelpView':
     'Görüntüleme anahtarın yanında değilse bu cüzdanı yeniden ekleyemezsin. Harcama yetkisi olmadığı için para kaybı olmaz.',
+  'settings.wipeServer':
+    'Sunucu da varsayılana, {host} adresine döner: bu tarayıcıya sonra eklenen cüzdan, Ayarlar’dan başka bir sunucu seçene kadar ona bağlanır.',
   'settings.wipeConfirm': 'Onaylamak için {word} yaz',
   'settings.wipeWord': 'SİL',
   'settings.wipeChanged':

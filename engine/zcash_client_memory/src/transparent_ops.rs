@@ -2,11 +2,15 @@
 //! `wallet/transparent.rs` (each function names its sqlite counterpart).
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime};
 
 use ::transparent::{
     address::TransparentAddress,
-    keys::{IncomingViewingKey as _, NonHardenedChildIndex, TransparentKeyScope},
+};
+use zcash_keys::{
+    address::TransparentReceiver,
+    keys::transparent::{IncomingViewingKey as _, NonHardenedChildIndex, TransparentKeyScope},
 };
 use zcash_client_backend::{
     data_api::{
@@ -14,12 +18,13 @@ use zcash_client_backend::{
         TransactionDataRequest, TransactionStatusFilter, TransparentBalances,
         TransparentKeyOrigin,
         locking::LockFilter,
-        wallet::{ConfirmationsPolicy, TargetHeight},
+        wallet::{ConfirmationsPolicy, SpendPurpose, TargetHeight},
     },
     fees::StandardFeeRule,
     wallet::{Exposure, GapMetadata, TransparentAddressMetadata, WalletTransparentOutput},
 };
 use zcash_primitives::transaction::{
+    TxVersion,
     builder::default_tx_expiry_delta,
     fees::{
         transparent::InputSize,
@@ -33,6 +38,7 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 
+use crate::outpoint::OutPointExt as _;
 use crate::{
     AccountId, MemoryWalletDb, ReceivedTransparentOutput,
     error::Error,
@@ -42,6 +48,36 @@ use crate::{
 /// Seconds since the Unix epoch as a `SystemTime` (no clock is read).
 pub(crate) fn epoch_seconds_to_time(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+/// `TransparentBalanceFacts`: what decides the field of a [`Balance`] an output counts in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TransparentBalanceFacts {
+    locked: bool,
+    immature_coinbase: bool,
+    /// It has the confirmations a payment requires. Shielding may need fewer
+    /// ([`SpendPurpose::Shielding`]).
+    payment_confirmations_met: bool,
+    is_change: bool,
+}
+
+impl TransparentBalanceFacts {
+    fn add_value(self, balance: &mut Balance, value: Zatoshis, uneconomic: bool) -> Result<(), Error> {
+        if uneconomic {
+            balance.add_uneconomic_value(value)?;
+        } else if self.locked {
+            balance.add_locked_value(value)?;
+        } else if self.immature_coinbase {
+            balance.add_pending_spendable_value(value)?;
+        } else if self.payment_confirmations_met {
+            balance.add_spendable_value(value)?;
+        } else if self.is_change {
+            balance.add_pending_change_value(value)?;
+        } else {
+            balance.add_pending_spendable_value(value)?;
+        }
+        Ok(())
+    }
 }
 
 impl<P: consensus::Parameters> MemoryWalletDb<P> {
@@ -87,16 +123,18 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         let t_scope = scope.as_transparent();
         let limit = t_scope.and_then(|s| self.gap_limits.limit_for(s));
         match (limit, index) {
-            (Some(gap_limit), Some(idx)) => match self.gap_start(account, scope, gap_limit) {
-                Some(start) => match idx.index().checked_sub(start.index()) {
-                    Some(gap_position) => GapMetadata::InGap {
-                        gap_position,
+            // `gap_metadata_in_window`, over the issue window.
+            (Some(size), Some(idx)) => {
+                let gap_limit = size.get();
+                match self.issue_window(account, scope, size) {
+                    Some(window) if window.contains(idx) => GapMetadata::InGap {
+                        gap_position: idx.index() - window.start().index(),
                         gap_limit,
                     },
-                    None => GapMetadata::GapRecoverable { gap_limit },
-                },
-                None => GapMetadata::GapRecoverable { gap_limit },
-            },
+                    Some(window) if idx > window.last() => GapMetadata::BeyondGap { gap_limit },
+                    _ => GapMetadata::GapRecoverable { gap_limit },
+                }
+            }
             _ => GapMetadata::DerivationUnknown,
         }
     }
@@ -225,9 +263,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .map(|a| a.birthday().height())
             .ok_or(Error::AccountUnknown(account))?;
         let first_use = self.address_first_use_heights_all();
-        let get_height = |scope: KeyScope, gap_limit: u32| -> Option<BlockHeight> {
-            let gap_start = self.gap_start(account, scope, gap_limit)?;
-            let from = gap_start.index().saturating_sub(gap_limit + 1);
+        let get_height = |scope: KeyScope, gap_limit: NonZeroU32| -> Option<BlockHeight> {
+            let gap_start = self.watch_window_of(account, scope, gap_limit)?.start();
+            let from = gap_start.index().saturating_sub(gap_limit.get().saturating_add(1));
             // MIN(mined_height) over `v_address_uses` rows of addresses at or after `from`.
             self.addresses
                 .for_account(account)
@@ -265,7 +303,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             }
         }
         for o in self.transparent.iter() {
-            record(o.address_id, o.outpoint.txid());
+            record(o.address_id, &o.outpoint.txid());
         }
         uses
     }
@@ -286,17 +324,64 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         mined_ok || zero_conf_ok
     }
 
-    /// The minimum confirmations transparent queries use: 0 under zero-conf shielding,
-    /// else the untrusted count.
-    fn transparent_min_confirmations(policy: &ConfirmationsPolicy) -> u32 {
-        if policy.allow_zero_conf_shielding() {
-            0
-        } else {
-            u32::from(policy.untrusted())
-        }
+    /// Whether the transaction of `o` spends an output, in any pool, of the account that
+    /// received `o` (`tx_spends_account_output_condition`).
+    pub(crate) fn sent_by_wallet_to_self(&self, o: &ReceivedTransparentOutput) -> bool {
+        let txid = o.outpoint.txid();
+        self.received_notes.iter().any(|rn| {
+            rn.account_id() == o.account_id
+                && self.received_notes.spends_of(&rn.note_id()).any(|t| *t == txid)
+        }) || self.transparent.iter().any(|spent| {
+            spent.account_id == o.account_id
+                && self.transparent.spends_of(&spent.outpoint).any(|t| *t == txid)
+        })
+    }
+
+    /// `transparent_output_change_condition`.
+    fn is_transparent_change(&self, o: &ReceivedTransparentOutput) -> bool {
+        self.addresses
+            .get(o.address_id)
+            .is_some_and(|a| a.key_scope == KeyScope::Internal)
+            || self.sent_by_wallet_to_self(o)
+    }
+
+    /// `transparent_confirmations_condition`: whether `o`, created by `tx`, has the
+    /// confirmations `policy` requires for a spend of this purpose.
+    fn transparent_confirmations_met(
+        &self,
+        o: &ReceivedTransparentOutput,
+        tx: &TransactionEntry,
+        target_height: TargetHeight,
+        policy: &ConfirmationsPolicy,
+        spend_purpose: SpendPurpose,
+    ) -> bool {
+        // An unmined output requires the full number of confirmations that applies to it.
+        let required = policy.confirmations_until_spendable(
+            target_height,
+            spend_purpose,
+            PoolType::Transparent,
+            None,
+            None,
+            tx.is_trusted() || self.is_transparent_change(o),
+            false,
+            None,
+            false,
+        );
+        Self::creating_tx_ok_minconf(tx, target_height.into(), required)
     }
 
     /// Whether the output's creating transaction is coinbase (`IFNULL(tx_index, 1) == 0`).
+    ///
+    /// Known limit (audit 2026-11-14, INFO-coinbase; deferred, documented only): the index
+    /// is what the server reported. `put_tx_meta` overwrites it with the compact block's
+    /// index, and `put_tx_data` keeps a stored index over the raw transaction's own coinbase
+    /// flag (`entry.tx_index.or(coinbase_index)`). A lying server can therefore make an
+    /// ordinary output look like an immature coinbase output (index 0), which only delays
+    /// spending it, or report a coinbase transaction at another index, so that an immature
+    /// coinbase output counts as spendable; the shielding transaction built from it is then
+    /// rejected by the network. Neither loses funds or stops syncing. A later fix needs no
+    /// format change: when the stored raw transaction is coinbase, `put_tx_data` sets the
+    /// index to 0 and `put_tx_meta` does not overwrite it.
     fn is_coinbase(tx: &TransactionEntry) -> bool {
         tx.tx_index() == Some(0)
     }
@@ -307,21 +392,21 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         &'a self,
         target_height: TargetHeight,
         policy: ConfirmationsPolicy,
+        spend_purpose: SpendPurpose,
         output_filter: CoinbaseFilter,
         lock_filter: LockFilter<'a>,
         keep: impl Fn(&ReceivedTransparentOutput) -> bool + 'a,
     ) -> Result<Vec<&'a ReceivedTransparentOutput>, Error> {
         let target = BlockHeight::from(target_height);
-        let min_confirmations = Self::transparent_min_confirmations(&policy);
         let mut out = vec![];
         for o in self.transparent.iter() {
-            if !keep(o) || o.txout.value() <= zip317::MARGINAL_FEE {
+            if !keep(o) || o.txout.value() <= zip317::marginal_fee(&self.params, target) {
                 continue;
             }
-            let Some(tx) = self.tx_table.get(o.outpoint.txid()) else {
+            let Some(tx) = self.tx_table.get(&o.outpoint.txid()) else {
                 continue;
             };
-            if !Self::creating_tx_ok_minconf(tx, target, min_confirmations)
+            if !self.transparent_confirmations_met(o, tx, target_height, &policy, spend_purpose)
                 || self.is_utxo_spent(&o.outpoint, target)
                 || !self.ephemeral_output_eligible(o)?
             {
@@ -344,7 +429,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             if !filter_ok {
                 continue;
             }
-            let key = (*o.outpoint.txid(), PoolType::TRANSPARENT, o.outpoint.n());
+            let key = (o.outpoint.txid(), PoolType::TRANSPARENT, o.outpoint.n());
             if !self.lock_eligible(&key, target, lock_filter) {
                 continue;
             }
@@ -368,7 +453,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         o: &ReceivedTransparentOutput,
     ) -> Result<WalletTransparentOutput<AccountId>, Error> {
         let funding_account = self
-            .funding_accounts_of(o.outpoint.txid())?
+            .funding_accounts_of(&o.outpoint.txid())?
             .into_iter()
             .next()
             .map(|(a, _)| a);
@@ -380,7 +465,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             o.outpoint.clone(),
             o.txout.clone(),
             self.tx_table
-                .get(o.outpoint.txid())
+                .get(&o.outpoint.txid())
                 .and_then(|t| t.mined_height()),
             Some(o.account_id),
             key_scope,
@@ -397,9 +482,10 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// `get_spendable_transparent_outputs_for_addresses`: ordered by address, then index.
     pub(crate) fn spendable_transparent_outputs_for(
         &self,
-        addresses: &[TransparentAddress],
+        addresses: &[TransparentReceiver],
         target_height: TargetHeight,
         policy: ConfirmationsPolicy,
+        spend_purpose: SpendPurpose,
         output_filter: CoinbaseFilter,
         lock_filter: LockFilter<'_>,
     ) -> Result<Vec<WalletTransparentOutput<AccountId>>, Error> {
@@ -409,13 +495,14 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         let mut candidates = self.spendable_transparent_candidates(
             target_height,
             policy,
+            spend_purpose,
             output_filter,
             lock_filter,
             |o| {
                 self.addresses
                     .get(o.address_id)
                     .and_then(|a| a.transparent_receiver)
-                    .is_some_and(|t| addresses.contains(&t))
+                    .is_some_and(|t| addresses.contains(&TransparentReceiver::from(t)))
             },
         )?;
         candidates.sort_by(|a, b| {
@@ -436,9 +523,10 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         &self,
         account: AccountId,
         target_height: TargetHeight,
+        tx_version: TxVersion,
         policy: ConfirmationsPolicy,
         output_filter: CoinbaseFilter,
-        address_allow_list: Option<&[TransparentAddress]>,
+        address_allow_list: Option<&[TransparentReceiver]>,
         target_value: TargetValue,
         max_inputs: usize,
         fee_rule: &StandardFeeRule,
@@ -452,6 +540,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         let mut candidates = self.spendable_transparent_candidates(
             target_height,
             policy,
+            SpendPurpose::Payment,
             output_filter,
             lock_filter,
             |o| {
@@ -460,14 +549,14 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                         self.addresses
                             .get(o.address_id)
                             .and_then(|a| a.transparent_receiver)
-                            .is_some_and(|t| list.contains(&t))
+                            .is_some_and(|t| list.contains(&TransparentReceiver::from(t)))
                     })
             },
         )?;
         // ORDER BY [lock tier,] value DESC, output_index.
         candidates.sort_by(|a, b| {
-            let key_a = (*a.outpoint.txid(), PoolType::TRANSPARENT, a.outpoint.n());
-            let key_b = (*b.outpoint.txid(), PoolType::TRANSPARENT, b.outpoint.n());
+            let key_a = (a.outpoint.txid(), PoolType::TRANSPARENT, a.outpoint.n());
+            let key_b = (b.outpoint.txid(), PoolType::TRANSPARENT, b.outpoint.n());
             self.lock_tier_key(&key_a, target, lock_filter)
                 .cmp(&self.lock_tier_key(&key_b, target, lock_filter))
                 .then(b.txout.value().cmp(&a.txout.value()))
@@ -487,7 +576,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     .fee_required(
                         &self.params,
                         target,
-                        [InputSize::Known(cumulative_input_size)],
+                        [InputSize::Legacy(cumulative_input_size)],
                         std::iter::empty::<usize>(),
                         0,
                         0,
@@ -499,8 +588,8 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     break;
                 }
             }
-            let input_size = match output.serialized_size() {
-                InputSize::Known(size) => size,
+            let input_size = match output.serialized_size(tx_version) {
+                InputSize::Legacy(size) | InputSize::Pq(size) => size,
                 InputSize::Unknown(_) => zip317::P2PKH_STANDARD_INPUT_SIZE,
             };
             cumulative_input_size += input_size;
@@ -525,14 +614,13 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         policy: ConfirmationsPolicy,
     ) -> Result<TransparentBalances, Error> {
         let target = BlockHeight::from(target_height);
-        let min_confirmations = Self::transparent_min_confirmations(&policy);
         let mut result: TransparentBalances = HashMap::new();
         for o in self.transparent.iter().filter(|o| o.account_id == account) {
             let value = o.txout.value();
             if value == Zatoshis::ZERO {
                 continue;
             }
-            let Some(tx) = self.tx_table.get(o.outpoint.txid()) else {
+            let Some(tx) = self.tx_table.get(&o.outpoint.txid()) else {
                 continue;
             };
             let Some(addr) = self.addresses.get(o.address_id) else {
@@ -541,36 +629,53 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             if self.is_utxo_spent(&o.outpoint, target) || !self.ephemeral_output_eligible(o)? {
                 continue;
             }
-            let confirmed = Self::creating_tx_ok_minconf(tx, target, min_confirmations);
-            let pending = min_confirmations > 0
-                && (tx.mined_height().is_some_and(|h| {
-                    h < target && u32::from(target - h) < min_confirmations
-                }) || (tx.mined_height().is_none()
-                    && tx
-                        .expiry_height()
-                        .is_some_and(|e| u32::from(e) == 0 || e >= target)));
-            if !confirmed && !pending {
+            // The transaction is mined or unexpired.
+            if !Self::creating_tx_ok_minconf(tx, target, 0) {
                 continue;
             }
             let entry = result
-                .entry(o.address)
+                .entry(TransparentReceiver::from(o.address))
                 .or_insert((Self::key_origin(addr.key_scope)?, Balance::ZERO));
-            let key = (*o.outpoint.txid(), PoolType::TRANSPARENT, o.outpoint.n());
-            if value <= zip317::MARGINAL_FEE {
-                entry.1.add_uneconomic_value(value)?;
-            } else if confirmed && self.output_locks.is_locked_at(&key, target) {
-                entry.1.add_locked_value(value)?;
-            } else {
-                // Confirmed: spendable. Pending (not enough confirmations): sqlite's second
-                // query also reports it as spendable.
-                entry.1.add_spendable_value(value)?;
-            }
+            let key = (o.outpoint.txid(), PoolType::TRANSPARENT, o.outpoint.n());
+            self.transparent_facts(o, tx, target_height, &policy, self.output_locks.is_locked_at(&key, target))
+                .add_value(
+                    &mut entry.1,
+                    value,
+                    value <= zip317::marginal_fee(&self.params, target),
+                )?;
         }
         Ok(result)
     }
 
+    /// The facts of an output that decide where its value goes in a [`Balance`].
+    fn transparent_facts(
+        &self,
+        o: &ReceivedTransparentOutput,
+        tx: &TransactionEntry,
+        target_height: TargetHeight,
+        policy: &ConfirmationsPolicy,
+        locked: bool,
+    ) -> TransparentBalanceFacts {
+        let target = BlockHeight::from(target_height);
+        TransparentBalanceFacts {
+            locked,
+            immature_coinbase: Self::is_coinbase(tx)
+                && tx.mined_height().is_none_or(|h| {
+                    u32::from(target).saturating_sub(u32::from(h)) < COINBASE_MATURITY_BLOCKS
+                }),
+            payment_confirmations_met: self.transparent_confirmations_met(
+                o,
+                tx,
+                target_height,
+                policy,
+                SpendPurpose::Payment,
+            ),
+            is_change: self.is_transparent_change(o),
+        }
+    }
+
     /// `add_transparent_account_balances`. As in zcash_client_sqlite, outputs are summed per
-    /// (account, lock expiry, coinbase, maturity) group before the uneconomic-value test.
+    /// (account, coinbase, lock expiry, facts) group before the uneconomic-value test.
     pub(crate) fn add_transparent_account_balances(
         &self,
         target_height: TargetHeight,
@@ -579,86 +684,36 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     ) -> Result<(), Error> {
         use std::collections::BTreeMap;
         let target = BlockHeight::from(target_height);
-        let min_confirmations = Self::transparent_min_confirmations(&policy);
-
-        // (account, lock expiry, is_coinbase, is_mature) -> sum, for confirmed outputs;
-        // (account, lock expiry, is_coinbase) -> sum, for pending ones.
-        let mut confirmed: BTreeMap<(AccountId, Option<BlockHeight>, bool, bool), Zatoshis> =
-            BTreeMap::new();
-        let mut pending: BTreeMap<(AccountId, Option<BlockHeight>, bool), Zatoshis> =
-            BTreeMap::new();
+        let mut groups: BTreeMap<
+            (AccountId, bool, Option<BlockHeight>, TransparentBalanceFacts),
+            Zatoshis,
+        > = BTreeMap::new();
         for o in self.transparent.iter() {
-            let Some(tx) = self.tx_table.get(o.outpoint.txid()) else {
+            let Some(tx) = self.tx_table.get(&o.outpoint.txid()) else {
                 continue;
             };
             if self.addresses.get(o.address_id).is_none()
+                || !Self::creating_tx_ok_minconf(tx, target, 0)
                 || self.is_utxo_spent(&o.outpoint, target)
                 || !self.ephemeral_output_eligible(o)?
             {
                 continue;
             }
-            let key = (*o.outpoint.txid(), PoolType::TRANSPARENT, o.outpoint.n());
+            let key = (o.outpoint.txid(), PoolType::TRANSPARENT, o.outpoint.n());
             let lock_expiry = self.output_locks.get(&key).map(|l| l.expiry_height);
-            let is_coinbase = Self::is_coinbase(tx);
-            if Self::creating_tx_ok_minconf(tx, target, min_confirmations) {
-                let is_mature = tx.mined_height().is_some_and(|h| {
-                    u32::from(target).saturating_sub(u32::from(h)) >= COINBASE_MATURITY_BLOCKS
-                });
-                let e = confirmed
-                    .entry((o.account_id, lock_expiry, is_coinbase, is_mature))
-                    .or_insert(Zatoshis::ZERO);
-                *e = (*e + o.txout.value()).ok_or(Error::Balance(
-                    zcash_protocol::value::BalanceError::Overflow,
-                ))?;
-            } else if min_confirmations > 0
-                && (tx.mined_height().is_some_and(|h| {
-                    h < target && u32::from(target - h) < min_confirmations
-                }) || (tx.mined_height().is_none()
-                    && tx
-                        .expiry_height()
-                        .is_some_and(|e| u32::from(e) == 0 || e >= target)))
-            {
-                let e = pending
-                    .entry((o.account_id, lock_expiry, is_coinbase))
-                    .or_insert(Zatoshis::ZERO);
-                *e = (*e + o.txout.value()).ok_or(Error::Balance(
-                    zcash_protocol::value::BalanceError::Overflow,
-                ))?;
-            }
+            let locked = lock_expiry.is_some_and(|e| e >= target);
+            let facts = self.transparent_facts(o, tx, target_height, &policy, locked);
+            let e = groups
+                .entry((o.account_id, Self::is_coinbase(tx), lock_expiry, facts))
+                .or_insert(Zatoshis::ZERO);
+            *e = (*e + o.txout.value()).ok_or(Error::Balance(
+                zcash_protocol::value::BalanceError::Overflow,
+            ))?;
         }
-        let is_locked = |exp: Option<BlockHeight>| exp.is_some_and(|e| e >= target);
-        for ((account, lock_expiry, is_coinbase, is_mature), value) in confirmed {
+        let threshold = zip317::marginal_fee(&self.params, target);
+        for ((account, is_coinbase, _, facts), value) in groups {
             let balance = balances.entry(account).or_insert(AccountBalance::ZERO);
-            let apply = |bal: &mut Balance| -> Result<(), Error> {
-                if value <= zip317::MARGINAL_FEE {
-                    bal.add_uneconomic_value(value)?;
-                } else if is_locked(lock_expiry) {
-                    bal.add_locked_value(value)?;
-                } else if !is_coinbase || is_mature {
-                    bal.add_spendable_value(value)?;
-                } else {
-                    bal.add_pending_spendable_value(value)?;
-                }
-                Ok(())
-            };
-            if is_coinbase {
-                balance.with_unshielded_coinbase_balance_mut(apply)?;
-            } else {
-                balance.with_unshielded_regular_balance_mut(apply)?;
-            }
-        }
-        for ((account, lock_expiry, is_coinbase), value) in pending {
-            let balance = balances.entry(account).or_insert(AccountBalance::ZERO);
-            let apply = |bal: &mut Balance| -> Result<(), Error> {
-                if value <= zip317::MARGINAL_FEE {
-                    bal.add_uneconomic_value(value)?;
-                } else if is_locked(lock_expiry) {
-                    bal.add_locked_value(value)?;
-                } else {
-                    bal.add_pending_spendable_value(value)?;
-                }
-                Ok(())
-            };
+            let apply = |bal: &mut Balance| facts.add_value(bal, value, value <= threshold);
             if is_coinbase {
                 balance.with_unshielded_coinbase_balance_mut(apply)?;
             } else {
@@ -684,7 +739,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             for tro in self
                 .transparent
                 .iter()
-                .filter(|o| o.outpoint.txid() == txid)
+                .filter(|o| o.outpoint.txid() == *txid)
             {
                 let unspent = self.transparent.spends_of(&tro.outpoint).next().is_none();
                 let not_ephemeral = self
@@ -727,7 +782,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             let outputs: Vec<_> = self.transparent.iter().filter(|o| o.address_id == id).collect();
             let pending = outputs.iter().any(|o| {
                 self.tx_table
-                    .get(o.outpoint.txid())
+                    .get(&o.outpoint.txid())
                     .and_then(|t| t.expiry_height())
                     .is_some_and(|e| e > chain_tip_height)
             });
@@ -739,7 +794,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 .filter_map(|o| {
                     o.max_observed_unspent_height.map(|h| h + 1).or_else(|| {
                         self.tx_table
-                            .get(o.outpoint.txid())
+                            .get(&o.outpoint.txid())
                             .and_then(|t| t.mined_height())
                     })
                 })
@@ -763,7 +818,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         &mut self,
         account: AccountId,
         scope: KeyScope,
-        gap_limit: u32,
+        gap_limit: NonZeroU32,
         n: usize,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, Error> {
         if n == 0 {
@@ -772,10 +827,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         let t_scope = scope.as_transparent().ok_or_else(|| {
             Error::Other("address reservation requires a derived key scope".into())
         })?;
-        let gap_start = self
-            .gap_start(account, scope, gap_limit)
+        let window = self
+            .issue_window(account, scope, gap_limit)
             .ok_or_else(|| Error::Other("transparent address space exhausted".into()))?;
-        let gap_end = gap_start.index().saturating_add(gap_limit);
         let mut candidates: Vec<(AddressId, NonHardenedChildIndex, TransparentAddress)> = self
             .addresses
             .for_account(account)
@@ -785,12 +839,12 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     .zip(a.transparent_receiver)
                     .map(|(i, t)| (id, i, t))
             })
-            .filter(|(_, i, _)| i.index() >= gap_start.index() && i.index() < gap_end)
+            .filter(|(_, i, _)| window.contains(*i))
             .collect();
         candidates.sort_by_key(|(_, i, _)| i.index());
         candidates.truncate(n);
         if candidates.len() < n {
-            return Err(Error::ReachedGapLimit(account, gap_end));
+            return Err(Error::ReachedGapLimit(account, window.last().index().saturating_add(1)));
         }
         let chain_tip = self.chain_tip_height().ok_or(Error::ChainHeightUnknown)?;
         let mut out = vec![];
@@ -804,8 +858,8 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     Exposure::Exposed {
                         at_height: chain_tip,
                         gap_metadata: GapMetadata::InGap {
-                            gap_position: index.index().saturating_sub(gap_start.index()),
-                            gap_limit,
+                            gap_position: index.index().saturating_sub(window.start().index()),
+                            gap_limit: gap_limit.get(),
                         },
                     },
                     None,

@@ -69,7 +69,7 @@ function session(server: Server, now = NOW): Record<number, ReturnType<typeof ne
 describe('NU7 activation, as the shipped guard sees it on 5-6 Nov 2026', () => {
   it('the rules are the ported ones and the floor stays under the chain', () => {
     expect(WEBZJS_RULES.missing).toEqual([]);
-    expect(WEBZJS_RULES.known.at(-1)).toEqual({ name: 'NU7', branchId: NU7_ID, activation: NU7 });
+    expect(WEBZJS_RULES.known).toContainEqual({ name: 'NU7', branchId: NU7_ID, activation: NU7 });
     // At 75 s blocks from the anchor (3,533,575 on 28 Oct 12:50 UTC), 5 Nov 18:00 is ~3,543,0xx.
     expect(chainFloor(NOW)).toBeLessThan(3_543_390);
     expect(chainFloor(LATER)).toBeLessThan(3_543_390);

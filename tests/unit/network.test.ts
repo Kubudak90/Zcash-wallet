@@ -42,6 +42,7 @@ describe('network view', () => {
   it('names branch ids, falling back to the raw hex', () => {
     expect(branchName('37a5165b')).toBe('NU6.3 (Ironwood)');
     expect(branchName('77190ad9')).toBe('NU7');
+    expect(branchName('42e13092')).toBe('NU8');
     expect(branchName('5437f330')).toBe('NU6.2');
     expect(branchName('4dec4df0')).toBe('NU6.1');
     expect(branchName('0badc0de')).toBe('0x0badc0de');
@@ -89,6 +90,21 @@ describe('network view', () => {
     expect(networkView({ status: { branchId: '37a5165b', height: 1, supported: false }, error: null }).kind).toBe(
       'outdated',
     );
+  });
+
+  // Audit 2026-11-14, M2: a server whose tip is above what the device's clock allows.
+  it('turns spending off for a server ahead of the clock, and says which it is', () => {
+    const ahead: NetworkStatus = { ...OLD_SERVER, branchId: '77190ad9', height: 499_000_000, tipAboveClock: true, ceiling: 3_600_000 };
+    expect(networkView({ status: ahead, error: null })).toEqual({ kind: 'serverAhead' });
+    expect(canSpend({ status: ahead, error: null })).toBe(false);
+    // A failed check after it is only unverified, as for a server behind.
+    expect(networkView({ status: ahead, error: 'timeout' })).toEqual({ kind: 'unverified' });
+    // Without a ceiling in the answer (an engine that has none) a tip seen counts as before.
+    const tip = SUPPORTED.height + LAG_BLOCKS + 1;
+    expect(canSpend(nextCheck({ status: null, error: null }, SUPPORTED, tip))).toBe(false);
+    // With one, a tip seen above it does not count.
+    expect(canSpend(nextCheck({ status: ahead, error: null }, { ...SUPPORTED, ceiling: SUPPORTED.height + 5 }, 499_000_000))).toBe(true);
+    expect(canSpend(nextCheck({ status: null, error: null }, { ...SUPPORTED, ceiling: tip + 100 }, tip))).toBe(false);
   });
 
   it('tells a server behind the network apart from an engine behind it', () => {

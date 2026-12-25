@@ -25,7 +25,7 @@ export function useHideBalances(): { hidden: boolean; fmt: (zats: bigint) => str
   return {
     hidden,
     fmt: (zats) => (hidden ? HIDDEN_AMOUNT : formatZec(zats, { locale: lang })),
-    toggle: () => void controller.saveSettings({ ...settings, hideBalances: !hidden }),
+    toggle: () => void controller.saveSettings({ hideBalances: !hidden }),
   };
 }
 
