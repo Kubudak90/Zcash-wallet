@@ -156,7 +156,9 @@ test('settings: reveal recovery phrase and viewing key, then wipe', async ({ pag
   // Typing in the field closes the note and leaves the focus where the typing is.
   await save.click();
   await expect(page.getByTestId('server-trust')).toBeFocused();
-  await server.press('End');
+  // Collapse the selection at the end. On macOS, End can leave the caret at the start.
+  await server.selectText();
+  await page.keyboard.press('ArrowRight');
   await page.keyboard.type('x');
   await expect(page.getByTestId('server-trust')).toHaveCount(0);
   await expect(server).toBeFocused();
