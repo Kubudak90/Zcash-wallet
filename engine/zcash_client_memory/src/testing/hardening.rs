@@ -982,7 +982,7 @@ pub(super) mod over_range_notes {
                 _ => db.put_received_ironwood_note(&output, t.txid(), height, None),
             }
             .expect_err("an over-range note is refused");
-            assert_eq!(err.code(), Some("ServerDataRefused"), "{pool:?}: {err}");
+            assert_eq!(err.code(), Some("ServerDataRefused"), "{pool:?}");
             assert_eq!(db.received_notes, notes, "{pool:?}: nothing stored");
         }
     }
@@ -1139,9 +1139,9 @@ pub(super) mod impossible_amounts {
 
     /// The server's answer was refused and nothing of it stored: not a wallet to repair.
     fn assert_server_data_refused(e: &crate::Error) {
-        assert_eq!(e.code(), Some("ServerDataRefused"), "{e}");
-        assert!(e.to_string().starts_with("ServerDataRefused: "), "{e}");
-        assert!(matches!(e, crate::Error::ServerDataRefused(_)), "{e:?}");
+        assert_eq!(e.code(), Some("ServerDataRefused"));
+        assert!(e.to_string().starts_with("ServerDataRefused: "));
+        assert!(matches!(e, crate::Error::ServerDataRefused(_)));
     }
 
     /// One response that pays an account more than MAX_MONEY is refused at the output that

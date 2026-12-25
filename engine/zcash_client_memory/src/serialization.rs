@@ -1471,10 +1471,10 @@ mod tests {
     fn assert_corrupt(r: Result<MemoryWalletDb<zcash_protocol::consensus::Network>, Error>, what: &str) {
         match r {
             Err(Error::CorruptedData(msg)) => {
-                assert!(msg.starts_with("wallet data: "), "{msg}");
-                assert!(msg.contains(what), "expected '{what}' in '{msg}'");
+                assert!(msg.starts_with("wallet data: "), "missing wallet data prefix");
+                assert!(msg.contains(what), "expected corruption reason '{what}'");
             }
-            Err(e) => panic!("expected CorruptedData ({what}), got {e}"),
+            Err(_) => panic!("expected CorruptedData ({what}), got a different error"),
             Ok(_) => panic!("expected CorruptedData ({what}), the blob was accepted"),
         }
     }
