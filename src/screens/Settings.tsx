@@ -3,7 +3,8 @@ import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } fr
 import { Icon, type IconName } from '../components/icons';
 import { ClipboardClearNote, CopyButton, ErrorDetails, Notice, PasswordField, Screen } from '../components/ui';
 import { useI18n, type MessageKey } from '../i18n';
-import { normalizeServerUrl } from '../lib/serverUrl';
+import { hostOf, normalizeServerUrl } from '../lib/serverUrl';
+import { AUTO_LOCK_CHOICES } from '../lib/settings';
 import { DEFAULT_SERVER } from '../lib/storage';
 import { WrongPasswordError, type Secret } from '../lib/vault';
 import { NotASeedWalletError, WalletChangedError } from '../state/controller';
@@ -11,7 +12,6 @@ import { useController, useWallet } from '../state/wallet';
 import { SeedGrid } from './CreateWallet';
 import { LanguageSwitch } from './LanguageSwitch';
 
-const AUTO_LOCK_CHOICES = [5, 15, 30, 60];
 const SOURCE_URL = 'https://github.com/Kubudak90/zcash-wallet';
 
 async function seedPhraseOf(secret: Secret): Promise<string> {
@@ -146,7 +146,7 @@ const confirmWord = (s: string) => s.trim().toLocaleUpperCase('tr').replace(/I/g
 export function WipeWallet() {
   const { t } = useI18n();
   const controller = useController();
-  const { meta } = useWallet();
+  const { meta, settings } = useWallet();
   const [typed, setTyped] = useState('');
   const [error, setError] = useState<unknown>(null);
   const word = t('settings.wipeWord');
@@ -164,6 +164,12 @@ export function WipeWallet() {
         <Icon name="alert" />
         <span>{t(meta?.kind === 'view' ? 'settings.wipeHelpView' : 'settings.wipeHelp')}</span>
       </p>
+      {/* Removing the wallet also sets the server back (audit 2026-11-14, L4.3): said before, not after. */}
+      {settings.serverUrl !== DEFAULT_SERVER && (
+        <p className="muted small" data-testid="wipe-server">
+          {t('settings.wipeServer', { host: hostOf(DEFAULT_SERVER) })}
+        </p>
+      )}
       <div className="wipe-row">
         <label className="field">
           <span>{t('settings.wipeConfirm', { word })}</span>
@@ -279,7 +285,7 @@ export function Settings() {
   /** A server other than the default was saved once: its trust note waits for a second "Save and restart". */
   const [serverConfirm, setServerConfirm] = useState(false);
   const saveServer = () => {
-    if (serverUrl !== null) void controller.saveSettings({ ...settings, serverUrl }, { restart: true });
+    if (serverUrl !== null) void controller.saveSettings({ serverUrl }, { restart: true });
   };
   const serverSaveRef = useRef<HTMLButtonElement>(null);
   const serverTrustRef = useRef<HTMLParagraphElement>(null);
@@ -344,7 +350,7 @@ export function Settings() {
                   aria-describedby={lockHelpId}
                   value={settings.autoLockMinutes}
                   onChange={(e) =>
-                    void controller.saveSettings({ ...settings, autoLockMinutes: Number(e.target.value) })
+                    void controller.saveSettings({ autoLockMinutes: Number(e.target.value) })
                   }
                 >
                   {AUTO_LOCK_CHOICES.map((n) => (
@@ -425,7 +431,7 @@ export function Settings() {
                   aria-describedby={historyHelpId}
                   onChange={(e) => {
                     setHistoryEnhancement(e.target.checked);
-                    void controller.saveSettings({ ...settings, historyEnhancement: e.target.checked });
+                    void controller.saveSettings({ historyEnhancement: e.target.checked });
                   }}
                 />
               </div>

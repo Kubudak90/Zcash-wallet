@@ -1,6 +1,6 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './helpers';
 
-import { PASSWORD, createWallet, fillVerification, nav } from './helpers';
+import { PASSWORD, createWallet, fillVerification, nav, putStoredEntry, saveServer, storedEntry } from './helpers';
 
 // One page at a time opens the wallet (review round 7: PLAT-1, VAULT-2, SPEND-5). Every
 // page keeps its own copy of the wallet database and saves it over the stored one, so two
@@ -174,4 +174,63 @@ test('a removal confirmed in a tab left open removes nothing once another tab st
   // Reloaded, the stale tab shows the wallet stored now, and removes it only when asked again.
   await stale.reload();
   await expect(lockScreen(stale)).toBeVisible();
+});
+
+test.describe('settings changed in another tab (audit 2026-11-14, L5)', () => {
+  const B = 'https://lightd.example.com';
+  /** Marks the page; a reload drops the mark. */
+  const mark = (page: Page) => page.evaluate(() => void ((window as unknown as { samePage?: boolean }).samePage = true));
+  const samePage = (page: Page) => page.evaluate(() => (window as unknown as { samePage?: boolean }).samePage === true);
+
+  test('a tab left open does not write its old server back when it changes something else', async ({ context, page }) => {
+    await createWallet(page);
+    await lock(page);
+    // Read its settings at boot (the default server) and stays on the lock screen.
+    const other = await context.newPage();
+    await other.goto('/');
+    await unlock(other);
+    await expect(other.getByTestId('balance-total')).toBeVisible();
+    await saveServer(other, B);
+    expect(await storedEntry(page, 'settings')).toMatchObject({ serverUrl: B });
+
+    // The first tab changes only its language.
+    await page.getByRole('button', { name: 'Türkçe' }).click();
+    await expect(page.getByRole('heading', { name: 'Cüzdanın kilitli' })).toBeVisible();
+    expect(await storedEntry(page, 'settings')).toMatchObject({ serverUrl: B, lang: 'tr' });
+  });
+
+  test('unlocking after the server changed in another tab reloads once, onto that server', async ({ context, page }) => {
+    await createWallet(page);
+    await lock(page);
+    const other = await context.newPage();
+    await other.goto('/');
+    await unlock(other);
+    await saveServer(other, B);
+    await other.close();
+
+    // This tab booted on the default server: unlocking reloads it first, onto B.
+    await mark(page);
+    const reloaded = page.waitForEvent('load');
+    await unlock(page);
+    await reloaded;
+    expect(await samePage(page)).toBe(false);
+    await expect(lockScreen(page)).toBeVisible();
+    await mark(page);
+    await unlock(page);
+    await expect(page.getByTestId('balance-total')).toBeVisible();
+    expect(await samePage(page), 'no second reload').toBe(true);
+    await nav(page, 'Settings');
+    await expect(page.getByLabel('Server (lightwalletd gRPC-web proxy)')).toHaveValue(B);
+  });
+
+  test('a stored server in another form of the same address does not reload', async ({ page }) => {
+    await createWallet(page);
+    const settings = (await storedEntry(page, 'settings')) as Record<string, unknown> | undefined;
+    await putStoredEntry(page, 'settings', { ...settings, serverUrl: 'https://zcash-mainnet.chainsafe.dev/' });
+    await lock(page);
+    await mark(page);
+    await unlock(page);
+    await expect(page.getByTestId('balance-total')).toBeVisible();
+    expect(await samePage(page)).toBe(true);
+  });
 });

@@ -61,6 +61,20 @@ impl ScanQueue {
             .fold(0, u32::saturating_add)
     }
 
+    /// `range_fully_scanned`: whether every block from `start` to `end` (both inclusive) is in a
+    /// `Scanned` range. True for an empty range.
+    pub(crate) fn range_fully_scanned(&self, start: BlockHeight, end: BlockHeight) -> bool {
+        let (start, end) = (u32::from(start), u32::from(end).saturating_add(1));
+        // Ranges do not overlap, so the clipped lengths add up to the covered length.
+        let covered: u32 = self
+            .0
+            .iter()
+            .filter(|(_, _, p)| *p == ScanPriority::Scanned)
+            .map(|(s, e, _)| min(u32::from(*e), end).saturating_sub(u32::from(*s).max(start)))
+            .sum();
+        covered == end.saturating_sub(start)
+    }
+
     /// `insert_queue_entries`: empty entries are skipped. A non-empty entry overlapping an
     /// existing one is an error (sqlite's table has no such constraint, but its callers
     /// never insert overlapping ranges; here the invariant is checked).

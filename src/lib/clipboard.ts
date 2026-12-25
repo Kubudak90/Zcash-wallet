@@ -148,6 +148,31 @@ export const clipboard = new ClipboardGuard({
   storage: sessionStore(),
 });
 
+/**
+ * What a copy made in the page by hand copied of the marked elements (CLEAR_ATTR): the attribute
+ * value of the one it took text from, or null when it took none. A selection wholly inside a
+ * marked element is found through closest() on the range's common ancestor (containsNode(el, true)
+ * is false then, as the element holds both ends). One that starts or ends outside, and takes part
+ * of the phrase with it, has its common ancestor outside: closest() misses it, so every marked
+ * element is also asked whether the selection touches it. Before, such a copy cancelled the pending
+ * clear and left the words on the clipboard (audit 2026-11-14, L8).
+ */
+export function copiedMarkedSource(
+  selection: Pick<Selection, 'rangeCount' | 'getRangeAt' | 'containsNode'> | null,
+  marked: Iterable<Element>,
+): string | null {
+  if (!selection || selection.rangeCount === 0) return null;
+  const node = selection.getRangeAt(0).commonAncestorContainer;
+  // nodeType rather than instanceof Element: the same check works on stand-ins without a DOM.
+  const el = node.nodeType === 1 ? (node as Element) : (node.parentElement ?? null);
+  const inside = el?.closest(`[${CLEAR_ATTR}]`) ?? null;
+  if (inside) return inside.getAttribute(CLEAR_ATTR) ?? '';
+  for (const candidate of marked) {
+    if (selection.containsNode(candidate, true)) return candidate.getAttribute(CLEAR_ATTR) ?? '';
+  }
+  return null;
+}
+
 /** Retries a due clear on focus and input, and watches copies made in the page. Returns the cleanup. */
 export function watchClipboard(guard: ClipboardGuard = clipboard): () => void {
   const retry = () => void guard.tryClear();
@@ -156,11 +181,8 @@ export function watchClipboard(guard: ClipboardGuard = clipboard): () => void {
     if (!e.ctrlKey && !e.metaKey) retry();
   };
   const onCopy = () => {
-    const selection = document.getSelection();
-    const node = selection && selection.rangeCount > 0 ? selection.getRangeAt(0).commonAncestorContainer : null;
-    const el = node instanceof Element ? node : (node?.parentElement ?? null);
-    const marked = el?.closest(`[${CLEAR_ATTR}]`) ?? null;
-    guard.copiedInPage(marked !== null, marked?.getAttribute(CLEAR_ATTR) ?? '');
+    const source = copiedMarkedSource(document.getSelection(), document.querySelectorAll(`[${CLEAR_ATTR}]`));
+    guard.copiedInPage(source !== null, source ?? '');
   };
   window.addEventListener('focus', retry);
   // pointerdown gives the user activation a write needs only for a mouse. On touch, Firefox and

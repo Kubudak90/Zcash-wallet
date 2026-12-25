@@ -1,0 +1,30 @@
+# The celari-site Worker that serves https://celariwallet.com (audit 2026-11-14, H1.4): static
+# assets only, no script. The headers are in public/_headers (the same as landing/vercel.json,
+# which the earlier Vercel project used; tests/unit/vite-security.test.ts keeps them equal).
+#
+# NOT DEPLOYED FROM THE REPOSITORY YET. Lines marked UNCONFIRMED hold values nobody has read
+# from the live Worker, and nothing here compares them with it or refuses a deploy while they
+# remain (deploy/release.sh does both, for the wallet only). `wrangler deploy` with this file
+# would overwrite the live Worker's settings with these guesses, so do not run it until every
+# mark is gone: read each value in the Cloudflare dashboard, correct it here, remove the mark,
+# and merge that through a reviewed pull request. landing/README.md has the command for
+# afterwards (the lockfile-pinned wrangler of deploy/cloudflare/, never npx).
+# tests/unit/worker-config.test.ts keeps this notice here for as long as a mark is left.
+#
+# The redirect from www.celariwallet.com is a separate Worker (celari-www) whose configuration
+# is not in the repository yet.
+
+name = "celari-site"
+compatibility_date = "2026-11-09" # UNCONFIRMED
+workers_dev = true # UNCONFIRMED
+preview_urls = true # UNCONFIRMED
+
+[assets]
+directory = "./public"
+# Vercel's cleanUrls: /tr answers with tr/index.html, and /tr/index.html redirects to /tr.
+html_handling = "auto-trailing-slash" # UNCONFIRMED: the default
+not_found_handling = "none" # UNCONFIRMED: the default
+
+[[routes]]
+pattern = "celariwallet.com" # UNCONFIRMED: a custom domain, not a zone route
+custom_domain = true

@@ -1,11 +1,21 @@
-# Netlify / Cloudflare Pages: WebZjs needs a cross-origin isolated page.
-# The CSP is the one vite.security.ts adds as a <meta>, plus frame-ancestors (HEADER_CSP;
-# tests/unit/vite-security.test.ts keeps them equal). As a header it also covers the engine's
-# workers, which take their policy from their own response, not from the page.
+# Cloudflare Workers static assets (the celari-app Worker, deploy/cloudflare/): these headers go
+# on every file of the site, as they do live. WebZjs needs a cross-origin isolated page (COOP,
+# COEP). The CSP is the one vite.security.ts adds as a <meta>, plus frame-ancestors
+# (HEADER_CSP); as a header it also covers the engine's workers, which take their policy from
+# their own response, not from the page. deploy/cloudflare/handler.js sends the same /* block
+# with the engine wasm it serves from R2; tests/unit/vite-security.test.ts and worker.test.ts
+# keep all of them equal. Netlify reads this file too.
 /*
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
+  Strict-Transport-Security: max-age=63072000
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
   Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' https:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+
+# Vite names these files after their content, so they never change under the same name.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable

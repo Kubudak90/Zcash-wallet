@@ -16,6 +16,7 @@ use zcash_protocol::{
 };
 use zip32::Scope;
 
+use crate::outpoint::OutPointExt as _;
 use crate::{
     AccountId, MemoryWalletDb,
     error::Error,
@@ -118,7 +119,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             }
         }
         for o in self.transparent.iter() {
-            record(o.address_id, o.outpoint.txid());
+            record(o.address_id, &o.outpoint.txid());
         }
         first_use
     }
@@ -143,7 +144,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             }
         }
         for o in self.transparent.iter() {
-            if txids.contains(o.outpoint.txid()) {
+            if txids.contains(&o.outpoint.txid()) {
                 add(o.address_id);
             }
         }
@@ -163,14 +164,18 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             Ok(())
         };
         for rn in self.received_notes.iter() {
+            // A note above MAX_MONEY contributes nothing (audit 2026-11-14, M8).
+            let Some(value) = rn.value() else {
+                continue;
+            };
             if self.received_notes.spends_of(&rn.note_id()).any(|t| t == txid) {
                 let mined = self.tx_table.get(&rn.txid()).and_then(|t| t.mined_height());
-                add(rn.account_id(), rn.note().value(), mined)?;
+                add(rn.account_id(), value, mined)?;
             }
         }
         for o in self.transparent.iter() {
             if self.transparent.spends_of(&o.outpoint).any(|t| t == txid) {
-                let mined = self.tx_table.get(o.outpoint.txid()).and_then(|t| t.mined_height());
+                let mined = self.tx_table.get(&o.outpoint.txid()).and_then(|t| t.mined_height());
                 add(o.account_id, o.txout.value(), mined)?;
             }
         }
@@ -206,7 +211,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         self.received_notes.spends_of(note_id).any(|txid| {
             self.tx_table
                 .get(txid)
-                .is_some_and(|tx| tx.is_mined_or_unexpired_for(&self.params, target_height))
+                .is_some_and(|tx| self.tx_mined_or_unexpired(tx, target_height))
         })
     }
 
@@ -219,7 +224,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         self.transparent.spends_of(outpoint).any(|txid| {
             self.tx_table
                 .get(txid)
-                .is_some_and(|tx| tx.is_mined_or_unexpired_for(&self.params, target_height))
+                .is_some_and(|tx| self.tx_mined_or_unexpired(tx, target_height))
         })
     }
 

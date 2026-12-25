@@ -1,6 +1,6 @@
 // Which older shielded pool a payment to an Orchard receiver may be paid from (review
 // round 7, ES-2). WebZjs pays an Orchard receiver through Ironwood and proposes with every
-// shielded pool allowed (SpendPolicy::default()). zcash_client_backend 0.25 tries the
+// shielded pool allowed (SpendPolicy::default()). zcash_client_backend 0.26 tries the
 // pools in the order Ironwood, Orchard, Sapling and spends the first one that covers the
 // payment and its fee alone (input_selection.rs), with the change in Ironwood. So:
 // - Ironwood covers it: nothing crosses pools, the payment is fully shielded;
@@ -15,11 +15,11 @@ import type { Balances } from '../engine';
 
 /**
  * The fee assumed when telling which pool covers a payment. Celari's change splitting makes
- * real fees 20,000-35,000 zats, more with many notes (review round 7, SPEND-3, ES-4), so the
- * bound is high on purpose: near a pool's balance a payment rather reads as crossing pools
+ * real fees 4 to 7 logical actions, 4,000-7,000 zats, more with many notes (review round 7,
+ * SPEND-3, ES-4; 1,000 zats per action since ZIP 2009), so the bound is high on purpose: near a pool's balance a payment rather reads as crossing pools
  * once too often than not at all.
  */
-export const CROSSING_FEE_BOUND_ZATS = 50_000n;
+export const CROSSING_FEE_BOUND_ZATS = 10_000n;
 
 export type OlderPool = 'orchard' | 'sapling';
 

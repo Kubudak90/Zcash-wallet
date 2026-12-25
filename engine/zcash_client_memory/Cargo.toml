@@ -14,16 +14,16 @@ build = false
 # This crate is not a member of the WebZjs workspace (it lives next to it, in
 # Celari's engine/ directory), so every dependency is spelled out here instead
 # of inheriting `workspace = true`. Versions are the librustzcash cohort of
-# 2026-10-21 (zcash_client_backend 0.25, zcash_primitives 0.31, ...), the same
+# 2026-12-16 (zcash_client_backend 0.26, zcash_primitives 0.32, ...), the same
 # as in the patched WebZjs workspace; the WebZjs Cargo.lock pins them.
 [dependencies]
-zcash_address = "0.14.0"
-zcash_client_backend = { version = "0.25.0", default-features = false, features = ["unstable-serialization", "unstable-spanning-tree", "sync"] }
-zcash_encoding = { version = "0.5", default-features = false }
-zcash_keys = { version = "0.17.0", features = ["sapling"] }
-zcash_primitives = "0.31.0"
-zcash_protocol = { version = "0.11.0", default-features = false }
-transparent = { package = "zcash_transparent", version = "0.11.0", default-features = false }
+zcash_address = "0.15.1"
+zcash_client_backend = { version = "0.26.0", default-features = false, features = ["unstable-serialization", "unstable-spanning-tree", "sync"] }
+zcash_encoding = { version = "0.6", default-features = false }
+zcash_keys = { version = "0.18.1", features = ["sapling"] }
+zcash_primitives = "0.32.1"
+zcash_protocol = { version = "0.12.1", default-features = false }
+transparent = { package = "zcash_transparent", version = "0.13.1", default-features = false }
 zip32 = "0.3"
 
 tokio = { version = "1.0", features = ["sync"] }
@@ -52,12 +52,12 @@ subtle = "2.6.1"
 static_assertions = "1"
 
 # - Shielded protocols
-orchard = { version = "0.16", default-features = false, optional = true }
-sapling = { package = "sapling-crypto", version = "0.9", default-features = false }
+orchard = { version = "0.17", default-features = false, optional = true }
+sapling = { package = "sapling-crypto", version = "0.10", default-features = false }
 
 # - Transparent protocol
 secp256k1 = { version = "0.33", optional = true }
-zcash_script = { version = "0.6", default-features = false }
+zcash_script = { version = "0.7.1", default-features = false }
 
 # - Note commitment trees
 incrementalmerkletree = { version = "0.9", default-features = false }
@@ -85,7 +85,7 @@ ciborium = "0.2.2"
 prost = { version = "0.14", default-features = false, features = ["std"] }
 serde_json = "1"
 postcard = { version = "1.0.10", features = ["alloc"] }
-zcash_client_backend = { version = "0.25.0", default-features = false, features = ["test-dependencies"] }
+zcash_client_backend = { version = "0.26.0", default-features = false, features = ["test-dependencies"] }
 
 
 [features]
@@ -135,6 +135,3 @@ unstable = ["zcash_client_backend/unstable"]
 
 ## Enables compatibility with legacy zcashd wallet data
 zcashd-compat = ["zcash_keys/zcashd-compat", "zcash_client_backend/zcashd-compat"]
-
-## Enables the prospective ZIP 233 (Network Sustainability Mechanism) feature.
-zip-233 = ["zcash_primitives/zip-233"]

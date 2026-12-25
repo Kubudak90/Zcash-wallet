@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# LEGACY (audit 2026-11-14, H1.3): from the Vercel hosting. app.celariwallet.com runs on
+# Cloudflare Workers now and is deployed with deploy/release.sh (deploy/README.md); this file
+# stays until the Vercel projects are removed, and is not used.
+#
 # Puts a production build of the wallet on the deploy branch that the Vercel
 # project serving https://app.celariwallet.com deploys from (deploy/README.md).
 #

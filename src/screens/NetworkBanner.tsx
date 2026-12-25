@@ -12,12 +12,13 @@ export function useNetworkView(): NetworkView {
  * rules, otherwise what would let spending back on.
  */
 export function disabledMessage(
-  view: Extract<NetworkView, { kind: 'outdated' | 'serverBehind' | 'unverified' }>,
+  view: Extract<NetworkView, { kind: 'outdated' | 'serverBehind' | 'serverAhead' | 'unverified' }>,
   outdated: string,
   t: Translate,
 ): string {
   if (view.kind === 'outdated') return outdated;
   if (view.kind === 'serverBehind') return t(view.clock ? 'network.serverBehindClock' : 'network.serverBehind');
+  if (view.kind === 'serverAhead') return t('network.serverAhead');
   return t('network.unreachable');
 }
 
@@ -48,6 +49,11 @@ export function NetworkBanner() {
           {view.kind === 'serverBehind' && (
             <Notice tone="warn" live={false}>
               <p>{t(view.clock ? 'network.serverBehindClock' : 'network.serverBehind')}</p>
+            </Notice>
+          )}
+          {view.kind === 'serverAhead' && (
+            <Notice tone="warn" live={false}>
+              <p>{t('network.serverAhead')}</p>
             </Notice>
           )}
           {view.kind === 'unverified' && (

@@ -25,13 +25,31 @@ to the wallet's keys).
   header shows how far down the page you are; elsewhere the page is simply
   still. `prefers-reduced-motion` stops all of it, and every element rests in
   a readable state.
-- `vercel.json` is the Vercel project's configuration (project root
-  `landing/`, no build, output `public/`): a CSP that allows no scripts, no
-  inline styles and nothing from another origin, HSTS, no framing, and a
-  permanent redirect from www.celariwallet.com to celariwallet.com.
-- Deploying: the Vercel project `celari-site` (root `landing/`, output
-  `public/`, not linked to Git) deploys a commit of `main` on request, like the
-  wallet's `celari-app` deploys `deploy/app` (deploy/README.md).
+- `public/_headers` holds the headers the site sends: a CSP that allows no scripts, no inline
+  styles and nothing from another origin, HSTS, no framing, and a year of caching for the fonts
+  (the same values as `vercel.json`, the earlier Vercel project's configuration, which is kept
+  until that project is removed; `tests/unit/vite-security.test.ts` keeps them equal).
+- `public/.well-known/security.txt` is the security contact (RFC 9116), the same as the
+  wallet's `public/.well-known/security.txt` but for its `Canonical` line; renew both together
+  (`SECURITY.md`). After deploying, check that https://celariwallet.com/.well-known/security.txt
+  answers with it: the site has no weekly check of its own.
+- Deploying: the Cloudflare Worker `celari-site` serves `public/` as static assets
+  (`wrangler.toml`; no script, no build, not connected to Git). **It is not deployed from the
+  repository yet.** `wrangler.toml` marks the settings nobody has read from the live Worker
+  `# UNCONFIRMED`, and unlike the wallet (`deploy/release.sh`) nothing compares them with the
+  live Worker or refuses a deploy while they remain: a deploy from this file would overwrite
+  the live settings with guesses. So first read each marked value in the Cloudflare dashboard,
+  correct it in `wrangler.toml`, remove the marks and merge that through a reviewed pull
+  request. From then on, from a clean checkout of a commit of `main`, with the wrangler that
+  `deploy/cloudflare/package-lock.json` pins (never `npx`, which fetches whatever is current):
+
+  ```
+  (cd deploy/cloudflare && npm ci --ignore-scripts)
+  (cd landing && ../deploy/cloudflare/node_modules/.bin/wrangler deploy)
+  ```
+
+  The permanent redirect from www.celariwallet.com is a separate Worker (`celari-www`) whose
+  configuration is not in the repository yet.
 
 The facts on the page come from the repository's README and
 docs/engine-port.md; when those change, change the page with them.

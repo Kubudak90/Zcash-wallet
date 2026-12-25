@@ -83,9 +83,21 @@ describe('GetLightdInfo decoding', () => {
       ...varint((21 << 3) | 5), 1, 2, 3, 4, // a fixed32
       ...str(8, 'deadbeef'), // gitCommit
       ...str(6, '4DEC4DF0'),
-      ...num(7, 2 ** 40), // heights are uint64; nothing is lost past 32 bits
+      ...num(7, 0xffff_ffff), // the highest block height there can be (heights are u32 in Zcash)
     ]);
-    expect(decodeLightdInfo(message)).toMatchObject({ consensusBranchId: '4dec4df0', blockHeight: 2 ** 40 });
+    expect(decodeLightdInfo(message)).toMatchObject({ consensusBranchId: '4dec4df0', blockHeight: 0xffff_ffff });
+  });
+
+  it('refuses a height no block can have (audit 2026-11-14, INFO-LIGHTD)', () => {
+    // The fields are uint64 in the protocol, but a Zcash height is a u32.
+    expect(() => decodeLightdInfo(new Uint8Array(num(17, 2 ** 40)))).toThrow(/height out of range/);
+    expect(() => decodeLightdInfo(new Uint8Array(num(7, 2 ** 32)))).toThrow(/height out of range/);
+    // 2^64 - 1 as a varint: past the integers a double holds exactly.
+    expect(() => decodeLightdInfo(new Uint8Array([7 * 8, ...new Array(9).fill(0xff), 0x01]))).toThrow(/height out of range/);
+    // Unknown varint fields are not heights.
+    expect(decodeLightdInfo(new Uint8Array(num(30, 2 ** 40)))).toMatchObject({ blockHeight: 0 });
+    // The captured mainnet answer still decodes.
+    expect(decodeLightdInfo(grpcWebUnary(CAPTURED)).blockHeight).toBe(3_533_505);
   });
 
   it('refuses truncated or malformed messages instead of reading garbage', () => {
@@ -177,6 +189,48 @@ describe('fetchLightdInfo', () => {
     respond(frame(0, new Uint8Array(70_000)));
     await expect(fetchLightdInfo('https://x.example')).rejects.toThrow(/larger than/);
   });
+
+  describe('a response without a body stream (audit 2026-11-14, INFO-LIGHTD)', () => {
+    // A valid unary answer over the 64 KiB cap: a LightdInfo with a height and a large field the
+    // decoder skips (99, length-delimited), then trailers with grpc-status 0. Unless the cap
+    // applies, it decodes.
+    const filler = new Uint8Array(70_000).fill(0x61);
+    const oversized = concat(
+      frame(0, new Uint8Array([...num(7, 3_533_505), ...varint(99 * 8 + 2), ...varint(filler.length), ...filler])),
+      trailer(0),
+    );
+    /** A Response-like answer whose body is null, as some fetch implementations give. */
+    const bodiless = (bytes: Uint8Array, headers: Record<string, string> = {}) => {
+      const arrayBuffer = vi.fn(async () => bytes.slice().buffer);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({
+          ok: true,
+          status: 200,
+          body: null,
+          headers: new Headers({ 'content-type': 'application/grpc-web', ...headers }),
+          arrayBuffer,
+        })),
+      );
+      return arrayBuffer;
+    };
+
+    it('is refused when it is larger than the cap', async () => {
+      bodiless(oversized);
+      await expect(fetchLightdInfo('https://x.example')).rejects.toThrow(/larger than/);
+    });
+
+    it('is refused before it is read when its content-length is larger than the cap', async () => {
+      const arrayBuffer = bodiless(oversized, { 'content-length': String(oversized.length) });
+      await expect(fetchLightdInfo('https://x.example')).rejects.toThrow(/larger than/);
+      expect(arrayBuffer).not.toHaveBeenCalled();
+    });
+
+    it('is read when it fits', async () => {
+      bodiless(CAPTURED, { 'content-length': String(CAPTURED.length) });
+      expect((await fetchLightdInfo('https://x.example')).blockHeight).toBe(3_533_505);
+    });
+  });
 });
 
 describe('network support rule', () => {
@@ -204,10 +258,11 @@ describe('network support rule', () => {
   // An engine that stops at NU6.1 once NU6.2, NU6.3 and NU7 were scheduled.
   const NU61_RULES = { known: NU61_UPGRADES, missing: AFTER_NU61 };
   const today = (patch: Partial<LightdInfo>, floor = 0) => networkStatusFor(info(patch), NU61_RULES, 'main', floor);
-  // An engine that implements NU6.2, NU6.3 and NU7: the one vendor/ now holds.
-  const PORTED = { known: [...NU61_UPGRADES, ...AFTER_NU61], missing: [] };
+  // An engine that implements NU6.2, NU6.3, NU7 and NU8: the one vendor/ now holds.
+  const NU8 = { name: 'NU8', branchId: '42e13092', activation: 3_685_000 };
+  const PORTED = { known: [...NU61_UPGRADES, ...AFTER_NU61, NU8], missing: [] };
 
-  it('ships the ported engine: it knows NU6.2, NU6.3 and NU7 and lacks nothing', () => {
+  it('ships the ported engine: it knows NU6.2, NU6.3, NU7 and NU8 and lacks nothing', () => {
     expect(WEBZJS_RULES).toEqual(PORTED);
   });
 

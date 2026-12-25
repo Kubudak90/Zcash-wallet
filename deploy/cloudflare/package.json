@@ -1,0 +1,9 @@
+{
+  "name": "celari-app-deploy",
+  "private": true,
+  "description": "The pinned wrangler that deploy/release.sh installs (npm ci --ignore-scripts) to deploy the celari-app Worker.",
+  "license": "MIT OR Apache-2.0",
+  "devDependencies": {
+    "wrangler": "4.156.2"
+  }
+}

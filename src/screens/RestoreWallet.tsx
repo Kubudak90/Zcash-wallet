@@ -14,6 +14,7 @@ import {
 } from '../lib/birthday';
 import { isValidSeedPhrase, normalizeSeedPhrase } from '../lib/seed';
 import type { Secret } from '../lib/vault';
+import { useSetupIdle } from '../state/useIdle';
 import { useController, useWallet } from '../state/wallet';
 import { Flow } from './AccountLayout';
 import { PasswordSetup } from './PasswordSetup';
@@ -50,6 +51,10 @@ export function RestoreWallet({ onCancel }: { onCancel: () => void }) {
    */
   const [historyChoice, setHistoryChoice] = useState<boolean | null>(null);
   const historyEnhancement = historyChoice ?? settings.historyEnhancement;
+  // Left without input for the auto-lock time, what was typed (a recovery phrase or viewing key)
+  // is dropped and Welcome shows; nothing is stored yet (audit 2026-11-14, L10). Not once the
+  // password step was submitted, while the wallet is being created (useSetupIdle).
+  const whileCreating = useSetupIdle(settings.autoLockMinutes, onCancel);
 
   useEffect(() => {
     if (step !== 'birthday' || tip !== null) return;
@@ -267,14 +272,16 @@ export function RestoreWallet({ onCancel }: { onCancel: () => void }) {
         )
       }
       onBack={() => setStep('birthday')}
-      onSubmit={async (password) => {
-        if (!secret || birthday === null) return;
-        // The engine is told at once and applies it to the wallet it opens next.
-        if (historyEnhancement !== settings.historyEnhancement) {
-          await controller.saveSettings({ ...settings, historyEnhancement });
-        }
-        await controller.createWallet(secret, birthday, password);
-      }}
+      onSubmit={(password) =>
+        whileCreating(async () => {
+          if (!secret || birthday === null) return;
+          // The engine is told at once and applies it to the wallet it opens next.
+          if (historyEnhancement !== settings.historyEnhancement) {
+            await controller.saveSettings({ historyEnhancement });
+          }
+          await controller.createWallet(secret, birthday, password);
+        })
+      }
       viewOnly={secret?.kind === 'ufvk'}
     />
   );

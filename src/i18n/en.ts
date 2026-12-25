@@ -68,6 +68,8 @@ export const en = {
   'password.creating': 'Creating wallet…',
   'password.walletExists':
     'Another tab added a wallet to this browser meanwhile, so this one was not saved and nothing was changed. Reload the page to open that wallet. To replace it, remove it first, from its lock screen or in Settings.',
+  'password.serverNotAnswering':
+    'The server did not answer, so Celari cannot tell which block the network is at and has not created the wallet yet. Check your connection and try again.',
 
   'restore.title': 'Restore a wallet',
   'restore.modeSeed': 'Recovery phrase',
@@ -108,6 +110,9 @@ export const en = {
     'There is no way to recover the password. You can remove the wallet from this browser and add it again with your viewing key (uview1…).',
   'unlock.autoLocked': 'Locked automatically after {n} minutes of inactivity.',
   'unlock.autoLockedHidden': 'Locked automatically because this tab was in the background for 1 minute.',
+  'unlock.serverCustom': 'Server: {host} (not the default). Unlocking syncs through it.',
+  'unlock.serverInvalid': 'The saved server address is not valid; nothing connects to it.',
+  'unlock.useDefaultServer': 'Use the default server',
   'unlock.softLocked': 'The sync keeps running in the background until its progress is saved, so a long restore is not lost.',
   'unlock.upgradeRescan':
     'Celari was updated for the new Zcash network rules and is rescanning this wallet from its starting block. This can take a while, and it goes on while the wallet is unlocked. Your funds are safe.',
@@ -117,9 +122,69 @@ export const en = {
     'Celari could not read this wallet’s saved data, so it changed nothing. Reload the page and try again. If it keeps failing, you can remove the wallet from this browser and add it again with your viewing key (uview1…).',
   'unlock.dbNewer':
     'This wallet was saved by a newer version of Celari than the one running now, which cannot open it. Nothing was changed and your funds are safe. Reload the page to get the newer version.',
+  'unlock.walletMismatch':
+    'The wallet data saved in this browser does not belong together: it was replaced, maybe by someone else. Nothing was opened or changed. Remove the wallet from this browser and restore it from your own recovery phrase.',
+  'unlock.walletMismatchView':
+    'The wallet data saved in this browser does not belong together: it was replaced, maybe by someone else. Nothing was opened or changed. Remove the wallet from this browser and add it again with your own viewing key (uview1…).',
+  'unlock.rebuildTitle': 'Rebuild this wallet?',
+  'unlock.rebuildMissing': 'This wallet’s saved data is missing.',
+  'unlock.rebuildOldFormat': 'This wallet’s saved data was written by an older version of Celari.',
+  'unlock.rebuildConsent':
+    'Celari can rebuild it from the recovery phrase stored with the wallet and rescan the chain from block {height}, which can take an hour or more. If you did not expect this, someone may have replaced this wallet: do not rebuild it; remove it and restore it from your own recovery phrase. To rebuild, enter your password again.',
+  'unlock.rebuildConsentView':
+    'Celari can rebuild it from the viewing key stored with the wallet and rescan the chain from block {height}, which can take an hour or more. If you did not expect this, someone may have replaced this wallet: do not rebuild it; remove it and add it again with your own viewing key. To rebuild, enter your password again.',
+  'unlock.rebuildButton': 'Rebuild and rescan',
 
   'upgrade.rescanning':
     'Celari was updated for the new Zcash network rules and is rescanning this wallet from its starting block. This can take a while, an hour or more for an older wallet, and it runs only while Celari is unlocked: it pauses whenever the wallet locks (after {minutes} minutes without activity, or 1 minute in a background tab) and goes on when you unlock. Keep this tab open and in front, or raise the auto-lock time in Settings until it is done. Your funds are safe; the balance and history fill in as the scan goes on.',
+  'upgrade.vaultV1':
+    'Celari updated how this wallet’s recovery phrase is stored. You see this once, only if the wallet was created with Celari on or before {date} and has not been opened since. If you have opened this wallet in this browser after {date}, someone may have replaced it: compare the Receive address with one you used before, or remove the wallet and restore it from your own recovery phrase.',
+  'upgrade.vaultV1View':
+    'Celari updated how this wallet’s viewing key is stored. You see this once, only if the wallet was added to Celari on or before {date} and has not been opened since. If you have opened this wallet in this browser after {date}, someone may have replaced it: compare the Receive address with one you used before, or remove the wallet and add it again with your own viewing key.',
+  'upgrade.vaultV1Dismiss': 'Understood',
+
+  // The opt-in repair rescan (audit 2026-11-14, REPAIR): the offer, its confirmation, the rescan after it.
+  'repair.offer.conflict':
+    'Celari cannot sync this wallet: the chain data it has saved does not match what the server reports, so every sync fails. Your funds are safe. A server that reports a wrong chain causes the same failure: first choose another server you trust in Settings. If the sync fails there too, repairing the wallet scans it again, which fixes this.',
+  'repair.offer.range':
+    'This wallet’s saved data holds amounts that no valid Zcash chain contains, so Celari cannot work out the balance and saves nothing over the stored wallet. Your funds are safe. Such amounts come from a server: first choose another server you trust in Settings, then repair the wallet, which scans it again and fixes this.',
+  'repair.offer.summary':
+    'Celari cannot work out this wallet’s balance from its saved data, so the balance is not shown, and Celari saves nothing over the stored wallet until it can. Your funds are safe. Repairing the wallet scans it again, which may fix this.',
+  'repair.offer.stuck':
+    'Syncing has failed the same way for more than 30 minutes without getting any further. Often the server is the cause: first choose another server you trust in Settings. If the sync still fails there, repairing the wallet scans it again, which may fix this. Your funds are safe.',
+  'repair.openSettings': 'Open Settings',
+  'repair.open': 'Repair this wallet…',
+  'repair.confirmTitle': 'Repair this wallet?',
+  'repair.confirmIntro':
+    'Celari will scan the chain for this wallet again, from block {height}. Nothing changes until you confirm.',
+  'repair.kept':
+    'Kept: your accounts and addresses, the payments you sent with their memos, and the history this wallet has built.',
+  'repair.dropped':
+    'Dropped, and rebuilt by the rescan: the payments you received and your balances, and the transparent funds the server reported.',
+  'repair.balance':
+    'Your balance reads zero at first and fills in as the rescan goes on. Transparent funds come back with the first sync.',
+  'repair.duration':
+    'The rescan starts at block {height} and can take an hour or more for an older wallet. It runs only while Celari is unlocked.',
+  'repair.spending': 'Sending and shielding wait until the rescan is done.',
+  'repair.copy': 'A copy of the wallet’s data as it is now stays in this browser until the rescan is done.',
+  'repair.confirm': 'Repair and rescan',
+  'repair.running': 'Repairing…',
+  'repair.failed': 'The wallet was not repaired. Nothing was changed: it is as it was before.',
+  'repair.rescanning':
+    'This wallet was repaired and is being scanned again from block {height}. Your balance reads zero at first and fills in as the rescan goes on; transparent funds come back with the first sync. Sending and shielding wait until the rescan is done. It runs only while Celari is unlocked: it pauses whenever the wallet locks (after {minutes} minutes without activity, or 1 minute in a background tab) and goes on when you unlock. Your funds are safe.',
+  'repair.rescanningView':
+    'This wallet was repaired and is being scanned again from block {height}. The balance reads zero at first and fills in as the rescan goes on; transparent funds come back with the first sync. It runs only while Celari is unlocked: it pauses whenever the wallet locks (after {minutes} minutes without activity, or 1 minute in a background tab) and goes on when you unlock.',
+  'repair.rescanningLocked':
+    'This wallet was repaired and is being scanned again from its starting block. The rescan goes on while the wallet is unlocked. Your funds are safe.',
+  'repair.spendWait': 'The wallet is being scanned again after a repair. You can continue once the rescan is done.',
+  'repair.unlock.conflict': 'Celari cannot open this wallet’s saved data: its record of the chain contradicts itself.',
+  'repair.unlock.range':
+    'Celari cannot open this wallet’s saved data: it holds amounts that no valid Zcash chain contains.',
+  'repair.unlockConsent':
+    'Celari can repair it: rebuild the data from the recovery phrase stored with the wallet and scan the chain again from block {height}, which can take an hour or more. Your accounts stay; payments, balances and history come back as the rescan finds them. The balance reads zero at first, transparent funds come back with the first sync, and sending and shielding wait until the rescan is done. A copy of the saved data as it is now stays in this browser until then. If you did not expect this, someone may have replaced this wallet: do not repair it; remove it and restore it from your own recovery phrase. To repair, enter your password again.',
+  'repair.unlockConsentView':
+    'Celari can repair it: rebuild the data from the viewing key stored with the wallet and scan the chain again from block {height}, which can take an hour or more. Your accounts stay; payments, balances and history come back as the rescan finds them. The balance reads zero at first, and transparent funds come back with the first sync. A copy of the saved data as it is now stays in this browser until the rescan is done. If you did not expect this, someone may have replaced this wallet: do not repair it; remove it and add it again with your own viewing key. To repair, enter your password again.',
+  'repair.unlockButton': 'Repair and open',
 
   'nav.home': 'Balance',
   'nav.receive': 'Receive',
@@ -142,6 +207,9 @@ export const en = {
   'engine.stopped':
     'Celari’s wallet engine stopped (it ran out of memory or hit an internal error) and cannot go on in this tab. Your funds are safe, and everything saved so far is kept. Reload Celari to continue from there.',
   'engine.reload': 'Reload Celari',
+  'engine.reloadPending': 'Celari reloads when the payment ends (at most 5 minutes).',
+  'data.summaryProblem':
+    'Celari cannot work out this wallet’s balance from its saved data, so the balance is not shown, and Celari saves nothing over the stored wallet until it can. Your funds are safe.',
   'sync.firstSyncNote': 'Sync in progress. Your balance may be incomplete until it finishes.',
 
   'network.outdatedTitle': 'Celari is behind the Zcash network',
@@ -176,9 +244,9 @@ export const en = {
   'home.orchardNote':
     '{amount} ZEC of your shielded balance is in the Orchard pool and can be spent as usual. A payment from it crosses into Ironwood, the new shielded pool, and the amount that crosses is visible on chain (the ZIP 318 turnstile). The change stays in Orchard, so each later payment from it crosses again. Celari does not offer a private, gradual migration to Ironwood yet.',
   'home.saplingNote':
-    '{amount} ZEC of your shielded balance is in the older Sapling pool. A payment Celari pays from it moves the whole value of each Sapling note it spends into Ironwood, and that value is visible on chain. Payments that Ironwood alone covers do not touch it.',
+    '{amount} ZEC of your shielded balance is in the older Sapling pool. A payment Celari pays from it moves the whole value of each Sapling note it spends into Ironwood, and that value is visible on chain. Payments that Ironwood alone covers do not touch it. Zcash is retiring this pool: since the NU8 upgrade money can only leave it, and pausing it entirely has been proposed. We recommend moving these funds soon: send your whole balance (Max) to your own address from Receive.',
   'home.saplingNoteViewOnly':
-    '{amount} ZEC of this balance is in the older Sapling pool. When it moves into Ironwood, its value is visible on chain.',
+    '{amount} ZEC of this balance is in the older Sapling pool. When it moves into Ironwood, its value is visible on chain. Zcash is retiring this pool: since the NU8 upgrade money can only leave it, and pausing it entirely has been proposed. We recommend moving these funds soon, from the wallet that has its recovery phrase.',
   'home.orchardNoteViewOnly':
     '{amount} ZEC of this balance is in the Orchard pool. New shielded funds now go to the Ironwood pool; when Orchard funds move into it, the amount that crosses is visible on chain (the ZIP 318 turnstile).',
   'home.orchardMigrateNoticeViewOnly':
@@ -213,6 +281,8 @@ export const en = {
   'receive.showUnified': 'Back to shielded address',
   'receive.noTransparent': 'This key has no transparent address.',
   'receive.preparing': 'Preparing a new address…',
+  'receive.notReady': 'Celari could not prepare a private address yet. The wallet is probably syncing; try again in a moment.',
+  'receive.retry': 'Try again',
   'receive.freshNote':
     'For your privacy, Celari shows a new address each time you open this screen. Earlier addresses keep working.',
   'receive.previousNote':
@@ -222,12 +292,12 @@ export const en = {
 
   'send.title': 'Send ZEC',
   'send.to': 'Recipient address',
-  'send.toPlaceholder': 'u1…, zs1…, t1… or a zcash: link',
+  'send.toPlaceholder': 'u1…, t1… or a zcash: link',
   'send.amount': 'Amount (ZEC)',
   'send.max': 'Max',
   'send.available': 'Spendable shielded balance: {amount} ZEC',
   'send.fee':
-    'Network fee at least {amount} ZEC. ZIP 317 charges 0.00005 ZEC per step: each shielded pool the payment uses counts the larger of the notes it spends and creates there, and at least two; each transparent output counts one. History shows the fee paid.',
+    'Network fee at least {amount} ZEC. ZIP 317 charges 0.00001 ZEC per step: each shielded pool the payment uses counts the larger of the notes it spends and creates there, and at least two; each transparent output counts one. History shows the fee paid.',
   'send.atLeast': 'at least {amount} ZEC',
   'send.review': 'Review',
   'send.confirmTitle': 'Confirm sending',
@@ -253,6 +323,10 @@ export const en = {
   'send.err.address.testnet': 'This is a testnet address. Celari runs on mainnet.',
   'send.err.address.texUnsupported':
     'Celari cannot pay TEX addresses yet: such a payment needs two linked transactions, which its engine cannot build. Nothing is sent; ask the exchange for a t1 or unified address.',
+  'send.err.address.saplingClosed':
+    'This address only receives into the old Sapling pool. Since the NU8 network upgrade (December 2026) no new money can enter it. Ask the recipient for a newer unified address (u1…).',
+  'send.err.address.pqUnsupported':
+    'This address only has a post-quantum receiver, which Celari cannot pay yet. Ask the recipient for a unified address with an Orchard receiver.',
   'send.err.amount.empty': 'Enter an amount.',
   'send.err.amount.invalid': 'Invalid amount.',
   'send.err.amount.tooManyDecimals': 'At most 8 decimal places.',
@@ -280,6 +354,38 @@ export const en = {
     'Nothing was sent: a network upgrade activated while the transaction was being prepared, so it could never be mined. Try again; a new one is built under the new rules.',
   'send.refused.expired':
     'Nothing was sent: the transaction would have expired before it could be mined. Try again; a new one is built.',
+  // Audit 2026-11-14, M2: one block, also the banner for a server ahead of the clock.
+  'send.refused.walletTipAhead':
+    'Nothing was sent: this wallet has synced blocks that the server does not have, so a payment built now could not be trusted to expire when it should. Choose another server you trust in Settings; if this stays, repair the wallet.',
+  'send.refused.tipAboveClock':
+    'Nothing was sent: the chain the server reports is ahead of what this device’s date and time allow. Check your device clock (date, time and time zone). If it is right, the server is reporting blocks that do not exist yet: choose another server you trust in Settings.',
+  'send.refused.tipTimeImplausible':
+    'Nothing was sent: the newest blocks this wallet synced do not fit this device’s date and time. Check your device clock (date, time and time zone), or choose another server you trust in Settings, then try again.',
+  'send.refused.expiryTooFar':
+    'Nothing was sent: the transaction was prepared on a chain that is ahead of the network’s, so it would have stayed valid far longer than it should. Try again; a new one is built.',
+  'send.refused.serverNotAnswering':
+    'Nothing was sent: the server stopped answering just before the transaction was to go out. Try again; if it happens again, choose another server you trust in Settings.',
+  // Audit 2026-11-14, M2, the conflict rule (patches/webzjs/0008).
+  'send.refused.earlierSendUnresolved':
+    'Nothing was sent: an earlier payment that was not confirmed could still go through. To make sure only one of the two can, this payment has to use some of the same funds, and it cannot right now: they may be waiting for that payment to expire or for your last payment to confirm, or be too few for this amount. Try again in a few minutes, or with a smaller amount. If this goes on, choose another server you trust in Settings.',
+  'send.refused.earlierSendBlocked':
+    'Nothing was sent: an earlier payment that was not confirmed could still go through, and none of its funds can be used to rule that out (they were spent elsewhere). Until the network is surely past the point where that payment can go through, this wallet sends nothing, so that you cannot pay twice. By this device’s clock that is around {when} (an estimate); it may be sooner. Your funds are safe. If this seems wrong, choose another server you trust in Settings.',
+  // The confirm step's earlier payments to the same address (lib/earlierPayments.ts): what the
+  // conflict rule of M2 cannot cover, a payment the server reports as mined after it showed as expired.
+  'send.refused.earlierPaymentsChanged':
+    'Nothing was sent: an earlier payment to this address changed state while you were confirming. Check what is shown now, then confirm again.',
+  'send.earlier.title': 'You already sent to this address',
+  'send.earlier.check': 'Make sure this is not the same payment again.',
+  'send.earlier.changed':
+    'An earlier payment to this address changed state while you were confirming. Nothing was sent. Check what is shown now, then confirm with your password again.',
+  // Review of the audit fixes (one block): a wallet that has not scanned up to its chain tip,
+  // and a sync pass whose server sent what no chain contains (never a reason to repair).
+  'send.refused.stillSyncing':
+    'Nothing was sent: this wallet has not finished syncing up to the newest block, and a payment can only be prepared once it has. Wait until the sync is done, then try again. If the sync does not finish, the server may not be delivering the blocks it reports: choose another server you trust in Settings.',
+  'sync.serverDataRefused':
+    'The server sent data that no valid Zcash chain contains. Celari refused it and did not save it; your funds are safe. Syncing cannot go on with this server: choose another server you trust in Settings.',
+  'network.serverAhead':
+    'The server Celari uses reports blocks that cannot exist yet by this device’s date and time. Either this device’s clock is behind (check your device clock: date, time and time zone), or the server is not reporting the real chain (choose another server you trust in Settings). Celari does not sync past what the clock allows, and sending and shielding stay disabled until then. Nothing is lost.',
   'send.unsaved':
     'This browser could not save the wallet after this transaction. It may be out all the same: do not pay again. Keep this page open; Celari tries again on its next sync. Until it succeeds, after a reload History shows the transaction only once it is mined.',
   'send.maybeSent':
@@ -310,14 +416,15 @@ export const en = {
   'send.kind.unifiedPublic': 'Unified · public',
   'send.kind.unifiedPartial': 'Unified · partly shielded',
   'send.kind.unified': 'Unified address',
-  'send.kind.sapling': 'Sapling · partly shielded',
+  'send.kind.sapling': 'Sapling · closed to new payments',
   'send.kind.transparent': 'Transparent · public',
   'send.kind.tex': 'TEX · public',
   'send.previewTitle': 'Payment summary',
   'send.total': 'Total',
   'send.outcome.shielded': 'Shielded payment: the recipient and the memo stay private on chain.',
   'send.outcome.partial':
-    'Partly shielded payment: the recipient and the memo stay private, but the amount entering the older Sapling pool can be seen on chain.',
+    'Partly shielded payment: the recipient and the memo stay private, but the amount that crosses between pools can be seen on chain.',
+  'send.outcome.unpayable': 'Celari cannot pay this address.',
   'send.outcome.fromOrchard':
     'Partly shielded payment: the recipient and the memo stay private, but it is paid from your Orchard funds, and the amount that crosses from Orchard into Ironwood is visible on chain (the ZIP 318 turnstile).',
   'send.outcome.fromSapling':
@@ -387,6 +494,8 @@ export const en = {
   'settings.serverTrust':
     'Celari believes what this server says about the chain: a dishonest server can show payments that never happened, hide real ones, or not pass on what you send. Save it only if you trust it, and check a large incoming payment on another server or a block explorer before you rely on it.',
   'settings.serverShort': 'Server',
+  'settings.serverPending':
+    'The server was changed to {next} in another tab. This tab keeps syncing through {current} until Celari reloads; reloading locks the wallet.',
   'settings.serverSave': 'Save and restart',
   'settings.serverConfirmSave': 'I trust this server, save and restart',
   'settings.serverReset': 'Reset to default',
@@ -415,6 +524,8 @@ export const en = {
   'settings.wipe': 'Remove wallet from this browser',
   'settings.wipeHelp': 'Without your recovery phrase, your funds will be lost for good.',
   'settings.wipeHelpView': 'Without your viewing key you cannot add this wallet again. It cannot spend, so no funds are lost.',
+  'settings.wipeServer':
+    'The server also goes back to the default, {host}: a wallet added in this browser next connects to it until you choose another in Settings.',
   'settings.wipeConfirm': 'Type {word} to confirm',
   'settings.wipeWord': 'DELETE',
   'settings.wipeChanged':

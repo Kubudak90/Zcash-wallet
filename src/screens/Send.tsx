@@ -5,6 +5,7 @@ import { GroupedAddress } from '../components/GroupedAddress';
 import { Icon } from '../components/icons';
 import { Notice, Screen, useHideBalances } from '../components/ui';
 import {
+  MARGINAL_FEE_ZATS,
   MEMO_MAX_BYTES,
   SHIELD_FEE_MIN_ZATS,
   SHIELD_MIN_ZATS,
@@ -25,6 +26,7 @@ import {
   type AddressKind,
   type PaymentRequest,
 } from '../lib/address';
+import { earlierPayments, earlierPaymentsFingerprint, type EarlierPayment } from '../lib/earlierPayments';
 import { memoBytes, memoProblem } from '../lib/memo';
 import { olderPoolSpent } from '../lib/poolCrossing';
 import { fittingAmount } from '../lib/spendRefusal';
@@ -32,6 +34,7 @@ import { spendingDisabled } from '../lib/network';
 import { AmountError, formatZec, formatZecInput, parseZec } from '../lib/zec';
 import { useController, useWallet } from '../state/wallet';
 import type { Tab } from './Main';
+import { EarlierPaymentsChanged, EarlierPaymentsNotice } from './EarlierPayments';
 import { disabledMessage, useNetworkView } from './NetworkBanner';
 import { SpendConfirm, UnsavedSpendNotice } from './SpendSteps';
 
@@ -45,6 +48,17 @@ interface Draft {
   memo?: string;
   /** As reviewed: the pools it may be paid from depend on the balances then, not after the send. */
   recipient: Recipient;
+}
+
+/**
+ * The earlier payments to the draft's recipient the confirm step shows (lib/earlierPayments.ts):
+ * taken from History when the step opens, and taken again, with `changed` set, whenever History
+ * gives other ones. `round` keys the confirmation: a new list asks for the password again.
+ */
+interface EarlierShown {
+  items: EarlierPayment[];
+  changed: boolean;
+  round: number;
 }
 
 /** What a payment link filled in, and for which recipient. */
@@ -69,12 +83,11 @@ function tryParseZec(input: string): bigint | null {
 
 /**
  * What kind of address a payment goes to, and whether that address keeps it
- * shielded, from the client-side parse (lib/address.ts). 'partial': the
- * payment lands in Sapling, while this wallet's funds and its change are in
- * Ironwood (Orchard before NU6.3), so the amount that crosses into Sapling
- * shows in its value balance; History labels the same payment "Partly
- * shielded". null privacy: a unified address whose receivers do not decode,
- * which the engine refuses whole; no guess is shown for it.
+ * shielded, from the client-side parse (lib/address.ts). 'partial': it is paid
+ * from an older pool, so the amount that crosses into Ironwood shows; History
+ * labels the same payment "Partly shielded". null privacy: a unified address
+ * whose receivers do not decode, which the engine refuses whole, or an address
+ * that cannot be paid (unpayableReason); no guess is shown for it.
  */
 interface Recipient {
   label: MessageKey;
@@ -93,14 +106,14 @@ interface Funds {
 
 /**
  * The least fee a payment can cost, by recipient: ZIP 317 asks more for a transparent output
- * (3 logical actions). It is a lower bound, and shown as one: the engine pays 5,000 zats more
+ * (3 logical actions). It is a lower bound, and shown as one: the engine pays 1,000 zats more
  * for every further note spent or created, and Celari's change strategy splits large change
- * into up to 4 notes (review round 7, SPEND-3 and ES-4: 20,000 to 35,000 zats measured for
- * ordinary sends). The balance check and Max keep the typical fee; a payment the real fee does
+ * into up to 4 notes (review round 7, SPEND-3 and ES-4: 4 to 7 logical actions measured
+ * for ordinary sends). The balance check and Max keep the typical fee; a payment the real fee does
  * not fit is refused by the engine, and Send offers the amount that fits (fittingAmount).
  */
 function feeFloor(kind: AddressKind | undefined): bigint {
-  return kind === 'transparent' ? 15_000n : TYPICAL_FEE_ZATS;
+  return kind === 'transparent' ? 3n * MARGINAL_FEE_ZATS : TYPICAL_FEE_ZATS;
 }
 
 /** The outcome line under the preview, for what is known of the recipient. */
@@ -132,8 +145,7 @@ function recipientOf(address: string, kind: AddressKind, funds: Funds | null): R
     case 'tex':
       return { label: 'send.kind.tex', privacy: 'public' };
     case 'sapling':
-      // Value entering Sapling from Ironwood or Orchard shows in Sapling's value balance.
-      return { label: 'send.kind.sapling', privacy: 'partial' };
+      return { label: 'send.kind.sapling', privacy: null, outcome: 'send.outcome.unpayable' };
     case 'unified': {
       const receivers = unifiedReceivers(address);
       if (receivers === null) return { label: 'send.kind.unified', privacy: null };
@@ -149,8 +161,8 @@ function recipientOf(address: string, kind: AddressKind, funds: Funds | null): R
           outcome: older === 'sapling' ? 'send.outcome.fromSapling' : 'send.outcome.fromOrchard',
         };
       }
-      // Sapling only: as a Sapling address. Without either only a transparent receiver is left.
-      if (receivers.includes(0x02)) return { label: 'send.kind.unifiedPartial', privacy: 'partial' };
+      // Sapling or post-quantum only: not payable. Otherwise only a transparent receiver is left.
+      if (unpayableReason(address)) return { label: 'send.kind.unified', privacy: null, outcome: 'send.outcome.unpayable' };
       return { label: 'send.kind.unifiedPublic', privacy: 'public' };
     }
   }
@@ -170,7 +182,7 @@ function KindTag({ recipient, id }: { recipient: Recipient; id?: string }) {
 export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
   const { t, lang } = useI18n();
   const controller = useController();
-  const { summary, meta, spending, ironwood } = useWallet();
+  const { summary, meta, spending, ironwood, history } = useWallet();
   const network = useNetworkView();
   const balances = useHideBalances();
   const fmt = (z: bigint) => formatZec(z, { locale: lang });
@@ -184,6 +196,24 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
   const [amountError, setAmountError] = useState<MessageKey | null>(null);
   const [memoError, setMemoError] = useState<MessageKey | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [earlier, setEarlier] = useState<EarlierShown>({ items: [], changed: false, round: 0 });
+  // From the moment a payment starts until it fails with nothing sent: the list shown with it is
+  // not taken again meanwhile (the payment's own entry joins History once it is out).
+  const paying = useRef(false);
+  const [recheck, setRecheck] = useState(0);
+
+  // On the confirm step, the earlier payments as History gives them now. When they are not those
+  // shown, they are shown instead, the step says that they changed and the password is asked for
+  // again: the user never confirms a list that changed under their hands. The controller holds
+  // the payment to the same rule right before it is built and broadcast (controller.send).
+  const live = step === 'confirm' && draft ? earlierPayments(history, draft.to, Date.now()) : null;
+  const liveFingerprint = live && earlierPaymentsFingerprint(live);
+  const shownFingerprint = earlierPaymentsFingerprint(earlier.items);
+  useEffect(() => {
+    if (!live || liveFingerprint === shownFingerprint || paying.current) return;
+    setEarlier((e) => ({ items: live, changed: true, round: e.round + 1 }));
+    // `live` comes with its fingerprint; `spending` and `recheck` look again once a payment failed.
+  }, [liveFingerprint, shownFingerprint, spending, recheck]);
 
   const toId = useId();
   const toErrorId = useId();
@@ -264,7 +294,7 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
   function review(e: FormEvent) {
     e.preventDefault();
     const check = checkAddress(to);
-    const unpayable = unpayableReason(check);
+    const unpayable = unpayableReason(to);
     const nextToError: MessageKey | null =
       linkProblem(parsePaymentInput(to)) ?? (unpayable === null ? null : `send.err.address.${unpayable}`);
 
@@ -301,6 +331,8 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
         memo: sendMemo,
         recipient: recipientOf(to.trim(), check.kind, fundsFor(zats)),
       });
+      paying.current = false;
+      setEarlier((e) => ({ items: earlierPayments(history, to.trim(), Date.now()), changed: false, round: e.round + 1 }));
       setStep('confirm');
       return;
     }
@@ -369,9 +401,12 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
           <div className="card spend-summary">
             <DraftSummary draft={draft} hero />
             {draft.kind === 'transparent' && <Notice tone="warn">{t('send.transparentWarn')}</Notice>}
+            <EarlierPaymentsNotice items={earlier.items} now={Date.now()} />
           </div>
           <div className="card confirm-panel">
+            {earlier.changed && <EarlierPaymentsChanged />}
             <SpendConfirm
+              key={earlier.round}
               submitLabel={t('send.sendNow')}
               submitIcon="send"
               disabledText={t('send.disabledOutdated')}
@@ -406,12 +441,29 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
               }
               onViewHistory={() => onNavigate('history')}
               run={async (password, onStage) => {
+                let broadcasting = false;
                 const stage = (s: SendStage) => {
                   // From here the payment may go out even if the step fails, so Back must not offer it again.
-                  if (s === 'broadcasting') clearForm();
+                  if (s === 'broadcasting') {
+                    clearForm();
+                    broadcasting = true;
+                  }
                   onStage(s);
                 };
-                await controller.send(draft.to, draft.zats, password, stage, draft.memo);
+                paying.current = true;
+                try {
+                  await controller.send(draft.to, draft.zats, password, stage, draft.memo, earlierPaymentsFingerprint(earlier.items));
+                } catch (e) {
+                  // Nothing went out before the broadcast: the list may be taken again (after an
+                  // `earlierPaymentsChanged` refusal the controller's History is the one it read),
+                  // and a render makes the step look. Once the broadcast started the step stays
+                  // as the confirmation shows it: the payment may be out and in History already.
+                  if (!broadcasting) {
+                    paying.current = false;
+                    setRecheck((n) => n + 1);
+                  }
+                  throw e;
+                }
                 setStep('done');
               }}
             />
@@ -439,9 +491,10 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
     );
   }
 
+  const unpayable = addressCheck?.ok ? unpayableReason(to) : null;
   const toDescribedBy = toError
     ? toErrorId
-    : [recipient && toKindId, addressCheck?.ok && (addressCheck.kind === 'transparent' || addressCheck.kind === 'tex') && toWarnId]
+    : [recipient && toKindId, addressCheck?.ok && (addressCheck.kind === 'transparent' || unpayable) && toWarnId]
         .filter(Boolean)
         .join(' ');
   const amountDescribedBy = [amountError && amountErrorId, typedZats !== null && amountEchoId, feeId]
@@ -489,9 +542,9 @@ export function Send({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
                 {t('send.transparentWarn')}
               </p>
             )}
-            {!toError && addressCheck?.ok && addressCheck.kind === 'tex' && (
+            {!toError && unpayable && (
               <p id={toWarnId} className="field-warn">
-                {t('send.err.address.texUnsupported')}
+                {t(`send.err.address.${unpayable}`)}
               </p>
             )}
           </div>

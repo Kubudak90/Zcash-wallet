@@ -6,6 +6,7 @@ import { AmountParts, Notice, useHideBalances } from '../components/ui';
 import { SHIELD_MIN_ZATS, grandTotal, shieldedTotal, type Balances } from '../engine';
 import { useI18n } from '../i18n';
 import { spendingDisabled } from '../lib/network';
+import { hostOf } from '../lib/serverUrl';
 import { syncLabel } from '../lib/syncView';
 import { formatZec } from '../lib/zec';
 import { useWallet } from '../state/wallet';
@@ -15,14 +16,6 @@ import { disabledMessage, useNetworkView } from './NetworkBanner';
 
 /** How many transactions Recent activity shows; History has them all. */
 const RECENT = 5;
-
-function hostOf(url: string): string {
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
-}
 
 /**
  * The shielded and transparent shares as one rule. Hidden balances show a
@@ -66,7 +59,7 @@ function PoolAmount({ zats }: { zats: bigint | undefined }) {
 
 export function Home({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
   const { t, lang } = useI18n();
-  const { summary, meta, ironwood, history, settings, spending } = useWallet();
+  const { summary, meta, ironwood, history, settings, engineServer, spending } = useWallet();
   const sync = useSyncView();
   const network = useNetworkView();
   const balances = useHideBalances();
@@ -284,10 +277,11 @@ export function Home({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
           Sapling notes arrive at the Sapling receiver of Celari's addresses (from a wallet that
           only pays Sapling) or come with an older seed. A payment funded from them moves their
           whole value into Ironwood, publicly (review round 7, ES-2; Send says so per payment).
+          A warning since NU8: value can only leave the pool (ZIP 219), and pausing it is proposed.
         */}
         {b && b.sapling > 0n && (
           <div className="dashboard-note">
-            <Notice tone="info">
+            <Notice tone="warn">
               <p data-testid="sapling-note">
                 {t(viewOnly ? 'home.saplingNoteViewOnly' : 'home.saplingNote', { amount: balances.fmt(b.sapling) })}
               </p>
@@ -331,7 +325,8 @@ export function Home({ onNavigate }: { onNavigate: (tab: Tab) => void }) {
           <dl className="kv">
             <div className="kv-stack">
               <dt>{t('home.server')}</dt>
-              <dd className="mono">{hostOf(settings.serverUrl)}</dd>
+              {/* The server this page syncs through; one stored since waits for a reload (Main says so). */}
+              <dd className="mono">{hostOf(engineServer ?? settings.serverUrl)}</dd>
             </div>
             <div>
               <dt>{t('settings.historyEnhancement')}</dt>
