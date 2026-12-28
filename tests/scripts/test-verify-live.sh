@@ -30,8 +30,8 @@ export PATH="$tmp/bin:$PATH"
 cp "$ROOT/tests/scripts/fake-gh.sh" "$tmp/bin/fake-gh"
 
 # The live site: files under $FAKE/live, every response with $FAKE/live.headers (plus a year of
-# caching under /assets/), the HTML rules of auto-trailing-slash, and per-path overrides in
-# $FAKE/override/<path with / as _>.{code,headers}.
+# caching under /assets/, and $FAKE/html.cache on the pages), the HTML rules of
+# auto-trailing-slash, and per-path overrides in $FAKE/override/<path with / as _>.{code,headers}.
 cat >"$tmp/bin/fake-curl" <<'EOF'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >>"$FAKE/calls"
@@ -50,7 +50,10 @@ o="$FAKE/override/$(printf '%s' "$p" | tr '/' '_')"
 if [ -f "$o.code" ]; then cp "$o.headers" "$hdrs"; cat "$o.code"; exit 0; fi
 answer() {
   cp "$FAKE/live.headers" "$hdrs"
-  case "$p" in /assets/*) echo 'Cache-Control: public, max-age=31536000, immutable' >>"$hdrs" ;; esac
+  case "$p" in
+    /assets/*) echo 'Cache-Control: public, max-age=31536000, immutable' >>"$hdrs" ;;
+    / | /404) cat "$FAKE/html.cache" >>"$hdrs" ;;
+  esac
   cp "$1" "$body"
   printf 200
 }
@@ -145,6 +148,7 @@ fresh() {
   rm "$FAKE/live/_headers"
   sed -n 's/^  //p' "$ROOT/public/_headers" | grep -v '^Cache-Control' >"$FAKE/live.headers"
   echo 'content-type: text/html' >>"$FAKE/live.headers"
+  echo 'Cache-Control: public, max-age=0, must-revalidate, no-transform' >"$FAKE/html.cache"
 }
 override() { printf '%s' "$2" >"$FAKE/override/$(printf '%s' "$1" | tr '/' '_').code"; printf '%s' "$3" >"$FAKE/override/$(printf '%s' "$1" | tr '/' '_').headers"; }
 verify() { bash "$R/scripts/verify-live.sh" "$@"; }
@@ -318,6 +322,11 @@ expect 1 "(d) the CSP header differs" "Content-Security-Policy is" verify
 fresh
 grep -v '^Strict-Transport-Security' "$FAKE/live.headers" >"$FAKE/h" && mv "$FAKE/h" "$FAKE/live.headers"
 expect 1 "(d) a header of public/_headers is missing" "Strict-Transport-Security is '<missing>'" verify
+
+# Seen live on 2026-12-28: without no-transform Cloudflare adds its scripts to the pages.
+fresh
+echo 'Cache-Control: public, max-age=0, must-revalidate' >"$FAKE/html.cache"
+expect 1 "(d) the page is served without no-transform" "/: Cache-Control is 'public, max-age=0, must-revalidate', public/_headers says '.*, no-transform'" verify
 
 fresh
 touch "$FAKE/gh/attest_fail"
