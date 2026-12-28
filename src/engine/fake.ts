@@ -48,8 +48,19 @@ const OLD_FORMAT = 'old-engine:';
 const NEWER_FORMAT = 'newer-engine:';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * The texts WebZjs gives for a payment of too many notes and for an expired address, measured with
+ * the NU8 engine. They come from zcash_client_backend, so the Error has no `code`.
+ */
+const UNCODED_REFUSALS = {
+  TransactionTooLarge:
+    'An generic error occurred: Failed to propose the transfer (possibly insufficient balance): Proposal(TransactionTooLarge { estimated_size: 350027, limit: 320000, sapling_input_count: 0, orchard_input_count: 0, ironwood_input_count: 106 })',
+  RecipientAddressExpiry:
+    'Failed to create Pczt: RecipientAddressExpiry { payment_index: 0, error: HeightExpired { address_expiry: BlockHeight(3684990), chain_height: BlockHeight(3685002) } }',
+} as const;
+
 /** The JS Error the ported WebZjs throws for a send refusal (webzjs-wallet error.rs, round 6). */
-function engineRefusal(code: NonNullable<FakeKnobs['refuseSpend']>, tip: number): Error {
+function engineRefusal(code: Exclude<NonNullable<FakeKnobs['refuseSpend']>, keyof typeof UNCODED_REFUSALS>, tip: number): Error {
   const [message, numbers]: [string, Record<string, number>] =
     code === 'UpgradePending'
       ? [
@@ -189,9 +200,17 @@ export interface FakeKnobs {
    * upgrade (round 6, docs/engine-port.md Decision 23): UpgradePending while building,
    * PcztWrongBranch and PcztExpired in pczt_send, before anything is stored; and TipNotScanned
    * while building, for a wallet that has not scanned up to its chain tip (review of the M2
-   * fix, patches/webzjs/0007). The error has the engine's text, `code` and numbers.
+   * fix, patches/webzjs/0007). The error has the engine's text, `code` and numbers. Also while
+   * building, by their text alone (UNCODED_REFUSALS): a payment of more notes than one
+   * transaction holds, and an address whose expiry has passed.
    */
-  refuseSpend?: 'UpgradePending' | 'PcztWrongBranch' | 'PcztExpired' | 'TipNotScanned';
+  refuseSpend?:
+    | 'UpgradePending'
+    | 'PcztWrongBranch'
+    | 'PcztExpired'
+    | 'TipNotScanned'
+    | 'TransactionTooLarge'
+    | 'RecipientAddressExpiry';
   /**
    * The server sends, in every pass, an answer no valid chain holds, which the engine refuses
    * with nothing stored (review of the audit fixes, item 3): every pass fails with the engine's
@@ -796,6 +815,9 @@ export class FakeEngine implements ZcashEngine {
       while (knobs().holdStage === stage) await sleep(50);
       const refuse = knobs().refuseSpend;
       // Through the adapter's own mapping (./webzjs-errors.ts), as WebzjsEngine does.
+      if (refuse === 'TransactionTooLarge' || refuse === 'RecipientAddressExpiry') {
+        throw buildError(new Error(UNCODED_REFUSALS[refuse]));
+      }
       if (stage === 'building' && (refuse === 'UpgradePending' || refuse === 'TipNotScanned')) {
         throw buildError(engineRefusal(refuse, chainTip()));
       }

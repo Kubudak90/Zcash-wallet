@@ -11,6 +11,10 @@ import { PASSWORD, UA, createWallet, nav, navBar, navTab } from './helpers';
 // Valid-checksum transparent and TEX addresses; neither can receive a memo.
 const T1 = base58check(sha256).encode(new Uint8Array([0x1c, 0xb8, ...new Uint8Array(20).fill(7)]));
 const TEX = bech32m.encode('tex', bech32m.toWords(new Uint8Array(20).fill(7)), false);
+// ZIP 316 Revision 2 addresses, as the engine's own library encodes them (tests/unit/address.test.ts):
+// an Orchard receiver, and a post-quantum one alone.
+const ZU = 'zu14sq39mn3qlskk3qammfkm6wlsrvryegkxc70fjnkf5qppaeeyleaatlzvfxntsdcs5sxmflswm7vps4tru6frl4ctj5dklq7kqq7mker';
+const TU_PQ = 'tu1y6tve9457fnd5c07dhj4r76dzf4tjenyk6yj0k05qtshycrraf0957f6vtvlyq5pcn0v963asprplq5m7u9qy3xj';
 /** A ZIP-321 memo value: base64url of the UTF-8 text, without padding. */
 const linkMemo = (text: string) => base64urlnopad.encode(new TextEncoder().encode(text));
 
@@ -30,7 +34,7 @@ type Knobs = {
   chainGrowth?: number;
   failPass?: boolean;
   engineFee?: number;
-  refuseSpend?: 'UpgradePending' | 'PcztWrongBranch' | 'PcztExpired';
+  refuseSpend?: 'UpgradePending' | 'PcztWrongBranch' | 'PcztExpired' | 'TransactionTooLarge' | 'RecipientAddressExpiry';
   rebroadcasts?: string[];
   afterSpend?: { holdPass?: boolean; summaryFails?: boolean };
   incoming?: string[];
@@ -225,6 +229,41 @@ test('a send the engine refuses around a network upgrade says that nothing was s
   await expect(page.getByRole('heading', { name: '0.10 ZEC sent' })).toBeVisible({ timeout: 10_000 });
   await page.getByRole('button', { name: 'View in history' }).click();
   await expect(history).toHaveCount(1);
+});
+
+test('a payment of too many notes, or to an expired address, says what helps instead of "try again"', async ({ page }) => {
+  await createWallet(page);
+  await nav(page, 'Send');
+  await review(page, ZU, '0.1');
+  for (const [code, line] of [
+    ['TransactionTooLarge', /^Nothing was sent: your balance is made of many small payments.*send a smaller amount\.$/],
+    ['RecipientAddressExpiry', /^Nothing was sent: this address has expired.*Ask the recipient for a new address\.$/],
+  ] as const) {
+    await setKnobs(page, { refuseSpend: code });
+    await page.getByLabel('Enter your password to confirm').fill(PASSWORD);
+    await sendButton(page).click();
+    await expect(page.getByTestId('spend-failure')).toHaveText(line, { timeout: 10_000 });
+    await expect(page.getByText('You can try again')).toHaveCount(0);
+    // The engine's own text is not shown.
+    await expect(page.getByText('Details')).toHaveCount(0);
+  }
+});
+
+test('a zu1 address is paid like a u1 one; a tu1 address with only a post-quantum receiver is refused', async ({ page }) => {
+  await createWallet(page);
+  await nav(page, 'Send');
+  await page.getByLabel('Recipient address').fill(TU_PQ);
+  await expect(page.getByLabel('Recipient address')).toHaveAccessibleDescription(/only has a post-quantum receiver/);
+  await page.getByLabel('Amount (ZEC)').fill('0.1');
+  await page.getByRole('button', { name: 'Review' }).click();
+  await expect(page.locator('.field-error')).toHaveText(/only has a post-quantum receiver/);
+  await expect(page.getByRole('heading', { name: 'Confirm sending' })).toHaveCount(0);
+
+  await page.getByLabel('Recipient address').fill(ZU);
+  await expect(page.getByLabel('Recipient address')).toHaveAccessibleDescription(/Unified · shielded/);
+  await review(page, ZU, '0.1');
+  await sendButton(page).click();
+  await expect(page.getByRole('heading', { name: '0.10 ZEC sent' })).toBeVisible({ timeout: 10_000 });
 });
 
 test('a failed pass keeps spending closed while the wallet is known to be behind', async ({ page }) => {

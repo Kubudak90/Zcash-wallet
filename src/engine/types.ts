@@ -287,6 +287,17 @@ export type SpendRefusal =
   /** The spendable balance does not cover the payment: `requiredZats` (fee included) against `availableZats`. */
   | { reason: 'insufficientFunds'; requiredZats: bigint; availableZats: bigint }
   /**
+   * Paying this amount takes so many notes that the transaction would be larger than nodes relay
+   * (320,000 bytes since NU8, ZIP 273: about 100 notes). The same amount is refused every time; a
+   * smaller one needs fewer notes.
+   */
+  | { reason: 'tooLarge' }
+  /**
+   * The address carries an expiry (ZIP 316 Revision 2, `zu1…` and `tu1…`) that has passed, or
+   * that comes before this payment itself would expire. Only a new address helps.
+   */
+  | { reason: 'addressExpired' }
+  /**
    * A network upgrade (`upgrade`, e.g. 'NU7') activates at `activationHeight` (null where the
    * engine did not say). `blocksLeft` is the engine's `activation_height - target`, where the
    * target is the height the refused transaction was for, the wallet's tip + 1: the activation

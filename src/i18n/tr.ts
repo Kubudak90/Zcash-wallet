@@ -344,6 +344,10 @@ export const tr: Record<MessageKey, string> = {
   'send.failedRetry': 'Hiçbir şey gönderilmedi. Tekrar deneyebilirsin.',
   'send.refused.funds':
     'Hiçbir şey gönderilmedi: harcanabilir bakiye bu ödemeyi karşılamıyor. Gereken (ağ ücreti dahil) {required} ZEC, harcanabilir {available} ZEC.',
+  'send.refused.tooLarge':
+    'Hiçbir şey gönderilmedi: bakiyen çok sayıda küçük ödemeden oluşuyor ve bu tutar için tek işleme sığmayacak kadar çoğu gerekiyor. Aynı tutarı yeniden denemek işe yaramaz; daha küçük bir tutar gönder.',
+  'send.refused.addressExpired':
+    'Hiçbir şey gönderilmedi: bu adresin süresi dolmuş ya da bu ödeme için çok yakında doluyor. Alıcıdan yeni bir adres iste.',
   'send.refused.upgrade':
     'Hiçbir şey gönderilmedi. Bir ağ yükseltmesi sırasında gönderim yaklaşık {minutes} dakika duraklar: {upgrade} {height} numaralı blokta, {blocks} blok sonra etkinleşiyor. Etkinleşince tekrar dene.',
   'send.refused.upgradeNext':

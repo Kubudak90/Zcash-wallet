@@ -343,6 +343,10 @@ export const en = {
   'send.failedRetry': 'Nothing was sent. You can try again.',
   'send.refused.funds':
     'Nothing was sent: the spendable balance does not cover this payment. It needs {required} ZEC including the network fee; {available} ZEC is spendable.',
+  'send.refused.tooLarge':
+    'Nothing was sent: your balance is made of many small payments, and this amount needs too many of them for one transaction. Trying the same amount again will not help; send a smaller amount.',
+  'send.refused.addressExpired':
+    'Nothing was sent: this address has expired, or expires too soon for this payment. Ask the recipient for a new address.',
   'send.refused.upgrade':
     'Nothing was sent. Sending pauses for about {minutes} minutes around a network upgrade: {upgrade} activates at block {height}, {blocks} blocks from now. Try again once it is active.',
   'send.refused.upgradeNext':

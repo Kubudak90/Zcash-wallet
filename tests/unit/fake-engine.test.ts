@@ -134,6 +134,31 @@ describe('FakeEngine.repair', () => {
     await expect(engine.shield(id, AUTH)).resolves.toBeUndefined();
   });
 
+  // What the UI tests of these two lines drive: the texts carry no code, so the adapter reads them.
+  it('refuseSpend TransactionTooLarge, RecipientAddressExpiry: a payment is refused while building', async () => {
+    // An Orchard receiver in ZIP 316 Revision 2's encoding (tests/unit/address.test.ts).
+    const zu = 'zu14sq39mn3qlskk3qammfkm6wlsrvryegkxc70fjnkf5qppaeeyleaatlzvfxntsdcs5sxmflswm7vps4tru6frl4ctj5dklq7kqq7mker';
+    const { engine, id } = await wallet();
+    await engine.sync();
+    const before = await engine.history(id, 10);
+    for (const [refuseSpend, reason] of [
+      ['TransactionTooLarge', 'tooLarge'],
+      ['RecipientAddressExpiry', 'addressExpired'],
+    ] as const) {
+      setKnobs({ refuseSpend });
+      const stages: string[] = [];
+      const e = await engine.send(id, zu, 10_000_000n, { ...AUTH, onStage: (s) => stages.push(s) }).catch((x: unknown) => x);
+      expect(e, refuseSpend).toBeInstanceOf(SpendRefusedError);
+      expect((e as SpendRefusedError).refusal).toEqual({ reason });
+      expect(stages).toEqual(['building']);
+    }
+    expect(await engine.history(id, 10)).toEqual(before);
+    setKnobs({});
+    await engine.send(id, zu, 10_000_000n, AUTH);
+    // Paid at the shielded receiver, as to a u1 address.
+    expect((await engine.history(id, 10))[0]).toMatchObject({ type: 'sent', pool: 'ironwood' });
+  });
+
   it('is refused while a pass runs, changing nothing', async () => {
     const { engine, id } = await wallet();
     await engine.sync();

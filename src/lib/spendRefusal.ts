@@ -37,6 +37,10 @@ export function refusalText(refusal: SpendRefusal, t: Translate, lang: Lang): st
         required: formatZec(refusal.requiredZats, { locale: lang }),
         available: formatZec(refusal.availableZats, { locale: lang }),
       });
+    case 'tooLarge':
+      return t('send.refused.tooLarge');
+    case 'addressExpired':
+      return t('send.refused.addressExpired');
     case 'upgradePending': {
       const { activationHeight: height, blocksLeft: blocks } = refusal;
       // Blocks are 75 s apart before NU7, 25 s from it on.
