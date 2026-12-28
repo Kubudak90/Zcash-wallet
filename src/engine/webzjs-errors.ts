@@ -54,6 +54,19 @@ const UPGRADE_PENDING = /^UpgradePending: Network upgrade at height (\d+) in (\d
  * `required` includes the fee.
  */
 const INSUFFICIENT_FUNDS = /\bInsufficientFunds \{ available: Zatoshis\((\d+)\), required: Zatoshis\((\d+)\) \}/;
+/**
+ * zcash_client_backend's ProposalError::TransactionTooLarge in the same generic error, from
+ * pczt_create: "… Failed to propose the transfer (possibly insufficient balance):
+ * Proposal(TransactionTooLarge { estimated_size: 350027, limit: 320000, … })".
+ */
+const TOO_LARGE = /\bTransactionTooLarge \{ estimated_size: \d+, limit: \d+/;
+/**
+ * zcash_client_backend's Error::RecipientAddressExpiry (Debug format), from pczt_create: "Failed to
+ * create Pczt: RecipientAddressExpiry { payment_index: 0, error: HeightExpired { … } }". Whichever
+ * AddressExpiryError it holds: the address expired by height or by time, or expires before the
+ * transaction would.
+ */
+const ADDRESS_EXPIRED = /\bRecipientAddressExpiry \{ payment_index: \d+, error: /;
 
 function messageOf(e: unknown): string | null {
   return e instanceof Error ? e.message : typeof e === 'string' ? e : null;
@@ -133,8 +146,9 @@ function refusal(e: unknown, message: string, trustText: boolean): SpendRefusedE
 }
 
 /**
- * What an error from pczt_create or pczt_shield means: a SpendRefusedError for the refusals and
- * for a balance that does not cover the payment (nothing was built), else the error unchanged.
+ * What an error from pczt_create or pczt_shield means: a SpendRefusedError for the refusals, for
+ * a balance that does not cover the payment, for a payment of too many notes and for an expired
+ * address (nothing was built), else the error unchanged.
  * Neither call broadcasts, so a refusal is also read from the text of an error that lost its
  * `code` on the way.
  */
@@ -143,6 +157,8 @@ export function buildError(e: unknown): unknown {
   if (message === null) return e;
   const refused = refusal(e, message, true);
   if (refused) return refused;
+  if (TOO_LARGE.test(message)) return new SpendRefusedError({ reason: 'tooLarge' }, { cause: e });
+  if (ADDRESS_EXPIRED.test(message)) return new SpendRefusedError({ reason: 'addressExpired' }, { cause: e });
   const funds = INSUFFICIENT_FUNDS.exec(message);
   if (!funds) return e;
   return new SpendRefusedError(

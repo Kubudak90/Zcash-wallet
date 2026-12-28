@@ -41,6 +41,13 @@ function transparentVersion(address: string): number[] | null {
   }
 }
 
+/**
+ * The bech32m prefixes of a unified address (ZIP 316): `u`, and since Revision 2 `zu`, which may
+ * hold no transparent receiver, and `tu`, which may. A post-quantum receiver only comes in `tu`.
+ */
+const UNIFIED_MAIN = ['u', 'zu', 'tu'];
+const UNIFIED_TEST = ['utest', 'zutest', 'tutest'];
+
 const sameVersion = (a: number[], b: number[]) => a[0] === b[0] && a[1] === b[1];
 
 /**
@@ -54,6 +61,9 @@ const sameVersion = (a: number[], b: number[]) => a[0] === b[0] && a[1] === b[1]
  * refuses the payment at building (SaplingPoolDeposit). A unified address with an Orchard
  * receiver is paid there, whatever else it holds. One whose best receiver is post-quantum
  * takes a version 7 transaction, which Celari does not build yet.
+ *
+ * An address may also carry an expiry (ZIP 316 Revision 2). The engine checks it when it builds,
+ * against the chain and the transaction's own expiry (SpendRefusal `addressExpired`).
  */
 export type Unpayable = 'empty' | 'testnet' | 'invalid' | 'texUnsupported' | 'saplingClosed' | 'pqUnsupported';
 
@@ -85,8 +95,8 @@ export function checkAddress(raw: string): AddressCheck {
   // Unified addresses are bech32m without the usual 90-character limit.
   // (The decoder lower-cases all-caps input and rejects mixed case.)
   const unified = bech32Prefix(address, bech32m, false);
-  if (unified === 'u') return { ok: true, kind: 'unified' };
-  if (unified === 'utest') return { ok: false, reason: 'testnet' };
+  if (unified !== null && UNIFIED_MAIN.includes(unified)) return { ok: true, kind: 'unified' };
+  if (unified !== null && UNIFIED_TEST.includes(unified)) return { ok: false, reason: 'testnet' };
   if (unified === 'tex') return { ok: true, kind: 'tex' };
   if (unified === 'textest') return { ok: false, reason: 'testnet' };
 
@@ -111,6 +121,9 @@ const SAPLING_RECEIVER = 0x02;
 const ORCHARD_RECEIVER = 0x03;
 // Post-quantum P2SH, new with NU8.
 const PQ_P2SH_RECEIVER = 0x04;
+
+/** The shortest encoding: one 20-byte receiver with its typecode and length, and the padding (a `tu` address). */
+const UNIFIED_MIN_BYTES = 38;
 
 const personal = (tag: string, i: number, j = 0) => {
   const p = new Uint8Array(16);
@@ -164,7 +177,7 @@ export function unifiedReceivers(address: string): number[] | null {
 export function unifiedItems(encoded: string): { prefix: string; items: [number, Uint8Array][] } | null {
   const decoded = bech32m.decodeUnsafe(encoded, false);
   const bytes = decoded && bech32m.fromWordsUnsafe(decoded.words);
-  if (!decoded || !bytes || bytes.length < 48) return null;
+  if (!decoded || !bytes || bytes.length < UNIFIED_MIN_BYTES) return null;
   const raw = f4Unjumble(Uint8Array.from(bytes));
   // The last 16 bytes are the prefix padded with zeros.
   const padding = raw.subarray(-16);
@@ -208,7 +221,7 @@ export function isShieldedOnlyUnified(raw: string): boolean {
   if (receivers === null) return false;
   return (
     receivers.some((t) => t === SAPLING_RECEIVER || t === ORCHARD_RECEIVER) &&
-    !receivers.some((t) => t === P2PKH_RECEIVER || t === P2SH_RECEIVER)
+    !receivers.some((t) => t === P2PKH_RECEIVER || t === P2SH_RECEIVER || t === PQ_P2SH_RECEIVER)
   );
 }
 

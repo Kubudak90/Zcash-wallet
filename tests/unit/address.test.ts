@@ -48,11 +48,11 @@ function f4jumble(m: Uint8Array): Uint8Array {
   return new Uint8Array([...c, ...d]);
 }
 
-/** A mainnet unified address holding receivers of these typecodes and lengths. */
-function unified(receivers: [typecode: number, length: number][]): string {
+/** A unified address holding receivers of these typecodes and lengths; mainnet's Revision 0 unless `prefix` says otherwise. */
+function unified(receivers: [typecode: number, length: number][], prefix = 'u'): string {
   const body = receivers.flatMap(([typecode, length]) => [typecode, length, ...bytes(length, typecode + 1)]);
-  const padding = [...new TextEncoder().encode('u'), ...new Array(15).fill(0)];
-  return bech32m.encode('u', bech32m.toWords(f4jumble(new Uint8Array([...body, ...padding]))), false);
+  const padding = [...new TextEncoder().encode(prefix), ...new Array(16 - prefix.length).fill(0)];
+  return bech32m.encode(prefix, bech32m.toWords(f4jumble(new Uint8Array([...body, ...padding]))), false);
 }
 
 // A lone transparent receiver is too short for F4Jumble; ZIP 316 expiry metadata pads it out.
@@ -70,6 +70,71 @@ const T1 = b58.encode(new Uint8Array([0x1c, 0xb8, ...bytes(20)]));
 const T3 = b58.encode(new Uint8Array([0x1c, 0xbd, ...bytes(20)]));
 const TM = b58.encode(new Uint8Array([0x1d, 0x25, ...bytes(20)]));
 const TEX = bech32m.encode('tex', bech32m.toWords(bytes(20)), false);
+
+// ZIP 316 Revision 2 addresses as the NU8 engine's own library (zcash_address 0.15.1) encodes
+// them, of throwaway keys.
+const R2 = {
+  zuOrchard:
+    'zu14sq39mn3qlskk3qammfkm6wlsrvryegkxc70fjnkf5qppaeeyleaatlzvfxntsdcs5sxmflswm7vps4tru6frl4ctj5dklq7kqq7mker',
+  zuOrchardExpiry:
+    'zu1egq06sg8yqcuqgs95n9yrxgx26vxz0xy8gfd7dfcqyu2mce3a05kycf9uc7e03dcwyfglpzqket87ru4v62chzw04jj740zst4g803vc9ulqesu48v',
+  tuOrchardP2pkh:
+    'tu1es33erff77d5j6s55vel9smt7wehsdyhta0mnt89372wtnwn4jt2kf8ptmvxc5m57k982wjlz0k9nr9j72mhxvaymxcy09gqhc7xy6n4lwrw4x60wsk7f9gffq08wquxzf5w7st8fjg',
+  tuP2pkh: 'tu105yqwm3wcnkkmh45zl9acw9q4fcgmxn75wlgqdlhn0p2y8nqj75f22kfsptd2ysn448',
+  tuPq: 'tu1y6tve9457fnd5c07dhj4r76dzf4tjenyk6yj0k05qtshycrraf0957f6vtvlyq5pcn0v963asprplq5m7u9qy3xj',
+  tuOrchardPq:
+    'tu10dcnx08d7fpcan6v792p292p96erkdwglj0wjkzqnveqemxettwx8nqzq4teagfzzqmj2xsmh7udsd90s3hz4ecslypapmms32urrwlzs8ej70g3t2v3feqfx542r383cpqgt6efnxvlpg3tllv55trutvxqr3u6',
+};
+
+describe('ZIP 316 Revision 2 addresses (zu, tu)', () => {
+  it('are unified addresses, and their receivers decode, down to the shortest one', () => {
+    for (const [name, address] of Object.entries(R2)) {
+      expect(checkAddress(address), name).toEqual({ ok: true, kind: 'unified' });
+    }
+    expect(unifiedReceivers(R2.zuOrchard)).toEqual([ORCHARD]);
+    expect(unifiedReceivers(R2.zuOrchardExpiry)).toEqual([ORCHARD, 0xe0]);
+    expect(unifiedReceivers(R2.tuOrchardP2pkh)?.sort()).toEqual([P2PKH, ORCHARD]);
+    expect(unifiedReceivers(R2.tuP2pkh)).toEqual([P2PKH]);
+    expect(unifiedReceivers(R2.tuPq)).toEqual([PQ_P2SH]);
+    expect(unifiedReceivers(R2.tuOrchardPq)?.sort()).toEqual([ORCHARD, PQ_P2SH]);
+  });
+
+  it('are paid like the older ones: at the Orchard receiver, else a transparent one, never a post-quantum or Sapling one', () => {
+    for (const address of [R2.zuOrchard, R2.zuOrchardExpiry, R2.tuOrchardP2pkh, R2.tuP2pkh, R2.tuOrchardPq]) {
+      expect(unpayableReason(address), address).toBeNull();
+    }
+    expect(unpayableReason(R2.tuPq)).toBe('pqUnsupported');
+    expect(unpayableReason(unified([[SAPLING_RX, 43]], 'zu'))).toBe('saplingClosed');
+  });
+
+  it('take a memo only with a shielded receiver', () => {
+    for (const address of [R2.zuOrchard, R2.zuOrchardExpiry, R2.tuOrchardP2pkh, R2.tuOrchardPq]) {
+      expect(acceptsMemo(address), address).toBe(true);
+    }
+    expect(acceptsMemo(R2.tuP2pkh)).toBe(false);
+    expect(acceptsMemo(R2.tuPq)).toBe(false);
+  });
+
+  it('are read from a payment link', () => {
+    expect(parsePaymentInput(`zcash:${R2.zuOrchard}?amount=0.1`)).toEqual({ address: R2.zuOrchard, amountZats: 10_000_000n });
+  });
+
+  it('still fail on a typo, and on testnet prefixes', () => {
+    expect(checkAddress(R2.zuOrchard.slice(0, -1) + 'q')).toEqual({ ok: false, reason: 'invalid' });
+    // The prefix is under the checksum: a tu address does not pass as a zu one.
+    expect(checkAddress(`z${R2.tuP2pkh.slice(1)}`)).toEqual({ ok: false, reason: 'invalid' });
+    for (const prefix of ['zutest', 'tutest']) {
+      expect(checkAddress(unified([[ORCHARD, 43]], prefix)), prefix).toEqual({ ok: false, reason: 'testnet' });
+    }
+  });
+
+  it('never count as shielded only with a transparent or post-quantum receiver', () => {
+    expect(isShieldedOnlyUnified(R2.zuOrchard)).toBe(true);
+    for (const address of [R2.tuOrchardP2pkh, R2.tuP2pkh, R2.tuPq, R2.tuOrchardPq]) {
+      expect(isShieldedOnlyUnified(address), address).toBe(false);
+    }
+  });
+});
 
 describe('checkAddress', () => {
   it('accepts mainnet address kinds', () => {
@@ -133,9 +198,8 @@ describe('unpayableReason (review round 7, SPEND-2)', () => {
   });
 
   it('refuses a unified address whose best receiver is post-quantum, which takes a version 7 transaction', () => {
-    expect(unpayableReason(unified([[PQ_P2SH, 33], ...EXPIRY]))).toBe('pqUnsupported');
-    expect(unpayableReason(unified([[P2PKH, 20], [PQ_P2SH, 33]]))).toBe('pqUnsupported');
-    expect(unpayableReason(unified([[ORCHARD, 43], [PQ_P2SH, 33]]))).toBeNull();
+    expect(unpayableReason(unified([[PQ_P2SH, 33], ...EXPIRY], 'tu'))).toBe('pqUnsupported');
+    expect(unpayableReason(unified([[ORCHARD, 43], [PQ_P2SH, 33]], 'tu'))).toBeNull();
   });
 });
 

@@ -19,6 +19,16 @@ const MEASURED = {
   tex: 'An generic error occurred: Failed to propose the transfer (possibly insufficient balance): InsufficientFunds { available: Zatoshis(0), required: Zatoshis(120000) }',
   shield:
     'An generic error occurred: Error when shielding: Change(InsufficientFunds { available: Zatoshis(0), required: Zatoshis(10000) })',
+  // 2,000,000 zatoshis from 125 notes of 20,000, under NU8 (the engine's native tests, 2026-12-28).
+  tooLarge:
+    'An generic error occurred: Failed to propose the transfer (possibly insufficient balance): Proposal(TransactionTooLarge { estimated_size: 350027, limit: 320000, sapling_input_count: 0, orchard_input_count: 0, ironwood_input_count: 106 })',
+  // pczt_create to a zu1 address whose expiry height or time has passed, and to one that expires
+  // before the payment would (the same native tests).
+  expired: [
+    'Failed to create Pczt: RecipientAddressExpiry { payment_index: 0, error: HeightExpired { address_expiry: BlockHeight(3684990), chain_height: BlockHeight(3685002) } }',
+    'Failed to create Pczt: RecipientAddressExpiry { payment_index: 0, error: TimeExpired { expiry_time: 1000000000 } }',
+    'Failed to create Pczt: RecipientAddressExpiry { payment_index: 0, error: ExpiryHeightConflict { address_expiry: BlockHeight(3685006), transaction_expiry: BlockHeight(3685123) } }',
+  ],
   // 21M ZEC: not a balance question, so no line of Celari's own.
   overflow:
     'An generic error occurred: Failed to propose the transfer (possibly insufficient balance): Change(StrategyError(Balance(Overflow)))',
@@ -111,6 +121,23 @@ describe('buildError (pczt_create, pczt_shield)', () => {
     // Stringified on the way (e.g. through a worker): the message keeps the code and the numbers.
     expect(refusalOf(buildError(new Error(UPGRADE_PENDING.message)))).toEqual(upgrade);
     expect(refusalOf(buildError(UPGRADE_PENDING.message))).toEqual(upgrade);
+  });
+
+  it('reads a payment of too many notes by its text, before anything is built', () => {
+    const cause = new Error(MEASURED.tooLarge);
+    const e = buildError(cause);
+    expect(refusalOf(e)).toEqual({ reason: 'tooLarge' });
+    expect((e as Error).cause).toBe(cause);
+    // The amount is not what fits less a fee: no amount is offered in its place.
+    expect(fittingAmount(refusalOf(e), 2_000_000n)).toBeNull();
+    // After pczt_send the text promises nothing (INFO-2).
+    expect(sendError(cause)).toBe(cause);
+  });
+
+  it('reads an expired address by its text, however it expired', () => {
+    for (const text of MEASURED.expired) {
+      expect(refusalOf(buildError(new Error(text))), text).toEqual({ reason: 'addressExpired' });
+    }
   });
 
   it('leaves every other error as it is', () => {
@@ -292,6 +319,20 @@ describe('sendError (pczt_send)', () => {
 
 describe('refusalText', () => {
   const text = (r: SpendRefusal, lang: Lang) => refusalText(r, (key, vars) => translate(lang, key, vars), lang);
+
+  it('asks for a smaller amount, not for another try, when the payment needs too many notes', () => {
+    expect(text({ reason: 'tooLarge' }, 'en')).toBe(
+      'Nothing was sent: your balance is made of many small payments, and this amount needs too many of them for one transaction. Trying the same amount again will not help; send a smaller amount.',
+    );
+    expect(text({ reason: 'tooLarge' }, 'tr')).toMatch(/^Hiçbir şey gönderilmedi.*daha küçük bir tutar gönder\.$/);
+  });
+
+  it('asks for a new address when the one given has expired', () => {
+    expect(text({ reason: 'addressExpired' }, 'en')).toBe(
+      'Nothing was sent: this address has expired, or expires too soon for this payment. Ask the recipient for a new address.',
+    );
+    expect(text({ reason: 'addressExpired' }, 'tr')).toMatch(/^Hiçbir şey gönderilmedi.*Alıcıdan yeni bir adres iste\.$/);
+  });
 
   it('says what the payment needs and what is spendable, in ZEC (E2E-2)', () => {
     const r = refusalOf(buildError(new Error(MEASURED.create)));
