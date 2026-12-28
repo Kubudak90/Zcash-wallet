@@ -95,7 +95,7 @@ describe('the CSP', () => {
 
   it('public/_headers sends what the live site sends, and caches the hashed assets for a year (H1.4)', () => {
     const blocks = headerBlocks(read('public/_headers'));
-    expect(Object.keys(blocks)).toEqual(['/*', '/assets/*']);
+    expect(Object.keys(blocks)).toEqual(['/*', '/', '/404', '/assets/*']);
     expect(blocks['/*']).toMatchObject({
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',
@@ -106,6 +106,17 @@ describe('the CSP', () => {
       'X-Frame-Options': 'DENY',
     });
     expect(blocks['/assets/*']).toEqual({ 'Cache-Control': 'public, max-age=31536000, immutable' });
+  });
+
+  it('public/_headers forbids Cloudflare to add its scripts to the HTML pages, and only there', () => {
+    const blocks = headerBlocks(read('public/_headers'));
+    for (const page of ['/', '/404']) {
+      expect(blocks[page]).toEqual({ 'Cache-Control': 'public, max-age=0, must-revalidate, no-transform' });
+    }
+    // no-transform also turns compression off, so the scripts must not get it; and Cloudflare
+    // joins a header that two matching rules set, so /* must not set Cache-Control at all.
+    expect(blocks['/assets/*']?.['Cache-Control']).not.toContain('no-transform');
+    expect(blocks['/*']).not.toHaveProperty('Cache-Control');
   });
 
   it('public/404.html carries no script and no inline style, which the CSP would refuse (H1.4)', () => {
