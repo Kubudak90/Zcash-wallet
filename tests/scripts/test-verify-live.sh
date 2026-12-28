@@ -338,6 +338,16 @@ printf '%s\n' 0000000000000000000000000000000000000000 >"$FAKE/gh/attest_commit"
 expect 1 "(e) the attestation of this list was made for another commit (--source-digest)" "does not verify for $C" verify
 check "(e) ... nothing was fetched from the site" bash -c '! grep -q "^curl " "$1"' _ "$FAKE/calls"
 
+# Seen on 2026-12-28: a gh that names the option was now and then taken for one that does not,
+# because the check stopped reading before gh had finished writing (fake-gh.sh's long help).
+fresh
+expect 0 "(e) gh goes on writing its help after --source-digest: it is not taken for an old gh" "^ok: https://app.celariwallet.com serves" verify
+
+fresh
+touch "$FAKE/gh/old_gh"
+expect 1 "(e) a gh whose attestation verify has no --source-digest" "update gh" verify
+check "(e) ... nothing was fetched from the site" bash -c '! grep -q "^curl " "$1"' _ "$FAKE/calls"
+
 rm "$D/.well-known/security.txt"
 fresh
 expect 1 "(f) no security.txt in the signed list" "no .well-known/security.txt" verify

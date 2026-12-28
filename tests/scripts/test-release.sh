@@ -708,6 +708,16 @@ printf '%s\n' "$PREV" >"$FAKE/gh/attest_commit"
 expect 1 "(c) the attestation of this list was made for another commit (--source-digest)" "does not verify for $C" release "$C"
 check "(c) ... wrangler never called, R2 never read" bash -c '! grep -q -E "^(wrangler|r2) " "$1"' _ "$FAKE/calls"
 
+# Seen on 2026-12-28: a gh that names the option was now and then taken for one that does not,
+# because the check stopped reading before gh had finished writing (fake-gh.sh's long help).
+fresh
+expect 0 "(c) gh goes on writing its help after --source-digest: it is not taken for an old gh" "everything checks out" release "$C" --dry-run
+
+fresh
+touch "$FAKE/gh/old_gh"
+expect 1 "(c) a gh whose attestation verify has no --source-digest" "update gh" release "$C"
+check "(c) ... nothing downloaded, wrangler never called, R2 never read" bash -c '! grep -q -E "^(gh run download|wrangler|r2) " "$1"' _ "$FAKE/calls"
+
 fresh
 touch "$FAKE/gh/attest_fail"
 expect 1 "(c) the attestation does not verify" "does not verify" release "$C"

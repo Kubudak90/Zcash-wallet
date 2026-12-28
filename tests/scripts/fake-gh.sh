@@ -7,7 +7,8 @@
 # without it, or refuses the call, so a case fails when deploy/lib.sh drops it (review of the
 # release pipeline, items 2 and 15):
 #   attestation verify  only with exactly the arguments below; a --source-digest other than the
-#                       commit the attestation was made for ($FAKE/gh/attest_commit) does not verify
+#                       commit the attestation was made for ($FAKE/gh/attest_commit) does not verify;
+#                       its --help fails if the reader stops before the end
 #   run download        only `<run> -R <repository> -n celari-release -D <dir>`
 #   api .../jobs        without filter=latest, the jobs of every attempt ($FAKE/gh/jobs.all)
 #   release create      as GitHub does it: without --verify-tag a tag that origin ($FAKE_ORIGIN,
@@ -18,6 +19,7 @@
 # $FAKE/gh holds: runs (the run list, as the --jq of find_push_run prints it), jobs and
 # jobs.<run id> (name, conclusion), jobs.all, artifact/ (the celari-release artifact; absent
 # once it expired), signed_list (the bytes CI attested), attest_commit, attest_fail,
+# old_gh (its help does not name --source-digest),
 # releases/<tag>/ (the assets of a GitHub Release; <tag>.notes its text), release_fail,
 # pvr (true or false: whether private vulnerability reporting is enabled; absent = no answer).
 set -u
@@ -57,7 +59,10 @@ case "${1:-} ${2:-}" in
     ;;
   "attestation verify")
     if [ "$#" = 3 ] && [ "$3" = --help ]; then
-      echo "      --source-digest string"
+      [ -f "$G/old_gh" ] || echo "      --source-digest string"
+      # More than a pipe holds, after the option: a reader that leaves at the first match
+      # (grep -q) breaks this write every time, as it broke the real gh's now and then.
+      printf '%300000s\n' "" || exit 1
       exit 0
     fi
     [ "$#" = 12 ] && [ "$4 $5 $6 $7 $8 $9 ${10} ${12}" = "-R $REPO --signer-workflow $REPO/.github/workflows/ci.yml --source-ref refs/heads/main --source-digest --deny-self-hosted-runners" ] ||
