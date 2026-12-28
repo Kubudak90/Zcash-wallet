@@ -90,9 +90,13 @@ file_size() { wc -c <"$1" | tr -d ' '; }
 
 hex_to_base64() { node -e 'process.stdout.write(Buffer.from(process.argv[1], "hex").toString("base64"))' -- "$1"; }
 
-# gh must know `attestation verify --source-digest` (gh 2.6x and later).
+# gh must know `attestation verify --source-digest` (gh 2.6x and later). Its help is read to the
+# end before it is searched: piped into grep -q, gh was killed (SIGPIPE) whenever grep had found
+# the option and left before gh finished writing, and pipefail then made that "update gh" for a
+# gh that is new enough (about one run in eight; it stopped the release of 2026-12-28 twice).
 need_gh_attestation() {
-  "$GH" attestation verify --help 2>&1 | grep -q -- '--source-digest' ||
+  local text
+  text="$("$GH" attestation verify --help 2>&1)" && [[ "$text" == *--source-digest* ]] ||
     die "this gh cannot check an attestation's source commit (attestation verify --source-digest); update gh"
 }
 
