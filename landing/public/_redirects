@@ -1,0 +1,16 @@
+# The clean addresses of the pages (celari-site, html_handling = "none" in ../wrangler.toml): the
+# file's own name redirects to the clean address, and the clean address serves the file. The lines
+# of / and /tr are those of the live Worker (read 2026-12-30). A new page needs its lines here and
+# its Cache-Control in _headers; tests/unit/vite-security.test.ts checks both.
+/index.html / 308
+/tr/index.html /tr 308
+/tr.html /tr 308
+/privacy.html /privacy 308
+/privacy/ /privacy 308
+/tr/privacy.html /tr/privacy 308
+/tr/privacy/ /tr/privacy 308
+/ /index.html 200
+/tr /tr/index.html 200
+/tr/ /tr/index.html 200
+/privacy /privacy.html 200
+/tr/privacy /tr/privacy.html 200

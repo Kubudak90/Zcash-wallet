@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -130,7 +130,25 @@ describe('the CSP', () => {
     const cfg = JSON.parse(read('landing/vercel.json')) as { headers: { source: string; headers: { key: string; value: string }[] }[] };
     const vercel = Object.fromEntries(cfg.headers.map((h) => [h.source, Object.fromEntries(h.headers.map((x) => [x.key, x.value]))]));
     const blocks = headerBlocks(read('landing/public/_headers'));
-    expect(blocks).toEqual({ '/*': vercel['/(.*)'], '/fonts/*': vercel['/fonts/(.*)'] });
+    expect(blocks['/*']).toEqual(vercel['/(.*)']);
+    expect(blocks['/fonts/*']).toEqual(vercel['/fonts/(.*)']);
+  });
+
+  it('every page of landing/public has its clean address, and Cloudflare may not add scripts to it', () => {
+    const files = (readdirSync(new URL('landing/public/', ROOT), { recursive: true }) as string[]).filter((f) => f.endsWith('.html'));
+    expect(files.sort()).toEqual(['index.html', 'privacy.html', 'tr/index.html', 'tr/privacy.html']);
+    const rules = read('landing/public/_redirects').split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split(' '));
+    const blocks = headerBlocks(read('landing/public/_headers'));
+    for (const file of files) {
+      const clean = `/${file.replace(/(^|\/)index\.html$/, '').replace(/\.html$/, '')}`;
+      expect(rules, file).toContainEqual([`/${file}`, clean, '308']);
+      expect(rules, file).toContainEqual([clean, `/${file}`, '200']);
+      for (const path of [`/${file}`, clean]) {
+        expect(blocks[path], path).toEqual({ 'Cache-Control': 'public, max-age=0, must-revalidate, no-transform' });
+      }
+    }
+    expect(Object.keys(blocks).filter((k) => k !== '/*' && k !== '/fonts/*' && k !== '/tr/').sort())
+      .toEqual(files.flatMap((f) => [`/${f}`, `/${f.replace(/(^|\/)index\.html$/, '').replace(/\.html$/, '')}`]).sort());
   });
 
   it('is the same in deploy/vercel.json (legacy), which also makes the wallet cross-origin isolated', () => {

@@ -103,22 +103,25 @@ describe('deploying without release.sh', () => {
     expect(read('deploy/release.sh')).toContain('"$NPM" ci --ignore-scripts --no-audit --no-fund');
   });
 
-  it('landing/wrangler.toml and its README say it is not deployed from the repository while a value is UNCONFIRMED', () => {
+  it('landing/wrangler.toml and its README forbid wrangler deploy while a value is UNCONFIRMED, and publish the pages as versions', () => {
     const toml = read('landing/wrangler.toml');
     const marks = parseToml(toml).unconfirmed;
     const readme = read('landing/README.md').replace(/\s+/g, ' ');
     if (marks.length > 0) {
-      expect(toml).toContain('# NOT DEPLOYED FROM THE REPOSITORY YET.');
+      expect(toml).toContain('# NEVER `wrangler deploy` WHILE A MARK IS LEFT.');
       expect(toml.replace(/\n# /g, ' ')).toContain('do not run it until every mark is gone');
-      expect(readme).toContain('**It is not deployed from the repository yet.**');
-      expect(readme).toContain('nothing compares them with the live Worker or refuses a deploy while they remain');
+      expect(readme).toContain('**Do not run `wrangler deploy` yet.**');
+      expect(readme).toContain('nothing compares them with it or refuses a deploy while they remain');
+      // Only what a version does not carry may still be a guess: the Worker's addresses.
+      for (const mark of marks) expect(mark).toMatch(/workers_dev|preview_urls|pattern/);
     } else {
       // The marks are gone: say how it is deployed and checked now, and change this test.
-      expect(toml).not.toContain('NOT DEPLOYED FROM THE REPOSITORY YET');
+      expect(toml).not.toContain('WHILE A MARK IS LEFT');
     }
     // Either way the command is the lockfile-pinned wrangler.
     expect(readme).toContain('(cd deploy/cloudflare && npm ci --ignore-scripts)');
-    expect(readme).toContain('../deploy/cloudflare/node_modules/.bin/wrangler deploy');
+    expect(readme).toContain('../deploy/cloudflare/node_modules/.bin/wrangler versions upload');
+    expect(readme).toContain('../deploy/cloudflare/node_modules/.bin/wrangler versions deploy');
   });
 
   it('landing/wrangler.toml has no script and holds no account id or token', () => {

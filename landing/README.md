@@ -40,20 +40,27 @@ to the wallet's keys).
   wallet's `public/.well-known/security.txt` but for its `Canonical` line; renew both together
   (`SECURITY.md`). After deploying, check that https://celariwallet.com/.well-known/security.txt
   answers with it: the site has no weekly check of its own.
+- `public/_redirects` gives the pages their clean addresses (/tr, /privacy); a new page needs its
+  lines there and its `Cache-Control` in `_headers`.
 - Deploying: the Cloudflare Worker `celari-site` serves `public/` as static assets
-  (`wrangler.toml`; no script, no build, not connected to Git). **It is not deployed from the
-  repository yet.** `wrangler.toml` marks the settings nobody has read from the live Worker
-  `# UNCONFIRMED`, and unlike the wallet (`deploy/release.sh`) nothing compares them with the
-  live Worker or refuses a deploy while they remain: a deploy from this file would overwrite
-  the live settings with guesses. So first read each marked value in the Cloudflare dashboard,
-  correct it in `wrangler.toml`, remove the marks and merge that through a reviewed pull
-  request. From then on, from a clean checkout of a commit of `main`, with the wrangler that
+  (`wrangler.toml`; no script, no build, not connected to Git). Publish the pages as a new
+  version, from a clean checkout of a commit of `main`, with the wrangler that
   `deploy/cloudflare/package-lock.json` pins (never `npx`, which fetches whatever is current):
 
   ```
   (cd deploy/cloudflare && npm ci --ignore-scripts)
-  (cd landing && ../deploy/cloudflare/node_modules/.bin/wrangler deploy)
+  (cd landing && ../deploy/cloudflare/node_modules/.bin/wrangler versions upload --message "<what changed>")
+  (cd landing && ../deploy/cloudflare/node_modules/.bin/wrangler versions deploy "<version id>@100%")
   ```
+
+  The upload changes nothing visitors see and prints the version's id and its own address, where
+  the pages can be checked first. `wrangler deployments list` names the version before it; the
+  third command with that id goes back to it.
+- **Do not run `wrangler deploy` yet.** It also sets the Worker's addresses, and `wrangler.toml`
+  marks those `# UNCONFIRMED`: nobody has read them from the live Worker, and unlike the wallet
+  (`deploy/release.sh`) nothing compares them with it or refuses a deploy while they remain. Read
+  each marked value in the Cloudflare dashboard, correct it, remove the marks and merge that
+  through a reviewed pull request first.
 
   The permanent redirect from www.celariwallet.com is a separate Worker (`celari-www`) whose
   configuration is not in the repository yet.
