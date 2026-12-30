@@ -76,7 +76,7 @@ PRIVACY = {
                 'Write down your recovery phrase first. Without it nobody, including us, can bring your funds back.',
             ]),
             ('This website', [
-                'celariwallet.com is delivered by Cloudflare, which processes your IP address and the request to do so. The home page also loads Ahrefs Web Analytics, which tells us how many people visit. It receives the page’s address, the page you came from, your language, browser, operating system and screen size, and how you scroll through the page. According to [Ahrefs](https://docs.ahrefs.com/en/web-analytics/docs/introduction), it uses no cookies, works out your country and city from your IP address and then discards the address, and does not follow visitors from one day to the next. This privacy page does not load it.',
+                'celariwallet.com is delivered by Cloudflare, which processes your IP address and the request to do so. The home page also loads Ahrefs Web Analytics, which tells us how many people visit. It receives the page’s address, the page you came from, your language, browser, operating system and screen size, and which links you click on the page. According to [Ahrefs](https://docs.ahrefs.com/en/web-analytics/docs/introduction), it uses no cookies, works out your country and city from your IP address and then discards the address, and does not follow visitors from one day to the next. This privacy page does not load it.',
             ]),
             ('Changes and contact', [
                 'When what we do with data changes, we change this page and its date. If the extension starts to handle data in a new way, it will tell you and ask you first.',
@@ -148,7 +148,7 @@ PRIVACY = {
                 'Önce kurtarma kelimelerini kağıda yaz. Onlar olmadan, biz dahil, kimse paranı geri getiremez.',
             ]),
             ('Bu site', [
-                'celariwallet.com’u Cloudflare sunar ve bunun için IP adresini ve isteğini işler. Ana sayfa ayrıca kaç kişinin geldiğini bize gösteren Ahrefs Web Analytics’i yükler. Ona sayfanın adresi, geldiğin sayfa, dilin, tarayıcın, işletim sistemin, ekran boyutun ve sayfada nasıl gezindiğin gider. [Ahrefs’e göre](https://docs.ahrefs.com/en/web-analytics/docs/introduction) çerez kullanmaz, IP adresinden ülkeni ve şehrini bulup adresi atar ve ziyaretçileri bir günden diğerine izlemez. Bu gizlilik sayfası onu yüklemez.',
+                'celariwallet.com’u Cloudflare sunar ve bunun için IP adresini ve isteğini işler. Ana sayfa ayrıca kaç kişinin geldiğini bize gösteren Ahrefs Web Analytics’i yükler. Ona sayfanın adresi, geldiğin sayfa, dilin, tarayıcın, işletim sistemin, ekran boyutun ve sayfada hangi bağlantılara tıkladığın gider. [Ahrefs’e göre](https://docs.ahrefs.com/en/web-analytics/docs/introduction) çerez kullanmaz, IP adresinden ülkeni ve şehrini bulup adresi atar ve ziyaretçileri bir günden diğerine izlemez. Bu gizlilik sayfası onu yüklemez.',
             ]),
             ('Değişiklikler ve iletişim', [
                 'Verilerle yaptıklarımız değişirse bu sayfayı ve tarihini değiştiririz. Eklenti verileri yeni bir biçimde işlemeye başlarsa önce sana söyler ve onayını ister.',
