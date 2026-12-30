@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Writes the celariwallet.com landing page, in English (public/index.html) and
 Turkish (public/tr/index.html), from the one template and the texts below, so the
-two stay the same page. Run it after changing either: python3 landing/build.py
+two stay the same page, and the privacy policy (public/privacy.html,
+public/tr/privacy.html) from the texts in privacy.py. Run it after changing any of
+them: python3 landing/build.py
 
-The page loads one third-party script, Ahrefs Web Analytics, from
-https://analytics.ahrefs.com (vercel.json's CSP allows only that script and its
+The landing page (not the privacy policy) loads one third-party script, Ahrefs Web Analytics, from
+https://analytics.ahrefs.com (the CSP in public/_headers allows only that script and its
 beacons; it still refuses inline style attributes, <style> blocks, and
 everything else from another origin): every animation is CSS in site.css, and
 stops for prefers-reduced-motion. The look is
@@ -20,10 +22,15 @@ import math
 import re
 from pathlib import Path
 
+from privacy import PRIVACY
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 APP = 'https://app.celariwallet.com'
 SOURCE = 'https://github.com/Kubudak90/Zcash-wallet'
+# The extension's page in the Chrome Web Store, once it is public there; the buttons and the
+# footer link to it appear with it.
+STORE = ''
 
 brand = (ROOT / 'src' / 'components' / 'Brand.tsx').read_text()
 WORDMARK = re.search(r"const WORDMARK =\s*'([^']+)'", brand).group(1)
@@ -147,6 +154,7 @@ def engraved(cls: str) -> str:
 # --- Icons (src/components/icons.tsx): 24 grid, 1.5 stroke, currentColor ------
 
 ICONS = {
+    'plus': '<path d="M12 5v14M5 12h14" />',
     'shield': '<path d="M12 3.75 18.5 6v5.25c0 4.1-2.7 7.3-6.5 8.9-3.8-1.6-6.5-4.8-6.5-8.9V6Z" /><path d="m9.25 11.75 2 2 3.5-3.75" />',
     'lock': '<rect x="5" y="10.5" width="14" height="9.5" rx="2.25" /><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" /><path d="M12 14.25v2" />',
     'sync': '<path d="M19.25 12A7.25 7.25 0 0 1 6.4 16.6M4.75 12A7.25 7.25 0 0 1 17.6 7.4" /><path d="M18 3.75v3.9h-3.9M6 20.25v-3.9h3.9" />',
@@ -178,6 +186,7 @@ TEXT = {
         'nav': ['Features', 'How it works', 'Before you start'],
         'other_lang': ('Türkçe', '/tr/', 'tr'),
         'open': 'Open the wallet',
+        'store': 'Add to Chrome',
         'eyebrow': 'Zcash wallet',
         'badges': ['Ironwood (NU6.3)', 'Ready for NU7'],
         'h1': ['Private money,', 'kept in <em>your</em> browser.'],
@@ -254,6 +263,7 @@ TEXT = {
         'nav': ['Özellikler', 'Nasıl çalışır', 'Başlamadan önce'],
         'other_lang': ('English', '/', 'en'),
         'open': 'Cüzdanı aç',
+        'store': 'Chrome’a ekle',
         'eyebrow': 'Zcash cüzdanı',
         'badges': ['Ironwood (NU6.3)', 'NU7’ye hazır'],
         'h1': ['Gizli para,', '<em>senin</em> tarayıcında.'],
@@ -345,12 +355,75 @@ def lockup(href: str) -> str:
       </a>'''
 
 
-def page(t: dict) -> str:
+AHREFS = '''    <script src="https://analytics.ahrefs.com/analytics.js" data-key="fdWHmEWo9G6wXIc51zR9MQ" async></script>
+'''
+
+
+def shell(t: dict, main: str, title: str, description: str, path: str = '') -> str:
+    """A page of the site around `main`; `path` is its address under / and /tr/ ('': the landing page)."""
     other_name, other_href, other_code = t['other_lang']
     self_href = '/' if t['lang'] == 'en' else '/tr/'
+    sections = self_href if path else ''
     nav = '\n'.join(
-        f'        <a class="section-link" href="#{i}">{e(name)}</a>' for i, name in zip(IDS, t['nav'])
+        f'        <a class="section-link" href="{sections}#{i}">{e(name)}</a>' for i, name in zip(IDS, t['nav'])
     )
+    analytics = '' if path else AHREFS
+    links = [*t['footer_links'], *([(t['store'], STORE)] if STORE else []), (PRIVACY[t['lang']]['link'], f'{self_href}privacy')]
+    footer_links = ''.join(f'<a href="{e(href)}">{e(name)}</a>' for name, href in links)
+    return f'''<!doctype html>
+<!-- Written by landing/build.py; edit that, not this file. -->
+<html lang="{t['lang']}">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f1ea" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0c0a" />
+    <title>{e(title)}</title>
+    <meta name="description" content="{e(description)}" />
+    <link rel="canonical" href="https://celariwallet.com{self_href}{path}" />
+    <link rel="alternate" hreflang="en" href="https://celariwallet.com/{path}" />
+    <link rel="alternate" hreflang="tr" href="https://celariwallet.com/tr/{path}" />
+    <link rel="alternate" hreflang="x-default" href="https://celariwallet.com/{path}" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="{e(title)}" />
+    <meta property="og:description" content="{e(description)}" />
+    <meta property="og:url" content="https://celariwallet.com{self_href}{path}" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="preload" href="/fonts/fraunces-latin-opsz-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/fraunces-latin-opsz-italic.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/site.css" />
+{analytics}  </head>
+  <body>
+    <a class="skip" href="#main">{e(t['skip'])}</a>
+    <header class="top">
+      <div class="wrap">
+      {lockup(self_href)}
+      <nav aria-label="Celari">
+{nav}
+        <a class="lang" href="{other_href}{path}" hreflang="{other_code}" lang="{other_code}">{e(other_name)}</a>
+      </nav>
+      <a class="button primary small" href="{APP}">{e(t['open'])}</a>
+      </div>
+      <span class="progress" aria-hidden="true"></span>
+    </header>
+
+{main}    <footer>
+      <div class="wrap">
+        {lockup(self_href)}
+        <p>{e(t['footer'])}</p>
+        <nav aria-label="Links">{footer_links}</nav>
+      </div>
+    </footer>
+  </body>
+</html>
+'''
+
+
+def page(t: dict) -> str:
     badges = ''.join(
         f'<span class="badge{" live" if n == len(t["badges"]) - 1 else ""}">{e(x)}</span>' for n, x in enumerate(t['badges'])
     )
@@ -389,51 +462,10 @@ def page(t: dict) -> str:
           </div>'''
         for h, p in t['before']
     )
-    footer_links = ''.join(f'<a href="{e(href)}">{e(name)}</a>' for name, href in t['footer_links'])
     warn = icon('alert')
-    return f'''<!doctype html>
-<!-- Written by landing/build.py; edit that, not this file. -->
-<html lang="{t['lang']}">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="referrer" content="no-referrer" />
-    <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f1ea" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0c0a" />
-    <title>{e(t['title'])}</title>
-    <meta name="description" content="{e(t['description'])}" />
-    <link rel="canonical" href="https://celariwallet.com{self_href}" />
-    <link rel="alternate" hreflang="en" href="https://celariwallet.com/" />
-    <link rel="alternate" hreflang="tr" href="https://celariwallet.com/tr/" />
-    <link rel="alternate" hreflang="x-default" href="https://celariwallet.com/" />
-    <meta property="og:type" content="website" />
-    <meta property="og:title" content="{e(t['title'])}" />
-    <meta property="og:description" content="{e(t['description'])}" />
-    <meta property="og:url" content="https://celariwallet.com{self_href}" />
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
-    <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
-    <link rel="preload" href="/fonts/fraunces-latin-opsz-normal.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/fonts/fraunces-latin-opsz-italic.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="stylesheet" href="/site.css" />
-    <script src="https://analytics.ahrefs.com/analytics.js" data-key="fdWHmEWo9G6wXIc51zR9MQ" async></script>
-  </head>
-  <body>
-    <a class="skip" href="#main">{e(t['skip'])}</a>
-    <header class="top">
-      <div class="wrap">
-      {lockup(self_href)}
-      <nav aria-label="Celari">
-{nav}
-        <a class="lang" href="{other_href}" hreflang="{other_code}" lang="{other_code}">{e(other_name)}</a>
-      </nav>
-      <a class="button primary small" href="{APP}">{e(t['open'])}</a>
-      </div>
-      <span class="progress" aria-hidden="true"></span>
-    </header>
-
-    <main id="main">
+    store = f'''              <a class="button secondary" href="{STORE}">{icon('plus')}{e(t['store'])}</a>
+''' if STORE else ''
+    return shell(t, f'''    <main id="main">
       <div class="hero">
         <div class="glow" aria-hidden="true"></div>
         {engraved('hero-motif')}
@@ -444,7 +476,7 @@ def page(t: dict) -> str:
             <p class="lede rise r3">{e(t['lede'])}</p>
             <div class="actions rise r4">
               <a class="button primary" href="{APP}">{e(t['open'])}{arrow}</a>
-              <a class="button secondary" href="{SOURCE}">{icon('code')}{e(t['source'])}</a>
+{store}              <a class="button secondary" href="{SOURCE}">{icon('code')}{e(t['source'])}</a>
             </div>
             <p class="caution rise r5">{warn}<span><span class="visually-hidden">{e(t['warn_icon'])}: </span>{e(t['caution'])}</span></p>
           </div>
@@ -554,23 +586,47 @@ def page(t: dict) -> str:
             <p>{e(t['closing_p'])}</p>
             <div class="actions">
               <a class="button primary" href="{APP}">{e(t['open'])}{arrow}</a>
-              <a class="button secondary" href="{SOURCE}">{icon('code')}{e(t['source'])}</a>
+{store}              <a class="button secondary" href="{SOURCE}">{icon('code')}{e(t['source'])}</a>
             </div>
           </div>
         </div>
       </section>
     </main>
 
-    <footer>
+''', t['title'], t['description'])
+
+
+def rich(s: str) -> str:
+    """Escapes a text whose only markup is `code` and [link](https://…)."""
+    s = re.sub(r'`([^`]+)`', r'<span class="mono">\1</span>', e(s))
+    return re.sub(r'\[([^\]]+)\]\((https://[^)\s]+)\)', r'<a href="\2">\1</a>', s)
+
+
+def privacy(t: dict) -> str:
+    p = PRIVACY[t['lang']]
+    sections = []
+    for heading, blocks in p['sections']:
+        sections.append(f'          <h2>{e(heading)}</h2>')
+        for block in blocks:
+            if isinstance(block, str):
+                sections.append(f'          <p>{rich(block)}</p>')
+            else:
+                items = '\n'.join(f'            <li>{rich(item)}</li>' for item in block)
+                sections.append(f'          <ul>\n{items}\n          </ul>')
+    body = '\n'.join(sections)
+    return shell(t, f'''    <main id="main">
       <div class="wrap">
-        {lockup(self_href)}
-        <p>{e(t['footer'])}</p>
-        <nav aria-label="Links">{footer_links}</nav>
+        <article class="legal">
+          <p class="eyebrow"><span class="rule" aria-hidden="true"></span>{e(p['eyebrow'])}</p>
+          <h1>{e(p['h1'])}</h1>
+          <p class="legal-date">{e(p['updated'])}</p>
+          <p class="lede">{rich(p['lede'])}</p>
+{body}
+        </article>
       </div>
-    </footer>
-  </body>
-</html>
-'''
+    </main>
+
+''', p['title'], p['description'], 'privacy')
 
 
 def main() -> None:
@@ -578,6 +634,8 @@ def main() -> None:
     (out / 'index.html').write_text(page(TEXT['en']))
     (out / 'tr').mkdir(exist_ok=True)
     (out / 'tr' / 'index.html').write_text(page(TEXT['tr']))
+    (out / 'privacy.html').write_text(privacy(TEXT['en']))
+    (out / 'tr' / 'privacy.html').write_text(privacy(TEXT['tr']))
 
 
 if __name__ == '__main__':
