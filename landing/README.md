@@ -5,11 +5,16 @@ at https://app.celariwallet.com, its own origin: nothing on this site runs next
 to the wallet's keys).
 
 - `public/` is the site as served: two static pages (`index.html` in English,
-  `tr/index.html` in Turkish), `site.css`, the fonts (Geist, Geist Mono and
-  Fraunces with its italic, the wallet's own files, SIL OFL 1.1,
-  `FONT_LICENSES.txt`) and the icons.
-- `build.py` writes both pages from one template and the texts in it; edit it,
-  then run `python3 landing/build.py`. The logo's paths are read from
+  `tr/index.html` in Turkish), the privacy policy of the browser extension and of
+  this site (`privacy.html`, `tr/privacy.html`, at /privacy and /tr/privacy),
+  `site.css`, the fonts (Geist, Geist Mono and Fraunces with its italic, the
+  wallet's own files, SIL OFL 1.1, `FONT_LICENSES.txt`) and the icons.
+- `build.py` writes the pages from one template and the texts in it and in
+  `privacy.py`; edit those, then run `python3 landing/build.py`. `STORE` in it is the
+  extension's page in the Chrome Web Store: empty until that page is public, and the
+  "Add to Chrome" links appear with it. The privacy policy describes what the
+  extension's code does; the extension's own data notice and its Chrome Web Store form
+  say the same, so change the three together. The logo's paths are read from
   `src/components/Brand.tsx`, the icons are copied from
   `src/components/icons.tsx`, and the engraved C behind the hero is the
   wallet's `EngravedC` (`src/screens/AccountLayout.tsx`) drawn from the same
@@ -25,9 +30,11 @@ to the wallet's keys).
   header shows how far down the page you are; elsewhere the page is simply
   still. `prefers-reduced-motion` stops all of it, and every element rests in
   a readable state.
-- `public/_headers` holds the headers the site sends: a CSP that allows no scripts, no inline
-  styles and nothing from another origin, HSTS, no framing, and a year of caching for the fonts
-  (the same values as `vercel.json`, the earlier Vercel project's configuration, which is kept
+- `public/_headers` holds the headers the site sends: a CSP that allows one script,
+  Ahrefs Web Analytics, from https://analytics.ahrefs.com, and beacons back to that origin
+  only (`build.py` puts it in `<head>` of the landing pages, not of the privacy policy), no
+  inline styles and nothing else from another origin, HSTS, no framing, and a year of
+  caching for the fonts (the same values as `vercel.json`, the earlier Vercel project's configuration, which is kept
   until that project is removed; `tests/unit/vite-security.test.ts` keeps them equal).
 - `public/.well-known/security.txt` is the security contact (RFC 9116), the same as the
   wallet's `public/.well-known/security.txt` but for its `Canonical` line; renew both together
