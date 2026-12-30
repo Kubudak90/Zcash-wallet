@@ -7,7 +7,7 @@ runs next to the wallet's keys:
 | Worker | Serves | In the repository |
 | --- | --- | --- |
 | `celari-app` | app.celariwallet.com: the static build, plus the engine wasm from R2 | `deploy/cloudflare/` |
-| `celari-site` | celariwallet.com, static only | `landing/wrangler.toml`, `landing/public/`; not deployed from the repository yet (`landing/README.md`) |
+| `celari-site` | celariwallet.com, static only | `landing/wrangler.toml`, `landing/public/`; published as versions, never with `wrangler deploy` yet (`landing/README.md`) |
 | `celari-www` | the redirect from www.celariwallet.com | not yet |
 
 The wallet is never built by Cloudflare. What it serves is CI's build of a commit of `main`:

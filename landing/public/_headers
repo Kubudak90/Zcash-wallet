@@ -1,14 +1,42 @@
 # Cloudflare Workers static assets (the celari-site Worker, landing/wrangler.toml): the headers
-# https://celariwallet.com sends, the same as landing/vercel.json (the earlier Vercel project;
-# tests/unit/vite-security.test.ts keeps the two equal). A CSP that allows no scripts, no inline
-# styles and nothing from another origin; no framing.
+# https://celariwallet.com sends. Those of /* and the fonts are the same as landing/vercel.json
+# (the earlier Vercel project; tests/unit/vite-security.test.ts keeps them equal). A CSP that
+# allows one script, Ahrefs Web Analytics, and its beacons, no inline styles and nothing else from
+# another origin; no framing. no-transform keeps Cloudflare from adding its scripts to the pages.
 /*
-  Content-Security-Policy: default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'none'; script-src https://analytics.ahrefs.com; connect-src https://analytics.ahrefs.com; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
   Strict-Transport-Security: max-age=63072000
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+
+/
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
+
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
+
+/tr
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
+
+/tr/
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
+
+/tr/index.html
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
+
+/privacy
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
+
+/privacy.html
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
+
+/tr/privacy
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
+
+/tr/privacy.html
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
 
 /fonts/*
   Cache-Control: public, max-age=31536000, immutable
