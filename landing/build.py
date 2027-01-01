@@ -28,9 +28,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 APP = 'https://app.celariwallet.com'
 SOURCE = 'https://github.com/Kubudak90/Zcash-wallet'
-# The extension's page in the Chrome Web Store, once it is public there; the buttons and the
-# footer link to it appear with it.
-STORE = ''
+# The extension's page in the Chrome Web Store (public since 2027-01-01). Empty, the buttons and
+# the footer link to it disappear.
+STORE = 'https://chromewebstore.google.com/detail/celari-zcash-wallet/mljpadklbegjgeplaojpmfjokflnfngn'
 
 brand = (ROOT / 'src' / 'components' / 'Brand.tsx').read_text()
 WORDMARK = re.search(r"const WORDMARK =\s*'([^']+)'", brand).group(1)

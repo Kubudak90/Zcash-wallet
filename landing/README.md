@@ -11,8 +11,8 @@ to the wallet's keys).
   wallet's own files, SIL OFL 1.1, `FONT_LICENSES.txt`) and the icons.
 - `build.py` writes the pages from one template and the texts in it and in
   `privacy.py`; edit those, then run `python3 landing/build.py`. `STORE` in it is the
-  extension's page in the Chrome Web Store: empty until that page is public, and the
-  "Add to Chrome" links appear with it. The privacy policy describes what the
+  extension's page in the Chrome Web Store: the "Add to Chrome" links point to it, and
+  disappear when it is empty. The privacy policy describes what the
   extension's code does; the extension's own data notice and its Chrome Web Store form
   say the same, so change the three together. The logo's paths are read from
   `src/components/Brand.tsx`, the icons are copied from
