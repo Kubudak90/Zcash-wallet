@@ -188,7 +188,7 @@ TEXT = {
         'open': 'Open the wallet',
         'store': 'Add to Chrome',
         'eyebrow': 'Zcash wallet',
-        'badges': ['Ironwood (NU6.3)', 'Ready for NU7'],
+        'badges': ['Ironwood (NU6.3)', 'Supports NU8'],
         'h1': ['Private money,', 'kept in <em>your</em> browser.'],
         'lede': 'Celari is an open-source Zcash wallet that runs entirely in your browser. Payments go to the shielded pool by default, your keys are encrypted on your own device, and there is no account to make. No token, no points, no airdrop promises.',
         'source': 'Read the source',
@@ -201,7 +201,7 @@ TEXT = {
         'card_addr_label': 'A new address every time you open Receive',
         'card_foot': ['Shielded only', 'Older ones keep working'],
         'chips': ['Keys stay on this device', 'Proved in your browser'],
-        'ticker': ['Shielded by default', 'PBKDF2-SHA256 · 600,000 rounds', 'AES-256-GCM', 'Ironwood (NU6.3)', 'Ready for NU7', 'PCZT', 'WebAssembly', 'lightwalletd', 'MIT / Apache-2.0', 'No token', 'No account', 'No airdrop'],
+        'ticker': ['Shielded by default', 'PBKDF2-SHA256 · 600,000 rounds', 'AES-256-GCM', 'Ironwood (NU6.3)', 'Supports NU8', 'PCZT', 'WebAssembly', 'lightwalletd', 'MIT / Apache-2.0', 'No token', 'No account', 'No airdrop'],
         'stats_label': 'Celari in numbers',
         'stats': [
             ('600', ',000', '600,000', 'PBKDF2-SHA256 rounds between your password and your keys'),
@@ -215,7 +215,7 @@ TEXT = {
         'features': [
             ('shield', 'Shielded by default', 'Receive shows a fresh shielded-only address every time, so payers cannot link their payments through it. Transparent funds are one click from the shielded pool.'),
             ('lock', 'Keys stay on your device', 'The recovery phrase and the wallet database are stored only encrypted (PBKDF2-SHA256, 600,000 rounds, and AES-256-GCM). The phrase is decrypted to sign and asked for with your password on every spend.'),
-            ('sync', 'Knows the network rules', 'Before every spend and again before every broadcast, Celari asks which consensus rules the network runs. Around an upgrade such as NU7 it pauses instead of sending a transaction the network would reject.'),
+            ('sync', 'Knows the network rules', 'Before every spend and again before every broadcast, Celari asks which consensus rules the network runs. Around a network upgrade it pauses instead of sending a transaction the network would reject.'),
             ('eye', 'Honest labels', 'Each payment says whether it is shielded, partly shielded or public, and why. A payment that crosses from an older pool, and so shows its amount on chain, is never called shielded.'),
             ('clock', 'Locks itself', 'An idle wallet, or a tab left in the background for a minute, locks. A copied viewing key or recovery phrase is cleared from the clipboard after a minute, as far as the browser allows.'),
             ('code', 'Open and reproducible', 'MIT or Apache-2.0. The wallet engine is built from source in CI, and the WebAssembly that ships must match a list of SHA-256 hashes kept in the repository.'),
@@ -265,7 +265,7 @@ TEXT = {
         'open': 'Cüzdanı aç',
         'store': 'Chrome’a ekle',
         'eyebrow': 'Zcash cüzdanı',
-        'badges': ['Ironwood (NU6.3)', 'NU7’ye hazır'],
+        'badges': ['Ironwood (NU6.3)', 'NU8 destekli'],
         'h1': ['Gizli para,', '<em>senin</em> tarayıcında.'],
         'lede': 'Celari, tamamen tarayıcında çalışan açık kaynak bir Zcash cüzdanı. Ödemeler varsayılan olarak gizli havuza gider, anahtarların kendi cihazında şifreli durur ve açılacak bir hesap yoktur. Token yok, puan yok, “airdrop gelecek” vaadi yok.',
         'source': 'Kaynak kodu oku',
@@ -278,7 +278,7 @@ TEXT = {
         'card_addr_label': 'Al ekranını her açışında yeni bir adres',
         'card_foot': ['Yalnızca gizli', 'Eskiler çalışmaya devam eder'],
         'chips': ['Anahtarlar bu cihazda kalır', 'Tarayıcında kanıtlanır'],
-        'ticker': ['Varsayılan olarak gizli', 'PBKDF2-SHA256 · 600.000 tur', 'AES-256-GCM', 'Ironwood (NU6.3)', 'NU7’ye hazır', 'PCZT', 'WebAssembly', 'lightwalletd', 'MIT / Apache-2.0', 'Token yok', 'Hesap yok', 'Airdrop yok'],
+        'ticker': ['Varsayılan olarak gizli', 'PBKDF2-SHA256 · 600.000 tur', 'AES-256-GCM', 'Ironwood (NU6.3)', 'NU8 destekli', 'PCZT', 'WebAssembly', 'lightwalletd', 'MIT / Apache-2.0', 'Token yok', 'Hesap yok', 'Airdrop yok'],
         'stats_label': 'Rakamlarla Celari',
         'stats': [
             ('600', '.000', '600.000', 'PBKDF2-SHA256 turu: şifrenle anahtarların arasında'),
@@ -292,7 +292,7 @@ TEXT = {
         'features': [
             ('shield', 'Varsayılan olarak gizli', 'Al ekranı her seferinde yeni, yalnızca gizli bir adres gösterir; ödeme yapanlar ödemelerini adres üzerinden birbirine bağlayamaz. Şeffaf bakiye tek tıkla gizli havuza aktarılır.'),
             ('lock', 'Anahtarlar cihazında kalır', 'Kurtarma kelimeleri ve cüzdan veritabanı yalnızca şifreli saklanır (PBKDF2-SHA256, 600.000 tur ve AES-256-GCM). Kelimeler yalnızca imzalamak için çözülür; her harcamada şifren sorulur.'),
-            ('sync', 'Ağın kurallarını bilir', 'Celari her harcamadan önce ve her yayından hemen önce ağın hangi kurallarla çalıştığını sorar. NU7 gibi bir yükseltmenin çevresinde, ağın reddedeceği bir işlemi göndermek yerine bekler.'),
+            ('sync', 'Ağın kurallarını bilir', 'Celari her harcamadan önce ve her yayından hemen önce ağın hangi kurallarla çalıştığını sorar. Bir ağ yükseltmesinin çevresinde, ağın reddedeceği bir işlemi göndermek yerine bekler.'),
             ('eye', 'Dürüst etiketler', 'Her ödeme gizli mi, kısmen gizli mi, herkese açık mı, nedeniyle söyler. Eski bir havuzdan geçip tutarını zincirde gösteren bir ödemeye asla gizli denmez.'),
             ('clock', 'Kendini kilitler', 'Boşta kalan ya da bir dakika arka planda kalan sekmedeki cüzdan kilitlenir. Kopyalanan görüntüleme anahtarı ve kurtarma kelimeleri, tarayıcının izin verdiği ölçüde bir dakika sonra panodan silinir.'),
             ('code', 'Açık ve yeniden üretilebilir', 'MIT ya da Apache-2.0. Cüzdan motoru CI’da kaynaktan derlenir; yayına giren WebAssembly, depoda tutulan SHA-256 listesiyle birebir aynı olmak zorundadır.'),
