@@ -787,8 +787,11 @@ describe('repairWallet()', () => {
       // Usable again: a payment is not refused for a repair that is not running...
       await controller.send(ENGINE_FRESH_UA, 10_000n, PASSWORD, () => {}, undefined, NO_EARLIER_PAYMENTS);
       expect(h.engine.send).toHaveBeenCalledTimes(1);
-      // ...and once the pass does end, the loop goes on by itself.
+      // ...and once the pass does end, the loop goes on by itself. Its save is encrypted in real
+      // time, which the fake clock does not wait for: on a slow machine the minute was over
+      // before the next pass was scheduled.
       release();
+      await idle();
       await elapse(60_000);
       expect(h.engine.sync.mock.calls.length).toBeGreaterThan(1);
     });
